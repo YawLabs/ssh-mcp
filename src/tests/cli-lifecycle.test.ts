@@ -41,9 +41,13 @@ const INDEX_SRC = join(REPO_ROOT, "src", "index.ts");
 const LAUNCHER_SRC = join(REPO_ROOT, "bin", "ssh-mcp.mjs");
 
 const layouts: string[] = [];
+// The layouts hold hard links (or, across volumes, full copies) of the Node
+// binary, and on a loaded Windows box deleting them all took longer than
+// vitest's 10 s default hook timeout: every test passed and the file still
+// failed on "Hook timed out in 10000ms". Cleanup is not what this file tests.
 afterAll(() => {
   for (const dir of layouts) rmSync(dir, { recursive: true, force: true });
-});
+}, 120_000);
 
 function mkLayout(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));

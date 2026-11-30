@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The README's Yaw MCP floor is now 1.1.18 (`scripts/check-yaw-mcp-floor.mjs`); 1.1.18 still grades with `@yawlabs/mcp-compliance` `^0.20.4`, so that devDependency is unchanged.
 - Dev dependencies: vitest and `@vitest/coverage-v8` 4.1.12 -> 5.1.2, tsup 8.5.1 -> 9.0.0 (the built `dist/` is byte-identical), Biome 2.6.7 -> 2.6.9, `@types/node` 26.6.6 -> 26.6.11. Runtime dependencies are unchanged.
 
+### Fixed
+- **`ssh -G` keywords are folded to lowercase before lookup.** OpenSSH 10.4 switched `sshd -G` to mixed-case directives and 10.6 carries a "fix case for ssh -G option output" bugfix; a client that prints `IdentityFile` / `HostName` would have silently dropped every identity file and the resolved HostName. ssh_config keywords are case-insensitive, so the parser now treats them that way (OpenSSH 10.6p1 itself still prints lowercase).
+- `src/tests/cli-lifecycle.test.ts` no longer fails on a loaded Windows box after every test passed: its cleanup hook, which deletes the planted Node hard links, now has 120 s instead of vitest's 10 s default.
+
 ## [0.20.0] — 2026-11-23
 
 ### Security

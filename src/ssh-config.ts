@@ -20,7 +20,14 @@ export function parseSshConfigOutput(stdout: string): {
   for (const line of stdout.split(/\r?\n/)) {
     const spaceIdx = line.indexOf(" ");
     if (spaceIdx > 0) {
-      const key = line.substring(0, spaceIdx);
+      // ssh_config keywords are case-insensitive, and every consumer looks keys
+      // up in lowercase (`identityfile`, `hostname`, `proxyjump`). `ssh -G` has
+      // always printed them lowercase -- still so on OpenSSH 10.6p1 -- but
+      // OpenSSH 10.4 switched `sshd -G` to mixed case ("PubkeyAuthentication")
+      // and 10.6 touched the case of `ssh -G` output too. Folding here means a
+      // client that ever prints `IdentityFile` / `HostName` cannot silently drop
+      // every identity file and the resolved HostName.
+      const key = line.substring(0, spaceIdx).toLowerCase();
       const value = line.substring(spaceIdx + 1);
       if (key === "identityfile") {
         identityFiles.push(value);
