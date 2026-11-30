@@ -86,14 +86,17 @@
  * wired up here.
  *
  * MINIMUM OAM VERSION
- * The latest oam release, 0.21.1 -- bump OAM_MIN when oam ships a newer one.
+ * The latest oam release, 0.22.0 -- bump OAM_MIN when oam ships a newer one.
  * Only the current oam is used and verified; an older one is passed over.
- * Verified on 0.21.1 through this launcher (`oam run bin/ssh-mcp.mjs`): MCP
- * initialize, tools/list (the same 21 tools as on Node) and tools/call on
- * ssh_key_list, ssh_config_lookup and ssh_agent_ensure. Also measured on 0.21.1
- * against a local ssh2 server, identical to Node 22: an ed25519 key file, an
- * ECDSA key file, a server whose only host key is ed25519, and curve25519-sha256
- * key exchange all complete an exec.
+ * Verified on 0.22.0 through this launcher (`oam run bin/ssh-mcp.mjs`, under
+ * SSH_MCP_RUNTIME=oam and auto): MCP initialize, tools/list (the same 21 tools
+ * as on Node) and tools/call on ssh_key_list, ssh_config_lookup and
+ * ssh_agent_ensure. Also measured on 0.22.0 against a local ssh2 server,
+ * identical to Node 26.13.1: an ed25519 key file, an ECDSA key file, an RSA key
+ * file, a server whose only host key is ed25519, ecdsa-sha2-nistp256 and
+ * rsa-sha2-512 host keys, and curve25519-sha256, ecdh-sha2-nistp256 and
+ * diffie-hellman-group14-sha256 key exchange all complete an exec; ssh2's probes
+ * report eddsaSupported = true and curve25519Supported = true.
  *
  * The floor is not cosmetic. Two things this server does were first fixed in
  * oam 0.18.0, so anyone taking it below that has to answer for both:
@@ -135,6 +138,16 @@
  * Password auth and an RSA private key file both worked, as did password auth
  * against an ECDSA host key.
  *
+ * Moving from 0.21.1 to 0.22.0 changed no code here. 0.22.0 moves oam's Node
+ * parity target to v26.13.1 (process.version now reports it), removes the APIs
+ * Node 26 removed (util.is*, SlowBuffer, the _stream_* builtins, top-level
+ * fs.F_OK & co) -- none of which this server or ssh2 1.17 uses (checked by grep
+ * of src/ and node_modules/ssh2/lib) -- adds node 26 surface (TLS
+ * X25519MLKEM768, crypto.createMac / argon2, --process-timeout), and makes a
+ * Windows pipe whose peer has gone close at once rather than 100-200 ms later,
+ * which only shortens how long a dead agent pipe lingers (oam CHANGELOG 0.22.0).
+ * 0.21.1 itself was an `oam update` alias and release-tooling fixes.
+ *
  * KNOWN LIMITS ON 0.20.2 -- CLOSED AS OF 0.21.1; kept as history, because the
  * messages and tests that once described them have been reworded and this is what
  * they were about. Four node:crypto gaps in oam 0.20.2, tracked as
@@ -161,7 +174,7 @@
  * As of oam 0.21.1 all four are fixed and all four cases pass, matching Node 22
  * (measured), and ssh2's own probes report eddsaSupported = true and
  * curve25519Supported = true. That is what allowed AUTO_PREFERS_OAM to return to
- * true and OAM_MIN to move to 0.21.1.
+ * true and the floor to move off 0.20.2 (to 0.21.1, at the time).
  *
  * Background, long before the current floor: before 0.9.0
  * `child_process.execFile` ran its arguments through a SHELL, `exec` accepted
@@ -200,17 +213,17 @@ import { fileURLToPath } from "node:url";
  * sockets (needed by ssh2's agent client, src/ssh.ts). See MINIMUM OAM VERSION
  * above.
  */
-const OAM_MIN = [0, 21, 1];
+const OAM_MIN = [0, 22, 0];
 
 /**
  * Whether `auto` (the default mode) prefers a usable oam over Node.
  *
  * TRUE again as of oam 0.21.1, which closed all four node:crypto gaps that made
- * this false (YawLabs/oam#489). Measured on oam 0.21.1 against a local ssh2
- * server, identical to Node 22: an ed25519 key file, an ECDSA key file, a server
- * whose only host key is ed25519, and curve25519-sha256 key exchange all complete
- * an exec. ssh2's own probes now report eddsaSupported = true and
- * curve25519Supported = true there. Also verified through this launcher on 0.21.1:
+ * this false (YawLabs/oam#489). Re-measured on oam 0.22.0 against a local ssh2
+ * server, identical to Node 26.13.1: an ed25519 key file, an ECDSA key file, a
+ * server whose only host key is ed25519, and curve25519-sha256 key exchange all
+ * complete an exec. ssh2's own probes report eddsaSupported = true and
+ * curve25519Supported = true there. Also verified through this launcher on 0.22.0:
  * MCP initialize, tools/list (the same 21 tools) and tools/call on ssh_key_list,
  * ssh_config_lookup and ssh_agent_ensure.
  *
@@ -340,7 +353,7 @@ function parseVersion(text) {
 
 /**
  * `oam --version` output -> [major, minor, patch], or null unless it carries
- * oam's own banner ("oam 0.21.1" at the start of a line). Any x.y.z is NOT
+ * oam's own banner ("oam 0.22.0" at the start of a line). Any x.y.z is NOT
  * enough: an OAM_BIN (or an oam.exe on disk) that is really another program --
  * node prints "v22.22.2" -- would clear the floor, and the launcher would then
  * spawn `<it> run dist/index.js`, which dies with no Node fallback because the
