@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.1] — 2026-11-29
+
 ### Changed
 - **The oam floor is now 0.22.0** (the latest oam release). The launcher no longer serves on oam 0.21.x: `auto` passes it over for a newer oam or Node, and `SSH_MCP_RUNTIME=oam` exits 1 naming it. No code changed for the move -- 0.22.0's Node 26 parity target removes APIs (`util.is*`, `SlowBuffer`, the `_stream_*` builtins) that neither this server nor ssh2 1.17 uses. Verified on oam 0.22.0 through the launcher under `SSH_MCP_RUNTIME=oam` and `auto` (MCP `initialize`, `tools/list` with the same 21 tools, `tools/call` on `ssh_key_list`, `ssh_config_lookup`, `ssh_agent_ensure`), and against a local ssh2 server, identical to Node 26.13.1: ed25519, ECDSA and RSA key files, ed25519-only, ECDSA and `rsa-sha2-512` host keys, and `curve25519-sha256`, `ecdh-sha2-nistp256` and `diffie-hellman-group14-sha256` key exchange all complete an exec. An agent-only `ssh_exec` with an ed25519 key in Git for Windows' `ssh-agent` now also passes on oam, which the README previously listed as verified on Node only.
 - The README's Yaw MCP floor is now 1.1.18 (`scripts/check-yaw-mcp-floor.mjs`); 1.1.18 still grades with `@yawlabs/mcp-compliance` `^0.20.4`, so that devDependency is unchanged.
