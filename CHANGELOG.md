@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Windows: a ProxyCommand dies with a force-killed ssh-mcp.** The command ran as `cmd.exe /d /s /c "<command>"`, so the real relay was `cmd.exe`'s child, and the kill-on-close job Node puts every child in lets such grandchildren break away silently: when ssh-mcp was force-killed (TerminateProcess, which is what an MCP client's SIGTERM/SIGKILL escalation does on Windows, e.g. while a call is still in flight at shutdown), the relay kept running. The program is now started directly when it resolves (current directory, then `PATH` with `PATHEXT`, as `cmd.exe` searches) to a `.exe` or `.com` and the line has no `cmd.exe` syntax (`& | < > ^ ( )` outside double quotes; `%`, `!` or U+FEFF anywhere), and it receives exactly the command line `cmd.exe` would hand it (measured byte for byte on 67 lines); it is then the direct child and dies with ssh-mcp. Anything else (a `.bat`/`.cmd` shim, a builtin, metacharacters, `%VAR%`, an unresolvable name) still goes through `cmd.exe` as before. Processes the program itself starts (`aws ssm start-session`'s `session-manager-plugin.exe`) can still outlive a force-kill; a normal shutdown kills the whole tree.
+
+### Security
+- **The lockfile's `cross-spawn` is 7.1.2** (was 7.0.6), closing GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f (Windows command and argument injection). It reaches ssh-mcp only through `@modelcontextprotocol/sdk`'s client stdio transport, which the server never loads, and a fresh install already resolved the SDK's `^7.0.5` to 7.1.2; this updates the repo's own lockfile.
+
 ## [1.0.0] — 2026-12-09
 
 ### Security
