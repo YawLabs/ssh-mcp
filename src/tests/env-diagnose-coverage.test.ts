@@ -157,7 +157,9 @@ import {
   checkSshConfig,
   checkSshKeys,
   diagnose,
+  keyscanCommand,
   probeSshConnection,
+  replaceHostKeyCommand,
   runArgs,
 } from "../diagnose.js";
 import {
@@ -362,28 +364,27 @@ describe("checkGitSsh classifies each provider's real transcript", () => {
       expect(checkGitSsh("github.com").message).toContain("Permission denied for github.com");
     });
 
-    it("maps 'Host key verification failed' (unknown host under BatchMode, or a changed key) to the fix tool", () => {
-      // The default StrictHostKeyChecking=ask cannot prompt under BatchMode, so an
-      // unknown github.com fails exactly like a changed key.
+    it("maps a bare 'Host key verification failed' to a changed key and the replace command", () => {
+      // The check runs with accept-new (the probe's options), so an unknown host is
+      // accepted; a bare refusal is a key that differs from the pinned one.
       sshSays("Host key verification failed.");
       const r = checkGitSsh("github.com");
       expect(r.status).toBe("error");
       expect(r.message).toBe(
-        "Host key verification failed for github.com: it is either not in known_hosts (BatchMode cannot prompt to add it) or its key changed. Fix with ssh_known_hosts_fix.",
+        `Host key verification failed for github.com: the key it presented does not match the one pinned in known_hosts (the key changed, or something is intercepting the connection). Nothing was written to known_hosts. If the change is expected: ${replaceHostKeyCommand("github.com", 22)}`,
       );
     });
 
-    it("maps BatchMode's unknown-host transcript (host-key-unknown) to the same fix tool", () => {
-      // What a fresh machine actually prints: BatchMode turns the default `ask` into
-      // strict checking, so ssh names the missing key before the generic last line.
-      // classifySshProbe reads this as host-key-unknown, a separate case label.
+    it("maps a strict-mode unknown-host transcript (host-key-unknown) to the keyscan command", () => {
+      // Under SSH_MCP_STRICT_HOSTKEYS the check runs StrictHostKeyChecking=yes, and ssh
+      // names the missing key before the generic last line.
       sshSays(
         "No ED25519 host key is known for github.com and you have requested strict checking.\nHost key verification failed.",
       );
       const r = checkGitSsh("github.com");
       expect(r.status).toBe("error");
       expect(r.message).toBe(
-        "Host key verification failed for github.com: it is either not in known_hosts (BatchMode cannot prompt to add it) or its key changed. Fix with ssh_known_hosts_fix.",
+        `Host key verification failed for github.com: it is not in known_hosts and SSH_MCP_STRICT_HOSTKEYS is on, so it is refused. To pin it: ${keyscanCommand("github.com", 22)}`,
       );
     });
 
@@ -422,12 +423,16 @@ describe("checkGitSsh classifies each provider's real transcript", () => {
   });
 
   describe("invocation", () => {
-    it("runs exactly `ssh -T -o ConnectTimeout=5 -o BatchMode=yes -- <user>@<host>`", () => {
+    it("runs `ssh -T <probe isolation -o flags> -F <cfg> -- <user>@<host>`", () => {
+      // The probe's known_hosts isolation, pinned in full by gitcheck-isolation.test.ts.
       sshSays(GITHUB);
       checkGitSsh("github.com");
       expect(calls).toHaveLength(1);
       expect(calls[0].cmd).toBe("ssh");
-      expect(calls[0].args).toEqual(["-T", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", "--", "git@github.com"]);
+      const args = calls[0].args;
+      expect(args[0]).toBe("-T");
+      expect(args).toEqual(expect.arrayContaining(["ConnectTimeout=5", "BatchMode=yes", "UpdateHostKeys=no", "-F"]));
+      expect(args.slice(-2)).toEqual(["--", "git@github.com"]);
     });
 
     it("rejects a user that ssh would parse as an option, BEFORE spawning ssh", () => {
@@ -1163,7 +1168,11 @@ describe("ensureAgent spawns an agent on Unix and killStartedAgent reaps it", ()
 
     expect(r).toEqual({ status: "ok", message: `Key loaded: ${join(homedir(), ".ssh", "id_ed25519")}` });
     expect(calls.map((c) => c.cmd)).toEqual(["ssh-agent", "ssh-add"]);
-    expect(calls[1].env).toBeUndefined(); // inherited, not an override
+    // The child env is runArgs' copy of process.env at call time (loadKey always adds
+    // SSH_ASKPASS_REQUIRE), so it carries the SSH_AUTH_SOCK startAgent exported, and no
+    // override of its own.
+    expect(calls[1].env?.SSH_AUTH_SOCK).toBe(SOCK);
+    expect(calls[1].env?.SSH_ASKPASS_REQUIRE).toBe("never");
     expect(seen).toEqual([SOCK]);
   });
 
@@ -1379,6 +1388,8 @@ describe("checkSshAgent -- both platform branches", () => {
 // ===========================================================================
 
 describe("probeSshConnection builds the ssh argv it claims to", () => {
+  // `-F <temp file>` carries the same options to ProxyJump hops (probe-proxyjump.test.ts);
+  // its path is random, so only its shape is pinned here.
   const expectedArgs = (host: string, port: string) => [
     "-o",
     "ConnectTimeout=5",
@@ -1392,6 +1403,8 @@ describe("probeSshConnection builds the ssh argv it claims to", () => {
     "GlobalKnownHostsFile=/dev/null",
     "-o",
     "UpdateHostKeys=no",
+    "-F",
+    expect.stringMatching(/ssh-mcp-probe-[^/]+\/ssh_config$/),
     "-p",
     port,
     "--",
@@ -1491,7 +1504,7 @@ describe("probeSshConnection builds the ssh argv it claims to", () => {
         expect(message).toContain("pinned in known_hosts only for port 22");
         expect(message).toContain("OpenSSH's strict checking");
         expect(message).toContain("ssh_exec accepts it only if the key matches the port-22 entry");
-        expect(message).toContain('ssh-keyscan -H -p 2222 "box.example.test" >> ~/.ssh/known_hosts');
+        expect(message).toContain(keyscanCommand("box.example.test", 2222));
         expect(message).not.toContain("is not in known_hosts");
       }
       expect(calls.filter((c) => c.cmd === "ssh-keygen").map((c) => c.args)).toEqual([
@@ -1512,9 +1525,105 @@ describe("probeSshConnection builds the ssh argv it claims to", () => {
     });
 
     it("does not look up the bare entry on port 22, where it IS the port's own entry", () => {
-      execHandler = (cmd) => (cmd === "ssh" ? { fail: true, stderr: REFUSAL } : { stdout: "# found" });
+      // On port 22 OpenSSH names the host bare, not as [host]:port.
+      const PORT22_REFUSAL = REFUSAL.replace("[box.example.test]:2222", "box.example.test");
+      execHandler = (cmd) => (cmd === "ssh" ? { fail: true, stderr: PORT22_REFUSAL } : { stdout: "# found" });
 
       expect(testConnection("box.example.test", 22).message).toMatch(/is not in known_hosts/);
+      expect(calls.some((c) => c.cmd === "ssh-keygen")).toBe(false);
+    });
+  });
+
+  describe("strict refusal of an alias whose key is pinned under the alias only", () => {
+    // `web` -> HostName 10.0.0.5. known_hosts holds `web` (what ssh_known_hosts_fix wrote
+    // before it resolved aliases) but not 10.0.0.5. ssh_exec's verifier checks the union,
+    // so it accepts; OpenSSH's strict check looks up the HostName and refuses. Saying
+    // "not in known_hosts" contradicts ssh_known_hosts / ssh_exec.
+    const REFUSAL =
+      "No ED25519 host key is known for 10.0.0.5 and you have requested strict checking.\nHost key verification failed.";
+    const aliasPinned = (cmd: string, args: string[]): FakeRun => {
+      if (cmd === "ssh" && args[0] === "-G") return { stdout: "hostname 10.0.0.5\nport 22\n" };
+      if (cmd === "ssh") return { fail: true, stderr: REFUSAL };
+      if (cmd === "ssh-keygen" && args[0] === "-F" && args[1] === "web") return { stdout: "# Host web found: line 1" };
+      return { stdout: "" };
+    };
+
+    it("says so in both checkConnectivity and testConnection", () => {
+      execHandler = aliasPinned;
+      for (const message of [
+        checkConnectivity("web", undefined, { host: "10.0.0.5", port: 22, fromConfig: true }).message,
+        testConnection("web").message,
+      ]) {
+        expect(message).toContain("pinned under the alias only; OpenSSH looks up the HostName");
+        expect(message).toContain('"10.0.0.5"');
+        expect(message).toContain(keyscanCommand("10.0.0.5"));
+        expect(message).not.toContain("is not in known_hosts");
+      }
+    });
+
+    it("keeps the 'not in known_hosts' wording when the alias is not pinned either", () => {
+      execHandler = (cmd, args) => (cmd === "ssh-keygen" ? { stdout: "" } : aliasPinned(cmd, args));
+      expect(testConnection("web").message).toMatch(/is not in known_hosts and SSH_MCP_STRICT_HOSTKEYS is on/);
+    });
+
+    it("makes no alias-only claim when the HostName is pinned too", () => {
+      // Both names pinned, yet strict mode refused: the refusal cannot be about the
+      // HostName, so "pinned under the alias only" and its keyscan advice would be false.
+      execHandler = (cmd, args) =>
+        cmd === "ssh-keygen" && args[0] === "-F" && args[1] === "10.0.0.5"
+          ? { stdout: "# Host 10.0.0.5 found: line 2" }
+          : aliasPinned(cmd, args);
+      for (const message of [
+        checkConnectivity("web", undefined, { host: "10.0.0.5", port: 22, fromConfig: true }).message,
+        testConnection("web").message,
+      ]) {
+        expect(message).not.toContain("pinned under the alias only");
+      }
+    });
+
+    it("blames the unpinned ProxyJump hop the refusal names, not the alias or its HostName", () => {
+      // The reviewer's repro: web -> 10.0.0.5 via bastion, both web and 10.0.0.5
+      // pinned, strict mode refuses bastion (the -F file makes hops strict too).
+      const HOP_REFUSAL =
+        "No ED25519 host key is known for bastion and you have requested strict checking.\nHost key verification failed.";
+      execHandler = (cmd, args) => {
+        if (cmd === "ssh" && args[0] === "-G") return { stdout: "hostname 10.0.0.5\nport 22\nproxyjump bastion\n" };
+        if (cmd === "ssh") return { fail: true, stderr: HOP_REFUSAL };
+        if (cmd === "ssh-keygen" && args[0] === "-F" && (args[1] === "web" || args[1] === "10.0.0.5")) {
+          return { stdout: `# Host ${args[1]} found: line 1` };
+        }
+        return { stdout: "" };
+      };
+      for (const message of [
+        checkConnectivity("web", undefined, { host: "10.0.0.5", port: 22, fromConfig: true }).message,
+        testConnection("web").message,
+      ]) {
+        expect(message).not.toContain("pinned under the alias only");
+        expect(message).not.toContain('ssh-keyscan -H "10.0.0.5"');
+        expect(message).toContain('"bastion"');
+      }
+    });
+
+    it("makes no alias-only claim when the refusal names a HostKeyAlias rather than the HostName", () => {
+      // HostKeyAlias=webkey: OpenSSH looks up "webkey", so keyscan advice for the
+      // HostName would not clear the refusal.
+      const HKA_REFUSAL =
+        "No ED25519 host key is known for webkey and you have requested strict checking.\nHost key verification failed.";
+      execHandler = (cmd, args) =>
+        cmd === "ssh" && args[0] !== "-G" ? { fail: true, stderr: HKA_REFUSAL } : aliasPinned(cmd, args);
+      const message = testConnection("web").message;
+      expect(message).not.toContain("pinned under the alias only");
+      expect(message).toContain('"webkey"');
+    });
+
+    it("looks nothing up under the alias when ssh_config does not rename the host", () => {
+      const ownRefusal = REFUSAL.replace("10.0.0.5", "box.example.test");
+      execHandler = (cmd, args) => {
+        if (cmd === "ssh" && args[0] === "-G") return { stdout: "hostname box.example.test\n" };
+        if (cmd === "ssh") return { fail: true, stderr: ownRefusal };
+        return aliasPinned(cmd, args);
+      };
+      expect(testConnection("box.example.test").message).toMatch(/is not in known_hosts/);
       expect(calls.some((c) => c.cmd === "ssh-keygen")).toBe(false);
     });
   });
@@ -1572,7 +1681,8 @@ describe("probeSshConnection builds the ssh argv it claims to", () => {
     const r = testConnection("box.example.test", 2222);
     expect(r.status).toBe("ok");
     expect(r.message).toContain("box.example.test:2222");
-    expect(calls[0].args).toEqual(expectedArgs("box.example.test", "2222"));
+    // calls[0] is the `ssh -G` that resolves the known_hosts target.
+    expect(calls.find((c) => c.args[0] !== "-G")?.args).toEqual(expectedArgs("box.example.test", "2222"));
   });
 
   it("carries the port into the diagnose() connectivity check too", () => {
@@ -1582,10 +1692,10 @@ describe("probeSshConnection builds the ssh argv it claims to", () => {
     expect(calls[0].args).toEqual(expectedArgs("box.example.test", "2222"));
   });
 
-  it("uses port 22 when the diagnose() check is called without one", () => {
+  it("passes no -p when the diagnose() check is called without one, so ssh_config's Port applies", () => {
     execHandler = () => ({ stdout: "SSH_OK" });
     checkConnectivity("box.example.test");
-    expect(calls[0].args).toEqual(expectedArgs("box.example.test", "22"));
+    expect(calls[0].args).toEqual(expectedArgs("box.example.test", "22").filter((a) => a !== "-p" && a !== "22"));
   });
 });
 
@@ -1758,7 +1868,7 @@ describe("G1 -- diagnose() assembles suggestions and the overall ladder", () => 
 
     expect(report.suggestions).toContain('Start ssh-agent: eval "$(ssh-agent -s)"');
     expect(report.suggestions).toContain('Generate a key: ssh-keygen -t ed25519 -C "your@email.com"');
-    expect(report.suggestions).toContain('Add host key: ssh-keyscan -H "web1.test" >> ~/.ssh/known_hosts');
+    expect(report.suggestions).toContain(`Add host key: ${keyscanCommand("web1.test")}`);
   });
 
   it("suggests the Windows service, not `eval $(ssh-agent -s)`, for a dead agent on win32", () => {
@@ -1813,13 +1923,15 @@ describe("G1 -- diagnose() assembles suggestions and the overall ladder", () => 
   });
 
   it("builds port-aware known_hosts suggestions on a non-default port", () => {
+    // POSIX pinned: the win32 changed-key remedy is a single "Replace" line (below).
+    setPlatform("linux");
     scriptMachine({ known: { fail: true, stderr: "" }, conn: { fail: true, stderr: "Host key verification failed." } });
     setEnv("SSH_AUTH_SOCK", "/tmp/agent.sock");
 
     const report = diagnose("web1.test", 2222);
 
     // Scanning port 22 (or removing the bare entry) for a :2222 host fixes nothing.
-    expect(report.suggestions).toContain('Add host key: ssh-keyscan -H -p 2222 "web1.test" >> ~/.ssh/known_hosts');
+    expect(report.suggestions).toContain(`Add host key: ${keyscanCommand("web1.test", 2222)}`);
     expect(report.suggestions).toContain('Remove stale host key: ssh-keygen -R "[web1.test]:2222"');
   });
 
@@ -1845,13 +1957,30 @@ describe("G1 -- diagnose() assembles suggestions and the overall ladder", () => 
   });
 
   it("adds the host-key-verification pair from the same prose coupling", () => {
+    setPlatform("linux");
     scriptMachine({ conn: { fail: true, stderr: "Host key verification failed." } });
-    process.env.SSH_AUTH_SOCK = "/tmp/agent.sock";
+    setEnv("SSH_AUTH_SOCK", "/tmp/agent.sock");
 
     const report = diagnose("web1.test");
 
     expect(report.suggestions).toContain('Remove stale host key: ssh-keygen -R "web1.test"');
-    expect(report.suggestions).toContain('Re-add host key: ssh-keyscan -H "web1.test" >> ~/.ssh/known_hosts');
+    expect(report.suggestions).toContain(`Re-add host key: ${keyscanCommand("web1.test")}`);
+  });
+
+  it("on win32 the changed-key remedy is ONE line led by ssh_known_hosts_fix, not remove-then-fix", () => {
+    // ssh_known_hosts_fix already removes the stale key, so a separate
+    // `ssh-keygen -R` suggestion ahead of it would be a redundant first step.
+    setPlatform("win32");
+    scriptMachine({ conn: { fail: true, stderr: "Host key verification failed." } });
+    setEnv("SSH_AUTH_SOCK", "/tmp/agent.sock");
+
+    const report = diagnose("web1.test", 2222);
+
+    expect(report.suggestions).toContain(
+      `Replace stale host key: ${replaceHostKeyCommand("web1.test", 2222, "win32")}`,
+    );
+    expect(report.suggestions.join("\n")).not.toContain("Remove stale host key");
+    expect(report.suggestions.join("\n")).not.toContain("Re-add host key");
   });
 
   it("resolves `overall` as error > warning > ok, not by counting", () => {
@@ -1936,7 +2065,7 @@ describe("G3 -- checkKnownHosts' three outcomes, with the subprocess faked", () 
     // Strict mode DOES refuse a key the bare entry does not match (unknown-host-strict
     // in buildHostVerifier), so "accepted unverified" must carry that qualifier.
     expect(result.message).toContain("accepted unverified (or refused when SSH_MCP_STRICT_HOSTKEYS=1)");
-    expect(result.message).toContain('ssh-keyscan -H -p 2222 "web1.test" >> ~/.ssh/known_hosts');
+    expect(result.message).toContain(keyscanCommand("web1.test", 2222));
     expect(calls.map((c) => c.args[1])).toEqual(["[web1.test]:2222", "web1.test"]);
   });
 
@@ -1955,7 +2084,7 @@ describe("G3 -- checkKnownHosts' three outcomes, with the subprocess faked", () 
     const report = diagnose("web1.test", 2222);
 
     expect(report.checks.find((c) => c.name === "Known Hosts")?.status).toBe("warning");
-    expect(report.suggestions).toContain('Add host key: ssh-keyscan -H -p 2222 "web1.test" >> ~/.ssh/known_hosts');
+    expect(report.suggestions).toContain(`Add host key: ${keyscanCommand("web1.test", 2222)}`);
   });
 
   it("looks up an IPv6 host by its BARE address at the default port", () => {
@@ -1975,7 +2104,7 @@ describe("G3 -- checkKnownHosts' three outcomes, with the subprocess faked", () 
 
     expect(message).not.toContain("prompt");
     expect(message).toContain("SSH_MCP_STRICT_HOSTKEYS=1");
-    expect(message).toContain('ssh-keyscan -H -p 2222 "::1" >> ~/.ssh/known_hosts');
+    expect(message).toContain(keyscanCommand("::1", 2222));
   });
 
   it("warns when known_hosts does not exist at all, without spawning anything", () => {
@@ -2129,6 +2258,34 @@ describe("G7 -- configLookup's error branch and field mapping", () => {
       expect(result.identityFile).toEqual(["~/.ssh/prod_ed25519"]);
       expect(result.proxyJump).toBe("bastion.test");
       expect(result.raw).toContain("hostname 10.0.0.5");
+    }
+  });
+
+  it("exposes every value of a repeated keyword in `multi`, leaving `all` last-wins", () => {
+    // `ssh -G` prints one line per LocalForward / SendEnv / CertificateFile value
+    // (ssh-config-multivalue.test.ts has the real captures); `all` alone kept only the last.
+    execHandler = () => ({
+      stdout: [
+        "hostname 10.0.0.5",
+        "localforward 8080 [localhost]:80",
+        "localforward 8443 [localhost]:443",
+        "identityfile ~/.ssh/id_a",
+        "identityfile ~/.ssh/id_b",
+        "sendenv LANG",
+        "sendenv FOO",
+      ].join("\r\n"),
+    });
+
+    const result = configLookup("prod");
+
+    expect("error" in result).toBe(false);
+    if (!("error" in result)) {
+      expect(result.multi.localforward).toEqual(["8080 [localhost]:80", "8443 [localhost]:443"]);
+      expect(result.multi.sendenv).toEqual(["LANG", "FOO"]);
+      expect(result.multi.identityfile).toEqual(["~/.ssh/id_a", "~/.ssh/id_b"]);
+      expect(result.identityFile).toEqual(["~/.ssh/id_a", "~/.ssh/id_b"]);
+      expect(result.all.localforward).toBe("8443 [localhost]:443");
+      expect(result.all.identityfile).toBeUndefined();
     }
   });
 

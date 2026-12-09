@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  agentStartSuggestion,
   bracketedIpv6Inner,
   checkKnownHosts,
   diagnose,
@@ -7,6 +8,9 @@ import {
   isInternationalHostname,
   isValidHostname,
   isValidSshHost,
+  keyscanCommand,
+  replaceHostKeyCommand,
+  WINDOWS_AGENT_START_COMMAND,
 } from "../diagnose.js";
 
 describe("isValidHostname", () => {
@@ -175,5 +179,53 @@ describe("diagnose", () => {
     const report = diagnose("host; rm -rf /");
     expect(report.overall).toBe("error");
     expect(report.checks[0].name).toBe("Input Validation");
+  });
+});
+
+// On Windows, `>>` in PowerShell 5.1 writes UTF-16LE (OpenSSH cannot read the
+// appended line) and cmd.exe does not expand `~`, so the POSIX one-liner is wrong
+// there. win32 points at ssh_known_hosts_fix first, then an ASCII Out-File append.
+describe("keyscanCommand / replaceHostKeyCommand per platform", () => {
+  it("POSIX keeps the >> ~/.ssh/known_hosts one-liner", () => {
+    expect(keyscanCommand("web1.test", 22, "linux")).toBe('ssh-keyscan -H "web1.test" >> ~/.ssh/known_hosts');
+    expect(keyscanCommand("web1.test", 2222, "darwin")).toBe(
+      'ssh-keyscan -H -p 2222 "web1.test" >> ~/.ssh/known_hosts',
+    );
+    expect(replaceHostKeyCommand("web1.test", 2222, "linux")).toBe(
+      'ssh-keygen -R "[web1.test]:2222" && ssh-keyscan -H -p 2222 "web1.test" >> ~/.ssh/known_hosts',
+    );
+  });
+
+  it("win32 names ssh_known_hosts_fix first and never uses >> or ~", () => {
+    const cmd = keyscanCommand("web1.test", 2222, "win32");
+    expect(cmd).toMatch(/^run ssh_known_hosts_fix with host "web1\.test" and port 2222/);
+    expect(cmd).toContain(
+      'ssh-keyscan -H -p 2222 "web1.test" | Out-File -Append -Encoding ascii "$env:USERPROFILE\\.ssh\\known_hosts"',
+    );
+    expect(cmd).not.toContain(">>");
+    expect(cmd).not.toContain("~");
+    expect(keyscanCommand("::1", 22, "win32")).toContain('ssh-keyscan -H "::1" | Out-File');
+  });
+
+  it("win32 replace: the tool first, then a PowerShell-valid sequence (no &&)", () => {
+    const cmd = replaceHostKeyCommand("web1.test", 22, "win32");
+    expect(cmd).toMatch(/^run ssh_known_hosts_fix with host "web1\.test" and port 22/);
+    expect(cmd).toContain('ssh-keygen -R "web1.test"; ssh-keyscan -H "web1.test" | Out-File');
+    expect(cmd).not.toContain("&&");
+  });
+});
+
+describe("WINDOWS_AGENT_START_COMMAND", () => {
+  it("is the one spelling agentStartSuggestion uses on win32", () => {
+    const real = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    try {
+      expect(agentStartSuggestion()).toContain(WINDOWS_AGENT_START_COMMAND);
+    } finally {
+      if (real) Object.defineProperty(process, "platform", real);
+    }
+    expect(WINDOWS_AGENT_START_COMMAND).toBe(
+      "Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent",
+    );
   });
 });

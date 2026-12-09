@@ -4,8 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 
 // Resolve via import.meta.url so this works regardless of process.cwd(). The
-// file lives one level below the repo root in both layouts -- src/ under vitest,
-// dist/ for the compiled node:test run -- so the same hop reaches the root.
+// file lives in src/, one level below the repo root.
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 function readJson(rel: string): Record<string, unknown> {

@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,8 +14,9 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 //      runs on that throw path. Pointing ssh_read_file at a production log is an
 //      ordinary mistake; a regression buffers the whole file into a string and an
 //      MCP frame, and leaks one SFTP session per attempt.
-//   2. connectWithProxy's jump-client teardown on ALL THREE exits -- forwardOut
-//      failing, the target erroring, the target closing. A bastion with forwarding
+//   2. connectWithProxy's jump-client teardown on ALL FOUR exits -- forwardOut
+//      failing, the target erroring, the target closing, and the target's connect()
+//      throwing synchronously (an unparsable privateKey). A bastion with forwarding
 //      restricted (PermitOpen) fails at forwardOut, and without endJump every
 //      attempt leaves a live bastion connection behind. The close path is what
 //      backs the documented "jump connections close with the target".
@@ -41,7 +43,9 @@ const stubs = vi.hoisted(() => ({
   /** Non-null => forwardOut hands this error back instead of a stream. */
   forwardOutError: null as Error | null,
   /** How the TARGET dial (the one carrying `sock`) behaves once connected. */
-  targetOutcome: { kind: "ready" } as { kind: "ready" } | { kind: "error"; err: Error },
+  targetOutcome: { kind: "ready" } as { kind: "ready" } | { kind: "error"; err: Error } | { kind: "throw"; err: Error },
+  /** Every forwarded channel forwardOut handed back, each counting its own close() calls. */
+  streams: [] as any[],
   /** When true, a SECOND end() on a client throws -- proving endJump's try/catch. */
   endThrowsOnSecondCall: false,
   /**
@@ -71,6 +75,9 @@ vi.mock("ssh2", async () => {
       this.connectConfig = cfg;
       this.role = cfg.sock ? "target" : "jump";
       stubs.clients.push(this);
+      // ssh2 validates the config inside connect() itself, so e.g. "Cannot parse
+      // privateKey" escapes as a synchronous throw, never as an "error" event.
+      if (this.role === "target" && stubs.targetOutcome.kind === "throw") throw stubs.targetOutcome.err;
       queueMicrotask(() => {
         if (this.role === "jump") return void this.emit("ready");
         const outcome = stubs.targetOutcome;
@@ -91,7 +98,13 @@ vi.mock("ssh2", async () => {
     forwardOut(_srcIp: string, _srcPort: number, _dstHost: string, _dstPort: number, cb: (e: any, s?: any) => void) {
       queueMicrotask(() => {
         if (stubs.forwardOutError) return cb(stubs.forwardOutError);
-        cb(null, new EE());
+        const stream: any = new EE();
+        stream.closes = 0;
+        stream.close = () => {
+          stream.closes++;
+        };
+        stubs.streams.push(stream);
+        cb(null, stream);
       });
     }
   }
@@ -157,11 +170,15 @@ afterAll(() => rmSync(FIXTURE_ROOT, { recursive: true, force: true }));
 const FAKE_HOME = join(FIXTURE_ROOT, "home");
 stubs.home = FAKE_HOME;
 
-// Traditional PEM armor with no passphrase markers: looksLikePrivateKey says yes and
-// isEncryptedKey says no, so resolveConfig folds it in alongside the agent. That is
-// what gives the "the password suppressed it" assertions something to suppress.
+// A REAL unencrypted traditional-PEM RSA key: looksLikePrivateKey says yes and ssh2's
+// parser accepts it, so resolveConfig folds it in alongside the agent. That is what
+// gives the "the password suppressed it" assertions something to suppress. (A fake
+// body would now be skipped whenever an agent is configured: ssh2 cannot parse it.)
 const PLAIN_KEY = join(FIXTURE_ROOT, "id_plain");
-writeFileSync(PLAIN_KEY, "-----BEGIN RSA PRIVATE KEY-----\nZmFrZS1idXQtcGxhaW4=\n-----END RSA PRIVATE KEY-----\n");
+writeFileSync(
+  PLAIN_KEY,
+  generateKeyPairSync("rsa", { modulusLength: 1024 }).privateKey.export({ type: "pkcs1", format: "pem" }),
+);
 
 const WINDOWS_AGENT_PIPE = "\\\\.\\pipe\\openssh-ssh-agent";
 const FAKE_SOCK = "/tmp/ssh-mcp-io-agent.sock";
@@ -179,6 +196,7 @@ function setEnvironment(opts: { platform: NodeJS.Platform; authSock?: string }) 
 beforeEach(() => {
   stubs.sshConfigLines = null;
   stubs.clients.length = 0;
+  stubs.streams.length = 0;
   stubs.forwardOutError = null;
   stubs.targetOutcome = { kind: "ready" };
   stubs.endThrowsOnSecondCall = false;
@@ -585,6 +603,20 @@ describe("connectWithProxy jump-client teardown", () => {
 
     await expect(connectWithProxy(targetThrough("bastion.test"))).rejects.toThrow(/authentication methods failed/);
 
+    expect(jumpClient().ends).toBe(1);
+  });
+
+  it("ends the jump client AND closes the channel when the target's connect() throws", async () => {
+    // An unparsable privateKey makes ssh2's connect() throw synchronously, before any
+    // event can fire, so neither the error nor the close handler ever runs. The
+    // throw still rejects the Promise, but without its own teardown the forwarded
+    // channel and the authenticated bastion connection behind it stay open.
+    stubs.targetOutcome = { kind: "throw", err: new Error("Cannot parse privateKey: Unsupported key format") };
+
+    await expect(connectWithProxy(targetThrough("bastion.test"))).rejects.toThrow(/Cannot parse privateKey/);
+
+    expect(stubs.streams).toHaveLength(1);
+    expect(stubs.streams[0].closes).toBe(1);
     expect(jumpClient().ends).toBe(1);
   });
 

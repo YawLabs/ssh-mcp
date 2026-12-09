@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -98,9 +99,11 @@ function makeHome(withKey: boolean): string {
   mkdirSync(join(home, ".ssh"));
   writeFileSync(join(home, ".ssh", "known_hosts"), "");
   if (withKey) {
+    // A REAL key: with an agent configured, the identity walk skips a file ssh2
+    // cannot parse, so a fake body would never become "the offer" these tests read.
     writeFileSync(
       join(home, ".ssh", "id_ed25519"),
-      "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+      generateKeyPairSync("rsa", { modulusLength: 1024 }).privateKey.export({ type: "pkcs1", format: "pem" }),
     );
   }
   return home;
@@ -331,7 +334,9 @@ describe("a host-key failure reports the host key, not the agent", () => {
     edges.spawns = [];
     const err = enhanceSshError(new Error("Host denied (verification failed)"), "old.test", resolved) as Error;
     expect(sections(err.message)).toEqual(["Known Hosts", "Suggested fixes"]);
-    expect(err.message).toContain('Add host key: ssh-keyscan -H "old.test"');
+    // Platform-neutral: win32 leads with ssh_known_hosts_fix and pipes to Out-File (keyscanCommand).
+    expect(err.message).toContain("Add host key: ");
+    expect(err.message).toContain('ssh-keyscan -H "old.test"');
     expect(spawned("ssh-add")).toEqual([]);
   });
 });

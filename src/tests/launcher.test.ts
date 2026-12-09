@@ -1201,7 +1201,7 @@ describe("launcher: signal handling (POSIX only)", () => {
   }
 
   /** Start the launcher, wait for the child to announce itself, then signal it. */
-  function signalOnceAndWait(fixture: ReturnType<typeof signalLayout>) {
+  function signalOnceAndWait(fixture: ReturnType<typeof signalLayout>, signal: NodeJS.Signals = "SIGINT") {
     return new Promise<{ code: number | null; caught: string }>((resolveRun) => {
       const env: Record<string, string> = {};
       for (const [k, v] of Object.entries(process.env)) {
@@ -1224,7 +1224,7 @@ describe("launcher: signal handling (POSIX only)", () => {
         if (out.includes("CHILD_READY") && !sent) {
           sent = true;
           // One signal only. The escape hatch must not need a second press.
-          setTimeout(() => process.kill(proc.pid as number, "SIGINT"), 50);
+          setTimeout(() => process.kill(proc.pid as number, signal), 50);
         }
       });
       proc.on("exit", (code) => {
@@ -1272,6 +1272,317 @@ describe("launcher: signal handling (POSIX only)", () => {
     },
     15000,
   );
+
+  // A host that closes the terminal or ends its session SIGHUPs the launcher.
+  // Unforwarded, the default action killed the launcher and orphaned the child
+  // until stdin EOF (up to EOF_DRAIN_GRACE_MS in src/index.ts). This child
+  // records the hangup, then dies OF it, so the launcher must both forward it
+  // and mirror the signal death as 128 + SIGHUP(1).
+  const CHILD_HUP_DIES = [
+    'const fs = require("fs");',
+    'process.on("SIGHUP", () => { fs.writeFileSync(process.env.MARK, "SIGHUP"); process.removeAllListeners("SIGHUP"); process.kill(process.pid, "SIGHUP"); });',
+    'console.log("CHILD_READY");',
+    "setInterval(() => {}, 1000);",
+    "",
+  ].join("\n");
+
+  it.skipIf(!posix)("forwards SIGHUP and mirrors the child's hangup death as 129", async () => {
+    const r = await signalOnceAndWait(signalLayout(CHILD_HUP_DIES), "SIGHUP");
+    expect(r.caught).toBe("SIGHUP");
+    expect(r.code).toBe(129);
+  });
+
+  it.skipIf(!posix)(
+    "kills a child wedged on SIGHUP after the grace window, exiting 129",
+    async () => {
+      const wedged = 'process.on("SIGHUP", () => {}); console.log("CHILD_READY"); setInterval(() => {}, 1000);\n';
+      const r = await signalOnceAndWait(signalLayout(wedged), "SIGHUP");
+      expect(r.code).toBe(129);
+    },
+    15000,
+  );
+});
+
+describe("launcher: signalRelay() -- forwarding, escalation, and signals before 'spawn'", () => {
+  // The relay is pure (every effect is injected), so this runs on every
+  // platform, including the win32 box where the POSIX cases above are skipped.
+  type Relay = {
+    onSignal(sig: string): void;
+    started(): void;
+    failed(): boolean;
+    settled(): void;
+  };
+  type Effects = {
+    kills: string[];
+    exits: number[];
+    timers: Array<{ fn: () => void; ms: number; cleared: boolean }>;
+  };
+  const NUMBERS: Record<string, number> = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15, SIGKILL: 9 };
+
+  function load(forward: boolean): { relay: Relay; fx: Effects } {
+    const make = new Function(`${extract([/function signalRelay\(\{[\s\S]*?\n\}/])}\nreturn signalRelay;`)() as (
+      deps: unknown,
+    ) => Relay;
+    const fx: Effects = { kills: [], exits: [], timers: [] };
+    const relay = make({
+      forward,
+      kill: (sig: string) => fx.kills.push(sig),
+      exit: (code: number) => fx.exits.push(code),
+      signalNumber: (sig: string) => NUMBERS[sig],
+      setTimer: (fn: () => void, ms: number) => {
+        const t = { fn, ms, cleared: false };
+        fx.timers.push(t);
+        return t;
+      },
+      clearTimer: (t: { cleared: boolean }) => {
+        t.cleared = true;
+      },
+      escalateAfterMs: 2000,
+    });
+    return { relay, fx };
+  }
+
+  it("forwards SIGINT, SIGTERM and SIGHUP from the shipped forwarded set", () => {
+    expect(extract([/const FORWARDED_SIGNALS = \[[^\]]*\];/])).toBe(
+      'const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];',
+    );
+  });
+
+  it("forwards a signal to a started child and escalates to SIGKILL + 128+n on ONE timer", () => {
+    const { relay, fx } = load(true);
+    relay.started();
+    relay.onSignal("SIGHUP");
+    relay.onSignal("SIGHUP");
+    expect(fx.kills).toEqual(["SIGHUP", "SIGHUP"]);
+    expect(fx.timers).toHaveLength(1);
+    expect(fx.timers[0].ms).toBe(2000);
+    fx.timers[0].fn();
+    expect(fx.kills.at(-1)).toBe("SIGKILL");
+    expect(fx.exits).toEqual([129]);
+  });
+
+  it("holds a signal that arrives before 'spawn' and delivers it once the child starts", () => {
+    const { relay, fx } = load(true);
+    relay.onSignal("SIGTERM");
+    // Nothing is sent to a child that may not exist yet, and nothing exits.
+    expect(fx.kills).toEqual([]);
+    expect(fx.exits).toEqual([]);
+    expect(fx.timers).toHaveLength(0);
+    relay.started();
+    expect(fx.kills).toEqual(["SIGTERM"]);
+    expect(fx.timers).toHaveLength(1);
+    fx.timers[0].fn();
+    expect(fx.exits).toEqual([143]);
+  });
+
+  it("keeps the FIRST pre-spawn signal and delivers it exactly once", () => {
+    const { relay, fx } = load(true);
+    relay.onSignal("SIGINT");
+    relay.onSignal("SIGHUP");
+    relay.started();
+    expect(fx.kills).toEqual(["SIGINT"]);
+    fx.timers[0].fn();
+    expect(fx.exits).toEqual([130]);
+  });
+
+  it("exits 128+n instead of falling back when the spawn fails with a signal pending", () => {
+    const { relay, fx } = load(true);
+    relay.onSignal("SIGHUP");
+    expect(relay.failed()).toBe(true);
+    expect(fx.exits).toEqual([129]);
+    expect(fx.kills).toEqual([]);
+  });
+
+  it("lets the fallback run when the spawn fails with nothing pending", () => {
+    const { relay, fx } = load(true);
+    expect(relay.failed()).toBe(false);
+    expect(fx.exits).toEqual([]);
+  });
+
+  it("clears the escalation once the child is gone", () => {
+    const { relay, fx } = load(true);
+    relay.started();
+    relay.onSignal("SIGINT");
+    relay.settled();
+    expect(fx.timers[0].cleared).toBe(true);
+  });
+
+  it("never forwards when forwarding is off (Windows), but still escalates on the timer", () => {
+    const { relay, fx } = load(false);
+    relay.onSignal("SIGHUP");
+    relay.started();
+    expect(fx.kills).toEqual([]);
+    expect(fx.timers).toHaveLength(1);
+    fx.timers[0].fn();
+    expect(fx.kills).toEqual(["SIGKILL"]);
+    expect(fx.exits).toEqual([129]);
+  });
+
+  it("installs no signal handlers on the in-process path", () => {
+    const inProcess = extract([/async function runInProcess\(\) \{[\s\S]*?\n\}/]);
+    expect(inProcess).not.toMatch(/process\.on\(/);
+  });
+});
+
+describe("launcher: launchChild() -- signal handlers span the whole spawn() call", () => {
+  // launchChild as shipped, run against a fake spawn/process so the windows a
+  // real signal could land in -- INSIDE the synchronous spawn() call (libuv
+  // waits there for the child's exec), and between spawn() and 'spawn' -- are
+  // driven deterministically on every platform, win32 included.
+  type Listener = (...a: unknown[]) => void;
+  class FakeChild {
+    kills: string[] = [];
+    stdin = null;
+    private ls = new Map<string, Listener[]>();
+    on(ev: string, fn: Listener) {
+      this.ls.set(ev, [...(this.ls.get(ev) ?? []), fn]);
+      return this;
+    }
+    emit(ev: string, ...a: unknown[]) {
+      for (const fn of this.ls.get(ev) ?? []) fn(...a);
+    }
+    kill(sig: string) {
+      this.kills.push(sig);
+      return true;
+    }
+  }
+  type Harness = {
+    proc: {
+      exits: number[];
+      handlers: Map<string, Listener[]>;
+      raise(sig: string): void;
+    };
+    child: FakeChild;
+    fallbacks: unknown[];
+    run(opts: { signalDuringSpawn?: string; throwFromSpawn?: Error }): Promise<void>;
+  };
+
+  function harness(): Harness {
+    const handlers = new Map<string, Listener[]>();
+    const exits: number[] = [];
+    const proc = {
+      versions: {},
+      env: {},
+      exits,
+      handlers,
+      on(sig: string, fn: Listener) {
+        handlers.set(sig, [...(handlers.get(sig) ?? []), fn]);
+      },
+      off(sig: string, fn: Listener) {
+        handlers.set(
+          sig,
+          (handlers.get(sig) ?? []).filter((h) => h !== fn),
+        );
+      },
+      exit(code: number) {
+        exits.push(code);
+      },
+      raise(sig: string) {
+        const hs = handlers.get(sig) ?? [];
+        // No listener means Node's default action: the launcher dies.
+        if (hs.length === 0) exits.push(-1);
+        for (const h of hs) h();
+      },
+    };
+    const child = new FakeChild();
+    const fallbacks: unknown[] = [];
+    const h: Harness = {
+      proc,
+      child,
+      fallbacks,
+      async run({ signalDuringSpawn, throwFromSpawn }) {
+        const spawn = () => {
+          if (signalDuringSpawn) proc.raise(signalDuringSpawn);
+          if (throwFromSpawn) throw throwFromSpawn;
+          return child;
+        };
+        const onLaunchFailed = async (err: unknown) => {
+          // Record whether any signal handler was still installed when the
+          // fallback took over.
+          const live = [...handlers.values()].reduce((n, hs) => n + hs.length, 0);
+          fallbacks.push({ err, live });
+        };
+        const launchChild = new Function(
+          "spawn",
+          "process",
+          "constants",
+          "isWin",
+          "stripPermissionFlags",
+          "fallbackFailed",
+          "setTimeout",
+          "clearTimeout",
+          `${extract([
+            /const FORWARDED_SIGNALS = \[[^\]]*\];/,
+            /const ESCALATE_AFTER_MS = \d+;/,
+            /function signalRelay\(\{[\s\S]*?\n\}/,
+            /async function launchChild\(cmd, args, onLaunchFailed\) \{[\s\S]*?\n\}/,
+          ])}\nreturn launchChild;`,
+        )(
+          spawn,
+          proc,
+          { signals: { SIGHUP: 1, SIGINT: 2, SIGTERM: 15, SIGKILL: 9 } },
+          false,
+          (e: unknown) => e,
+          () => {},
+          () => ({}),
+          () => {},
+        ) as (cmd: string, args: string[], f: (e: unknown) => Promise<void>) => Promise<void>;
+        await launchChild("node", [], onLaunchFailed);
+      },
+    };
+    return h;
+  }
+
+  it("holds a signal raised INSIDE spawn() and delivers it once 'spawn' fires", async () => {
+    const h = harness();
+    await h.run({ signalDuringSpawn: "SIGHUP" });
+    // Handled, not the default action: the launcher is still alive.
+    expect(h.proc.exits).toEqual([]);
+    expect(h.child.kills).toEqual([]);
+    h.child.emit("spawn");
+    expect(h.child.kills).toEqual(["SIGHUP"]);
+  });
+
+  it("delivers a signal raised between spawn() returning and 'spawn'", async () => {
+    const h = harness();
+    await h.run({});
+    h.proc.raise("SIGTERM");
+    expect(h.proc.exits).toEqual([]);
+    h.child.emit("spawn");
+    expect(h.child.kills).toEqual(["SIGTERM"]);
+  });
+
+  it("exits 128+n, with no fallback, when spawn() throws after a signal was held", async () => {
+    const h = harness();
+    await h.run({ signalDuringSpawn: "SIGHUP", throwFromSpawn: new Error("EINVAL") });
+    expect(h.proc.exits).toEqual([129]);
+    expect(h.fallbacks).toEqual([]);
+  });
+
+  it("removes every handler before the fallback when spawn() throws with nothing held", async () => {
+    const h = harness();
+    const err = new Error("EINVAL");
+    await h.run({ throwFromSpawn: err });
+    expect(h.proc.exits).toEqual([]);
+    expect(h.fallbacks).toEqual([{ err, live: 0 }]);
+  });
+
+  it("removes every handler before the fallback on an async 'error' with nothing held", async () => {
+    const h = harness();
+    await h.run({});
+    const err = new Error("ENOENT");
+    h.child.emit("error", err);
+    expect(h.fallbacks).toEqual([{ err, live: 0 }]);
+  });
+
+  it("exits 128+n, with no fallback, on an async 'error' after a held signal", async () => {
+    const h = harness();
+    await h.run({});
+    h.proc.raise("SIGINT");
+    h.child.emit("error", new Error("ENOENT"));
+    expect(h.proc.exits).toEqual([130]);
+    expect(h.fallbacks).toEqual([]);
+  });
 });
 
 describe("launcher: errSync()", () => {

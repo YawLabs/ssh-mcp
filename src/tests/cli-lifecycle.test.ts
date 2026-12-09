@@ -62,11 +62,12 @@ function mkLayout(prefix: string): string {
 // src/index.ts is pure runtime wiring -- no exports, and every line of it runs
 // at import time -- so the only honest test is to execute it. It is also
 // type-annotation-free, so the file is already valid ESM: copying it to
-// <tmp>/index.mjs and rewriting only its four import specifiers runs the REAL
-// source rather than a paraphrase of it.
+// <tmp>/index.mjs and rewriting only its five import specifiers (the static
+// ./version.js, and the four main() loads with import()) runs the REAL source
+// rather than a paraphrase of it.
 //
-// Three specifiers point at stubs so the test observes the lifecycle instead of
-// opening SSH sockets; the fourth (the MCP SDK) becomes an absolute file URL
+// Four specifiers point at stubs so the test observes the lifecycle instead of
+// opening SSH sockets; the fifth (the MCP SDK) becomes an absolute file URL
 // because the temp dir has no node_modules to resolve a bare specifier against.
 // The SDK itself stays REAL -- StdioServerTransport's own stdin handling is
 // precisely the mechanism the EOF test is about.
@@ -78,10 +79,15 @@ const STUB_VERSION = "9.9.9-stub";
 /** How long the stub server takes to answer a `slow` request. */
 const SLOW_MS = 600;
 
+/** A stand-in for a module whose load fails: ssh2 tripping on a runtime crypto gap, say. */
+const THROWING_MODULE = 'throw new Error("HEAVY_MODULE_LOAD_FAILED");\n';
+
 // Every stub records what it was asked to do, in order, to a FILE rather than
 // to stdout: a process.on("exit") handler must be synchronous, and an async
 // stdout write issued from one is truncated by the exiting process on Windows
 // pipes -- the same hazard bin/ssh-mcp.mjs uses errSync for.
+const STUB_VERSION_MODULE = "export const version = process.env.STUB_VERSION;\n";
+
 const STUB_ENV = [
   'import { appendFileSync } from "node:fs";',
   'export function killStartedAgent() { appendFileSync(process.env.MARK, "kill\\n"); }',
@@ -107,7 +113,6 @@ const STUB_POOL = [
 // of an ssh_exec stuck on a hung remote.
 const STUB_SERVER_MODULE = [
   'import { appendFileSync } from "node:fs";',
-  "export const version = process.env.STUB_VERSION;",
   "export function createServer() {",
   "  let closed = false;",
   "  const cancelled = new Set();",
@@ -158,14 +163,21 @@ const EOF_GRACE_SRC = "const EOF_DRAIN_GRACE_MS = 5 * 60_000;";
  *   grace timer fire without waiting the real five minutes. Test-only: the
  *   shipped source keeps its constant, and only this throwaway copy changes.
  */
-function makeServerLayout(opts: { graceMs?: number } = {}): ServerLayout {
+/**
+ * @param brokenServerModules every module src/index.ts loads besides
+ *   ./version.js (the SDK's stdio transport, env, pool, server) throws at load,
+ *   the way a runtime gap in ssh2's import-time crypto probing would.
+ */
+function makeServerLayout(opts: { graceMs?: number; brokenServerModules?: boolean } = {}): ServerLayout {
   const dir = mkLayout("ssh-mcp-index-");
   let src = readFileSync(INDEX_SRC, "utf8");
 
   // Rewrite each import, and fail loudly rather than silently testing an
   // unpatched copy if a specifier is ever renamed or reformatted.
+  const broken = opts.brokenServerModules === true;
   const rewrites: Array<[string, string]> = [
-    ['"@modelcontextprotocol/sdk/server/stdio.js"', JSON.stringify(SDK_STDIO_URL)],
+    ['"./version.js"', '"./version.mjs"'],
+    ['"@modelcontextprotocol/sdk/server/stdio.js"', broken ? '"./sdk-stdio.mjs"' : JSON.stringify(SDK_STDIO_URL)],
     ['"./env.js"', '"./env.mjs"'],
     ['"./pool.js"', '"./pool.mjs"'],
     ['"./server.js"', '"./server.mjs"'],
@@ -179,9 +191,11 @@ function makeServerLayout(opts: { graceMs?: number } = {}): ServerLayout {
   }
 
   writeFileSync(join(dir, "index.mjs"), src);
-  writeFileSync(join(dir, "env.mjs"), STUB_ENV);
-  writeFileSync(join(dir, "pool.mjs"), STUB_POOL);
-  writeFileSync(join(dir, "server.mjs"), STUB_SERVER_MODULE);
+  writeFileSync(join(dir, "version.mjs"), STUB_VERSION_MODULE);
+  writeFileSync(join(dir, "env.mjs"), broken ? THROWING_MODULE : STUB_ENV);
+  writeFileSync(join(dir, "pool.mjs"), broken ? THROWING_MODULE : STUB_POOL);
+  writeFileSync(join(dir, "server.mjs"), broken ? THROWING_MODULE : STUB_SERVER_MODULE);
+  if (broken) writeFileSync(join(dir, "sdk-stdio.mjs"), THROWING_MODULE);
   const mark = join(dir, "mark");
   writeFileSync(mark, "");
   return { dir, entry: join(dir, "index.mjs"), mark };
@@ -230,6 +244,29 @@ describe("server: --version answers before main() attaches a transport", () => {
       expect(steps(layout)).toEqual([]);
     });
   }
+
+  it("answers even when every server module fails to load", () => {
+    // `ssh-mcp --version` is how an install gets checked, so it must not depend
+    // on the modules a broken install breaks. With them imported statically,
+    // ESM evaluated them before the check ran and the throw below crashed it.
+    const layout = makeServerLayout({ brokenServerModules: true });
+    const r = runServer(layout, ["--version"]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toBe(`${STUB_VERSION}\n`);
+    expect(r.stderr).toBe("");
+  });
+
+  it("still reports a server-module load failure when actually starting", () => {
+    // The control: the same layout without --version reaches main(), whose
+    // import() rejects into main().catch -- exit 1 and the error on stderr,
+    // never a silent exit 0.
+    const layout = makeServerLayout({ brokenServerModules: true });
+    const r = runServer(layout);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toContain("ssh-mcp failed to start:");
+    expect(r.stderr).toContain("HEAVY_MODULE_LOAD_FAILED");
+  });
 
   it("only examines the FIRST user argument", () => {
     // Observed behaviour, and deliberate per the source note: argv[2] is the
@@ -283,6 +320,30 @@ describe("server: stdin EOF runs shutdown(), then the exit backstop", () => {
     // closes ONCE; the idempotent exit backstop then drains and reaps again.
     // An ssh-agent this process spawned itself gets reaped rather than leaked
     // once per session, silently and cumulatively, if this regresses.
+    expect(steps(layout)).toEqual(EOF_STEPS);
+  });
+
+  // POSIX only: Node on Windows cannot deliver SIGHUP to another process.
+  it.skipIf(process.platform === "win32")("SIGHUP runs the same shutdown() as SIGTERM", async () => {
+    // The launcher forwards SIGHUP. Without a handler its default action kills
+    // the server outright: no shutdown(), and no 'exit' backstop either, so a
+    // self-started ssh-agent leaks.
+    const layout = makeServerLayout();
+    const child = spawn(process.execPath, [layout.entry], {
+      env: serverEnv(layout),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((res) => {
+      child.on("exit", (code, signal) => res({ code, signal }));
+    });
+    const deadline = Date.now() + 10_000;
+    while (!steps(layout).includes("ready") && Date.now() < deadline) {
+      await new Promise((res) => setTimeout(res, 25));
+    }
+    expect(steps(layout)).toEqual(["connect", "ready"]);
+
+    child.kill("SIGHUP");
+    expect(await exited).toEqual({ code: 0, signal: null });
     expect(steps(layout)).toEqual(EOF_STEPS);
   });
 

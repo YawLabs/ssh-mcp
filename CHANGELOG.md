@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **`ssh_mkdir` refuses a path that starts with `~`.** SFTP has no shell, so `~/a` used to create a directory literally named `~` under the SFTP working directory. It now fails with the same message as the other SFTP tools: write `a` (the working directory is normally the remote home), or `./~x` for a directory really named `~x`.
+
+### Fixed
+- **`ssh_find` and `ssh_tail` expand a leading `~` / `~/`** to the remote `$HOME`. The path was shell-quoted whole, so `~/app/log` reached the remote as a literal `~`. `~user` is still not expanded.
+
 ## [0.20.1] — 2026-11-29
 
 ### Changed

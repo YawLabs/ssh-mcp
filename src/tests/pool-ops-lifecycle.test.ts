@@ -23,8 +23,8 @@ vi.mock("../ssh.js", async (importOriginal) => {
 
 import { type MultiExecHost, multiExec } from "../ops.js";
 import { ConnectionPool, PoolFullError } from "../pool.js";
-import { readPackageVersion, UNKNOWN_VERSION } from "../server.js";
 import { connectWithProxy, exec, resolveConfig } from "../ssh.js";
+import { readPackageVersion, UNKNOWN_VERSION } from "../version.js";
 
 const mockedConnect = vi.mocked(connectWithProxy);
 const resolveSpy = vi.mocked(resolveConfig);
@@ -1598,7 +1598,7 @@ describe("ConnectionPool — idleTtlMs option validation", () => {
 
 // ---------------------------------------------------------------------------
 // Process entry: stdin end drains the pool (src/index.ts), and the version read
-// cannot crash the import (src/server.ts)
+// cannot crash the import (src/version.ts)
 // ---------------------------------------------------------------------------
 
 describe("src/index.ts: stdin end takes the shutdown path", () => {
@@ -1622,6 +1622,7 @@ describe("src/index.ts: stdin end takes the shutdown path", () => {
     dirs.push(dir);
     let src = readFileSync(join(repoRoot, "src", "index.ts"), "utf8");
     for (const [from, to] of [
+      ['"./version.js"', '"./version.mjs"'],
       ['"@modelcontextprotocol/sdk/server/stdio.js"', JSON.stringify(sdkStdio)],
       ['"./env.js"', '"./env.mjs"'],
       ['"./pool.js"', '"./pool.mjs"'],
@@ -1633,6 +1634,7 @@ describe("src/index.ts: stdin end takes the shutdown path", () => {
     const mark = join(dir, "mark");
     writeFileSync(join(dir, "index.mjs"), src);
     writeFileSync(mark, "");
+    writeFileSync(join(dir, "version.mjs"), 'export const version = "0.0.0-stub";\n');
     writeFileSync(
       join(dir, "env.mjs"),
       'import { appendFileSync } from "node:fs";\nexport function killStartedAgent() { appendFileSync(process.env.MARK, "kill\\n"); }\n',
@@ -1652,7 +1654,6 @@ describe("src/index.ts: stdin end takes the shutdown path", () => {
       join(dir, "server.mjs"),
       [
         'import { appendFileSync } from "node:fs";',
-        'export const version = "0.0.0-stub";',
         "export function createServer() {",
         "  let transport;",
         "  return {",
@@ -1691,14 +1692,14 @@ describe("src/index.ts: stdin end takes the shutdown path", () => {
   });
 });
 
-describe("src/server.ts: readPackageVersion never throws", () => {
+describe("src/version.ts: readPackageVersion never throws", () => {
   const dirs: string[] = [];
   afterAll(() => {
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
   });
 
   it("reads the version, and reports UNKNOWN_VERSION with a stderr line for a missing or versionless package.json", async () => {
-    // server.ts runs this at import time, before src/index.ts answers --version, so a throw
+    // version.ts runs this at import time, before src/index.ts answers --version, so a throw
     // would crash `ssh-mcp --version` instead of printing.
     const dir = mkdtempSync(join(tmpdir(), "ssh-mcp-pkg-"));
     dirs.push(dir);
@@ -1742,7 +1743,7 @@ describe("src/server.ts: readPackageVersion never throws", () => {
   });
 
   it("a built dist/index.js with no package.json beside it still answers --version", async () => {
-    // server.ts reads ../package.json at IMPORT time, before src/index.ts answers --version. A
+    // version.ts reads ../package.json at IMPORT time, before src/index.ts answers --version. A
     // throw there (an inline JSON.parse(readFileSync(...)), say) would crash `ssh-mcp --version`
     // with a stack trace. Bundle the real entry the way tsup does
     // (dependencies external) into a dir with no package.json and run it. The dir sits under

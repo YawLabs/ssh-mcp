@@ -3,17 +3,28 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   agentChildEnv,
+  aliasOnlyPinNote,
   classifySshProbe,
   isValidHostname,
+  keyscanCommand,
+  otherHostKeyChangeNote,
+  otherHostRefusalNote,
+  PROBE_PIN_FILES,
   type PrivateKeyCandidate,
   portPinnedOnlyAt22Note,
+  probeIsolationArgs,
   probeSshConnection,
+  replaceHostKeyCommand,
+  resolveScanTarget,
   runArgs,
+  runIsolatedSsh,
+  type SshProbeOutcome,
   scanPrivateKeyFiles,
   WINDOWS_AGENT_PIPE,
+  WINDOWS_AGENT_START_COMMAND,
+  withProbeNote,
 } from "./diagnose.js";
 import { expandTilde, knownHostsTargets, unbracketHost } from "./ssh.js";
-import { parseSshConfigOutput } from "./ssh-config.js";
 
 export interface KeyInfo {
   name: string;
@@ -144,8 +155,7 @@ function ensureAgentChannel(): AgentChannel {
         reachable: false,
         keys: [],
         started: false,
-        message:
-          "Windows OpenSSH agent not running. Start it: Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent",
+        message: `Windows OpenSSH agent not running. Start it: ${WINDOWS_AGENT_START_COMMAND}`,
       },
     };
   }
@@ -325,7 +335,17 @@ export function loadKey(keyPath: string): { status: "ok" | "error"; message: str
 
   // Through the channel ensureAgent validated, not the inherited env: on Windows with
   // a stale SSH_AUTH_SOCK that is the named pipe, which the inherited value misses.
-  const { stdout, ok } = runArgs("ssh-add", [resolved], agentEnv ? { env: agentEnv } : undefined);
+  //
+  // `--` ends option parsing, so a relative path such as "-D" is a file, not ssh-add's
+  // "delete every identity" (accepted by Windows' OpenSSH_for_Windows_9.5 ssh-add and
+  // Git for Windows' MSYS one alike). SSH_ASKPASS_REQUIRE=never (OpenSSH >= 8.4) stops
+  // a passphrased key from launching a GUI askpass, which would sit on screen past
+  // runArgs' timeout; with no askpass ssh-add reads the passphrase from stdin, which
+  // runArgs closes empty, so it fails at once (measured on MSYS ssh-add: exit 1, the
+  // output only "Enter passphrase for <path>: ").
+  const { stdout, ok } = runArgs("ssh-add", ["--", resolved], {
+    env: { ...agentEnv, SSH_ASKPASS_REQUIRE: "never" },
+  });
   if (ok) {
     return { status: "ok", message: caveat ? `Key loaded: ${resolved}. ${caveat}` : `Key loaded: ${resolved}` };
   }
@@ -338,47 +358,36 @@ export function loadKey(keyPath: string): { status: "ok" | "error"; message: str
     return { status: "error", message: `Key ${resolved} has too-open permissions. Fix: chmod 600 ${resolved}` };
   }
 
+  // The tool never prompts (see above), so the only way in is the user's own terminal.
+  // The command keeps `--` for a dash path so pasting it cannot run an option.
+  const arg = /\s/.test(resolved) ? `"${resolved}"` : resolved;
+  const manual = resolved.startsWith("-") ? `ssh-add -- ${arg}` : `ssh-add ${arg}`;
+
+  // SSH_ASKPASS_REQUIRE=never does not reach stdin first: OpenSSH's readpassphrase()
+  // opens /dev/tty before it, so on POSIX a server that still has a controlling
+  // terminal prompts THERE, outside the captured output, and runArgs kills ssh-add at
+  // its timeout with nothing to match. A plain key load is local and instant, so a
+  // timeout is far more likely that hidden prompt than anything else; say so.
+  if (stdout.includes("timed out after")) {
+    return {
+      status: "error",
+      message: `ssh-add did not finish loading ${resolved} and was killed. A key that needs a passphrase can do this (ssh-add waits for it on a terminal ssh_key_load cannot type into). Run this yourself in a terminal: ${manual}`,
+    };
+  }
+
   if (stdout.includes("passphrase") || stdout.includes("incorrect")) {
-    return { status: "error", message: `Key ${resolved} requires a passphrase. Add it manually: ssh-add ${resolved}` };
+    return {
+      status: "error",
+      message: `Key ${resolved} requires a passphrase, and ssh_key_load cannot enter a passphrase (it never prompts). Run this yourself in a terminal: ${manual}`,
+    };
   }
 
   return { status: "error", message: `Failed to load key: ${stdout}` };
 }
 
-export interface ConfigLookupResult {
-  hostname: string;
-  user: string;
-  port: string;
-  identityFile: string[];
-  proxyJump?: string;
-  proxyCommand?: string;
-  all: Record<string, string>;
-  raw: string;
-}
-
-export function configLookup(host: string): ConfigLookupResult | { error: string } {
-  if (!isValidHostname(host)) {
-    return { error: `Invalid hostname: "${host}"` };
-  }
-
-  const { stdout, ok } = runArgs("ssh", ["-G", host]);
-  if (!ok) {
-    return { error: `Failed to resolve SSH config for ${host}: ${stdout}` };
-  }
-
-  const { all, identityFiles } = parseSshConfigOutput(stdout);
-
-  return {
-    hostname: all.hostname || host,
-    user: all.user || "",
-    port: all.port || "22",
-    identityFile: identityFiles,
-    proxyJump: all.proxyjump && all.proxyjump !== "none" ? all.proxyjump : undefined,
-    proxyCommand: all.proxycommand && all.proxycommand !== "none" ? all.proxycommand : undefined,
-    all,
-    raw: stdout,
-  };
-}
+// configLookup lives in diagnose.ts (diagnose() needs it, and diagnose.ts cannot import
+// this module back); re-exported so its public home is unchanged.
+export { type ConfigLookupResult, configLookup } from "./diagnose.js";
 
 type KnownHostRemoval = { result: "removed" | "absent" | "failed"; output: string };
 
@@ -436,12 +445,20 @@ function describeRemoval(target: string, removal: KnownHostRemoval): string {
   }
 }
 
-export function fixKnownHosts(host: string, port = 22): { status: "ok" | "error"; message: string; actions: string[] } {
+export function fixKnownHosts(
+  host: string,
+  port?: number,
+): { status: "ok" | "error"; message: string; actions: string[] } {
   if (!isValidHostname(host)) {
     return { status: "error", message: `Invalid hostname: "${host}"`, actions: [] };
   }
 
   const actions: string[] = [];
+  // ssh-keyscan and ssh-keygen do not read ssh_config, so both halves work on the
+  // `ssh -G`-resolved HostName and Port. Scanning the alias at :22 pinned a key under
+  // a name and port ssh_exec never looks up, for a host it never dials.
+  const target = resolveScanTarget(host, port);
+  const label = target.fromConfig ? `${host} (${target.host}:${target.port})` : host;
 
   // SCAN FIRST, remove second. Removing first meant a failed scan (host briefly
   // unreachable, a DNS blip, no ssh-keyscan) returned an error with the old key
@@ -452,13 +469,13 @@ export function fixKnownHosts(host: string, port = 22): { status: "ok" | "error"
   // ssh-keyscan takes the address BARE and writes the canonical spelling itself
   // (`host` at :22, `[host]:port` otherwise) -- which is exactly what the `-R`
   // target below looks for, so the two halves stay in agreement.
-  const scanHost = unbracketHost(host);
-  const scanArgs = port !== 22 ? ["-H", "-p", String(port), scanHost] : ["-H", scanHost];
+  const scanHost = unbracketHost(target.host);
+  const scanArgs = target.port !== 22 ? ["-H", "-p", String(target.port), scanHost] : ["-H", scanHost];
   const { stdout: scanOut, ok: scanOk } = runArgs("ssh-keyscan", scanArgs);
   if (!scanOk || !scanOut.trim()) {
     return {
       status: "error",
-      message: `Could not scan host key for ${host}. Host may be unreachable. known_hosts was left unchanged.`,
+      message: `Could not scan host key for ${label}. Host may be unreachable. known_hosts was left unchanged.`,
       actions,
     };
   }
@@ -478,14 +495,29 @@ export function fixKnownHosts(host: string, port = 22): { status: "ok" | "error"
   // knownHostsTargets also lists the bare (port-22) spelling for LOOKUP, but that
   // entry belongs to port 22, which this scan did not cover -- removing it would
   // drop port 22's pin with no replacement.
-  const [target] = knownHostsTargets(host, port);
-  actions.push(describeRemoval(target, removeKnownHostEntry(target)));
+  const [entry] = knownHostsTargets(target.host, target.port);
+  actions.push(describeRemoval(entry, removeKnownHostEntry(entry)));
+
+  // The alias's entry for the same port, when ssh_config renamed the host. ssh_exec's
+  // verifier consults the alias as well as the resolved name and accepts a key that
+  // matches EITHER, so an old key recorded under `web` (what this tool wrote before it
+  // resolved aliases) stayed trusted beside the fresh one. Same port-qualified spelling
+  // and the same scan-first rule as above; an absent alias entry is not worth a line.
+  if (target.host !== host) {
+    const [aliasEntry] = knownHostsTargets(host, target.port);
+    const removal = aliasEntry !== undefined && aliasEntry !== entry ? removeKnownHostEntry(aliasEntry) : null;
+    if (removal && removal.result !== "absent") {
+      actions.push(
+        `${describeRemoval(aliasEntry, removal)}${removal.result === "removed" ? " (the ssh_config alias)" : ""}`,
+      );
+    }
+  }
 
   try {
     const knownHostsPath = join(homedir(), ".ssh", "known_hosts");
     appendFileSync(knownHostsPath, `\n${scanOut.trim()}\n`);
-    actions.push(`Added new host key for ${host}`);
-    return { status: "ok", message: `Host key refreshed for ${host}`, actions };
+    actions.push(`Added new host key for ${label}`);
+    return { status: "ok", message: `Host key refreshed for ${label}`, actions };
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
     return { status: "error", message: `Scanned key but failed to write known_hosts: ${msg}`, actions };
@@ -500,10 +532,13 @@ const VALID_GIT_USER = /^[A-Za-z0-9._][A-Za-z0-9._-]*$/;
 // ("logged in as jeffy." -> "jeffy").
 const trimName = (name: string | undefined): string | undefined => name?.replace(/[.,;:!?]+$/, "") || undefined;
 
-export function checkGitSsh(
-  host = "github.com",
-  user = "git",
-): { status: "ok" | "error"; message: string; authenticatedAs?: string } {
+type GitSshResult = { status: "ok" | "error"; message: string; authenticatedAs?: string };
+
+/**
+ * `configDirs` is where the generated -F file may go (runIsolatedSsh); injectable so a
+ * test can take the no-file path.
+ */
+export function checkGitSsh(host = "github.com", user = "git", configDirs?: readonly string[]): GitSshResult {
   if (!isValidHostname(host)) {
     return { status: "error", message: `Invalid hostname: "${host}"` };
   }
@@ -514,16 +549,24 @@ export function checkGitSsh(
   // ssh -T git@github.com returns exit code 1 even on success, and output goes to stderr
   // runArgs captures both. `--` ends option parsing before the target, as in
   // probeSshConnection.
-  const { stdout: text } = runArgs("ssh", [
-    "-T",
-    "-o",
-    "ConnectTimeout=5",
-    "-o",
-    "BatchMode=yes",
-    "--",
-    `${user}@${host}`,
-  ]);
+  //
+  // Run with the diagnostic probe's known_hosts isolation (runIsolatedSsh, diagnose.ts):
+  // its options (ConnectTimeout=5, BatchMode, StrictHostKeyChecking accept-new -- yes
+  // under SSH_MCP_STRICT_HOSTKEYS -- a /dev/null-first UserKnownHostsFile,
+  // GlobalKnownHostsFile=/dev/null, UpdateHostKeys=no) plus the generated -F file that
+  // carries them to a ProxyJump hop. A plain `ssh -T` ran under the operator's
+  // ssh_config, where `StrictHostKeyChecking accept-new` pinned github.com into
+  // ~/.ssh/known_hosts and a default UpdateHostKeys could rewrite entries;
+  // ssh_known_hosts_fix is the only tool that writes the file.
+  const { stdout: text, note } = runIsolatedSsh(
+    host,
+    (strict, cfg) => ["-T", ...probeIsolationArgs(PROBE_PIN_FILES, strict, cfg), "--", `${user}@${host}`],
+    configDirs,
+  );
+  return withProbeNote(gitSshResult(host, text), note);
+}
 
+function gitSshResult(host: string, text: string): GitSshResult {
   // GitHub: "Hi username! You've successfully authenticated..."
   // GitLab: "Welcome to GitLab, @username!"
   // Bitbucket: "logged in as username."
@@ -545,15 +588,39 @@ export function checkGitSsh(
 
   // Failures share classifySshProbe (diagnose.ts) with ssh_test / ssh_diagnose, so
   // the three probes cannot drift apart; only the wording here is git-specific.
+  // The known_hosts advice needs the name and port ssh actually dialed (an ssh_config
+  // alias such as `Host github.com / HostName ssh.github.com / Port 443`), which
+  // ssh-keyscan and ssh-keygen do not resolve themselves. Spawns `ssh -G`, so only on
+  // the two host-key branches.
   switch (classifySshProbe(false, text)) {
-    case "host-key-unknown":
-    case "host-key-mismatch":
-      // Under BatchMode ssh cannot prompt, so this covers BOTH an unknown host and a
-      // changed key.
+    case "host-key-unknown": {
+      // With accept-new an unknown host is accepted (and the key discarded), so this is
+      // SSH_MCP_STRICT_HOSTKEYS refusing an unpinned host -- the target, or a name
+      // OpenSSH looked up instead (a ProxyJump hop, a HostKeyAlias). Same notes as
+      // ssh_test (connectionResult below).
+      const target = resolveScanTarget(host);
+      const other = otherHostRefusalNote(host, target.host, target.port, text);
+      if (other) return { status: "error", message: other };
+      const pinNote =
+        portPinnedOnlyAt22Note(target.host, target.port, text) ??
+        aliasOnlyPinNote(host, target.host, target.port, text);
+      if (pinNote) return { status: "error", message: pinNote };
       return {
         status: "error",
-        message: `Host key verification failed for ${host}: it is either not in known_hosts (BatchMode cannot prompt to add it) or its key changed. Fix with ssh_known_hosts_fix.`,
+        message: `Host key verification failed for ${host}: it is not in known_hosts and SSH_MCP_STRICT_HOSTKEYS is on, so it is refused. To pin it: ${keyscanCommand(target.host, target.port)}`,
       };
+    }
+    case "host-key-mismatch": {
+      // accept-new refuses a key that differs from the pinned one; nothing was written.
+      // The refusal may name a ProxyJump hop or a HostKeyAlias rather than the target.
+      const target = resolveScanTarget(host);
+      const other = otherHostKeyChangeNote(host, target.host, target.port, text);
+      if (other) return { status: "error", message: other };
+      return {
+        status: "error",
+        message: `Host key verification failed for ${host}: the key it presented does not match the one pinned in known_hosts (the key changed, or something is intercepting the connection). Nothing was written to known_hosts. If the change is expected: ${replaceHostKeyCommand(target.host, target.port)}`,
+      };
+    }
     case "permission-denied":
       return {
         status: "error",
@@ -573,7 +640,10 @@ export function checkGitSsh(
   }
 }
 
-export function testConnection(host: string, port = 22): { status: "ok" | "warning" | "error"; message: string } {
+export function testConnection(
+  host: string,
+  explicitPort?: number,
+): { status: "ok" | "warning" | "error"; message: string } {
   if (!isValidHostname(host)) {
     return { status: "error", message: `Invalid hostname: "${host}"` };
   }
@@ -582,7 +652,29 @@ export function testConnection(host: string, port = 22): { status: "ok" | "warni
   // checkConnectivity in diagnose.ts -- the two used to carry independent copies of
   // the same ~40 lines. Only the wording and the elapsed-ms timing below are
   // specific to this tool.
-  const { outcome, output, elapsedMs } = probeSshConnection(host, port);
+  //
+  // The probe gets only the caller's port (none -> ssh applies ssh_config's Port);
+  // `port` below is the effective one, for the wording, and `target()` is what the
+  // known_hosts lookup needs, since ssh-keygen does not read ssh_config. Resolving
+  // spawns `ssh -G`, so it happens only when no explicit port settles the wording, or
+  // on the one branch that needs the resolved HostName.
+  const { outcome, output, elapsedMs, note } = probeSshConnection(host, explicitPort);
+  return withProbeNote(connectionResult(host, explicitPort, outcome, output, elapsedMs), note);
+}
+
+function connectionResult(
+  host: string,
+  explicitPort: number | undefined,
+  outcome: SshProbeOutcome,
+  output: string,
+  elapsedMs: number,
+): { status: "ok" | "warning" | "error"; message: string } {
+  let resolved: ReturnType<typeof resolveScanTarget> | undefined;
+  const target = () => {
+    resolved ??= resolveScanTarget(host, explicitPort);
+    return resolved;
+  };
+  const port = explicitPort ?? target().port;
 
   switch (outcome) {
     case "ok":
@@ -602,18 +694,29 @@ export function testConnection(host: string, port = 22): { status: "ok" | "warni
     case "host-key-unknown": {
       // Shared with checkConnectivity: a host pinned only by its bare (port-22) entry
       // is refused here but accepted by ssh_exec when the key matches that entry.
-      const note = portPinnedOnlyAt22Note(host, port);
+      // Then an alias pinned under the alias only (aliasOnlyPinNote, diagnose.ts). First,
+      // a refusal that names another host (a ProxyJump hop, a HostKeyAlias) is about
+      // that host, so neither note -- nor "pin <host>" -- applies.
+      const other = otherHostRefusalNote(host, target().host, port, output);
+      if (other) return { status: "error", message: other };
+      const note =
+        portPinnedOnlyAt22Note(target().host, port, output) ?? aliasOnlyPinNote(host, target().host, port, output);
       if (note) return { status: "error", message: note };
       return {
         status: "error",
         message: `${host}:${port} is not in known_hosts and SSH_MCP_STRICT_HOSTKEYS is on, so it is refused. Pin it with ssh_known_hosts_fix.`,
       };
     }
-    case "host-key-mismatch":
+    case "host-key-mismatch": {
+      // A changed key on a ProxyJump hop or under a HostKeyAlias is about that name, and
+      // ssh_known_hosts_fix on the target would not touch it.
+      const other = otherHostKeyChangeNote(host, target().host, port, output);
+      if (other) return { status: "error", message: other };
       return {
         status: "error",
         message: `Host key mismatch for ${host}. Instance was likely recreated. Fix with ssh_known_hosts_fix.`,
       };
+    }
     case "dns-failure":
       return { status: "error", message: `Could not resolve "${host}". Check DNS, /etc/hosts, or SSH config.` };
     default:

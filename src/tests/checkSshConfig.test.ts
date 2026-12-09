@@ -57,3 +57,68 @@ describe("checkSshConfig host block parsing", () => {
     expect(result.message).toMatch(/no.*config.*entry|defaults/i);
   });
 });
+
+// Host matching, measured against OpenSSH_10.6p2 and OpenSSH_for_Windows_9.5p2 with
+// `ssh -F <file> -G <host>` (config: `User globaluser`, `Host Prod` + `Port 2222`,
+// `Host a?c` + `Port 3333`, `Host x,y` + `Port 4444`):
+//   prod -> port 22, Prod -> port 2222, PROD -> port 22, abc -> 3333, x -> 22,
+//   and every host got `user globaluser`.
+describe("checkSshConfig matches the way ssh -G does", () => {
+  it("Host patterns are case-SENSITIVE against the host as typed (measured)", () => {
+    // ssh matches Host patterns against the name as given on the command line, before
+    // it lowercases it for HostName, so `Host Prod` selects `Prod` but not `prod`.
+    // Folding case here would report a block ssh does NOT apply.
+    mockConfig = ["Host Prod", "  Port 2222"].join("\n");
+    expect(checkSshConfig("Prod").message).toContain("Port 2222");
+    expect(checkSshConfig("prod").message).not.toContain("Port 2222");
+    expect(checkSshConfig("PROD").message).not.toContain("Port 2222");
+  });
+
+  it("shows global directives before the first Host line: they apply to every host", () => {
+    mockConfig = ["User globaluser", "# a comment", "", "Host other", "  Port 1"].join("\n");
+    const r = checkSshConfig("myserver");
+    expect(r.message).toContain("User globaluser");
+    expect(r.message).not.toContain("Port 1");
+    expect(checkSshConfig("other").message).toMatch(/User globaluser[\s\S]*Port 1/);
+  });
+
+  it("does not treat directives after a Match block as globals", () => {
+    mockConfig = ["Match user root", "  Port 7", "Host other", "  Port 1"].join("\n");
+    expect(checkSshConfig("myserver").message).not.toContain("Port 7");
+  });
+
+  it("`?` matches exactly one character", () => {
+    mockConfig = ["Host a?c", "  Port 3333"].join("\n");
+    expect(checkSshConfig("abc").message).toContain("Port 3333");
+    expect(checkSshConfig("ac").message).not.toContain("Port 3333");
+    expect(checkSshConfig("abbc").message).not.toContain("Port 3333");
+  });
+
+  it("regex metacharacters in a pattern are literal", () => {
+    mockConfig = ["Host srv[12].example.com", "  Port 9"].join("\n");
+    expect(checkSshConfig("srv[12].example.com").message).toContain("Port 9");
+    expect(checkSshConfig("srv1.example.com").message).not.toContain("Port 9");
+    expect(checkSshConfig("srv[12]Xexample.com").message).not.toContain("Port 9");
+  });
+
+  it("a negated pattern excludes the whole line even when another pattern matches", () => {
+    mockConfig = ["Host * !prod-*", "  User deploy"].join("\n");
+    expect(checkSshConfig("web1").message).toContain("User deploy");
+    expect(checkSshConfig("prod-db").message).not.toContain("User deploy");
+  });
+
+  it("a comma in a Host pattern is literal, not a list separator (measured)", () => {
+    mockConfig = ["Host x,y", "  Port 4444"].join("\n");
+    expect(checkSshConfig("x").message).not.toContain("Port 4444");
+  });
+
+  it("a pathological wildcard pattern finishes in linear time", () => {
+    mockConfig = ["Host *a*a*a*a*a*a*a*a*a*a*a*a*b", "  Port 5"].join("\n");
+    const host = "a".repeat(250);
+    const start = performance.now();
+    const r = checkSshConfig(host);
+    expect(performance.now() - start).toBeLessThan(50);
+    expect(r.message).not.toContain("Port 5");
+    expect(checkSshConfig(`${host}b`).message).toContain("Port 5");
+  });
+});

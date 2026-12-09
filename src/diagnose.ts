@@ -4,14 +4,19 @@ import {
   existsSync,
   constants as fsConstants,
   fstatSync,
+  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
 } from "node:fs";
 import { isIP } from "node:net";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { domainToASCII } from "node:url";
+import { parseSshConfigOutput } from "./ssh-config.js";
 
 export interface DiagnosticResult {
   status: "ok" | "warning" | "error";
@@ -22,6 +27,8 @@ export interface DiagnosticReport {
   overall: "ok" | "warning" | "error";
   checks: Array<{ name: string } & DiagnosticResult>;
   suggestions: string[];
+  /** The host:port the known_hosts checks used. Absent when input validation failed. */
+  target?: ScanTarget;
 }
 
 // NOTE on duplicate config parsing: `checkSshConfig` below parses `~/.ssh/config`
@@ -31,15 +38,19 @@ export interface DiagnosticReport {
 // Include/host-pattern expansion), so unifying them is deferred. If a new SSH
 // config directive is added, both parsers need updating independently.
 //
-// checkSshConfig's parse is APPROXIMATE. `ssh -G` (via configLookup in env.ts /
+// checkSshConfig's parse is APPROXIMATE. `ssh -G` (via configLookup below /
 // resolveConfig in ssh.ts) is the authority on what SSH will actually do; the
 // diagnostic exists only to show the operator the relevant slice of their config
-// file. What it DOES handle: `Host <patterns>` and the `Host=<patterns>`
-// separator form; WHITESPACE-separated pattern lists; `*` and `?` wildcards;
-// `!` negation (a matching negated pattern disqualifies the whole line, per
-// ssh_config(5) PATTERNS); and `#` comments, stripped to end-of-line before any
-// parsing, so neither a word in a trailing comment nor a commented-out directive
-// is read as config.
+// file. What it DOES handle: global directives before the first Host/Match line
+// (they apply to every host, and are shown under a `# global` label); `Host
+// <patterns>` and the `Host=<patterns>` separator form; WHITESPACE-separated
+// pattern lists; `*` and `?` wildcards, matched by a linear-time glob walk (no
+// regex, so no backtracking blow-up), with every other character literal;
+// CASE-SENSITIVE matching against the host as typed, as ssh does (measured: `Host
+// Prod` selects `Prod`, not `prod`); `!` negation (a matching negated pattern
+// disqualifies the whole line, per ssh_config(5) PATTERNS); and `#` comments,
+// stripped to end-of-line before any parsing, so neither a word in a trailing
+// comment nor a commented-out directive is read as config.
 //
 // Note what is deliberately NOT handled: commas are NOT pattern separators on a
 // `Host` line. `Host` takes whitespace-separated patterns, each matched whole;
@@ -63,7 +74,8 @@ export interface DiagnosticReport {
 //   - Percent tokens (%h, %p) and CanonicalizeHostname rewriting are not applied.
 //   - The one over-reporting case: directives are echoed verbatim, with no
 //     keyword/value splitting, no first-value-wins precedence, and no built-in
-//     defaults. Every `Host` line that selects the host contributes its body, so
+//     defaults. The global section and every `Host` line that selects the host
+//     contribute their bodies, so
 //     two conflicting `User` lines are both printed even though ssh honours only
 //     the first. The report is a superset of the effective config here; it never
 //     invents a directive the operator did not write, but the operator must
@@ -246,10 +258,17 @@ export function agentChildEnv(socket: string): Record<string, string | undefined
   return socket.toLowerCase() === WINDOWS_AGENT_PIPE ? { SSH_AUTH_SOCK: undefined } : { SSH_AUTH_SOCK: socket };
 }
 
+/**
+ * The PowerShell line that starts Windows' OpenSSH agent service and keeps it starting
+ * at boot. One spelling for every message that suggests it (here and env.ts).
+ */
+export const WINDOWS_AGENT_START_COMMAND =
+  "Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent";
+
 /** The platform's own "start an agent" remedy. */
 export function agentStartSuggestion(): string {
   return process.platform === "win32"
-    ? "Start the Windows OpenSSH agent: Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent"
+    ? `Start the Windows OpenSSH agent: ${WINDOWS_AGENT_START_COMMAND}`
     : 'Start ssh-agent: eval "$(ssh-agent -s)"';
 }
 
@@ -314,8 +333,8 @@ export function checkSshAgent(): DiagnosticResult {
   return {
     status: "error",
     message: sock
-      ? `SSH_AUTH_SOCK is set to "${sock}" but no agent answers there, and the Windows OpenSSH Authentication Agent is not running either. Start it: Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent`
-      : "Windows OpenSSH Authentication Agent is not running. Start it: Get-Service ssh-agent | Set-Service -StartupType Automatic; Start-Service ssh-agent",
+      ? `SSH_AUTH_SOCK is set to "${sock}" but no agent answers there, and the Windows OpenSSH Authentication Agent is not running either. Start it: ${WINDOWS_AGENT_START_COMMAND}`
+      : `Windows OpenSSH Authentication Agent is not running. Start it: ${WINDOWS_AGENT_START_COMMAND}`,
   };
 }
 
@@ -400,6 +419,87 @@ export function checkSshKeys(): DiagnosticResult {
   return { status: "ok", message: `Found SSH keys: ${found.join(", ")}` };
 }
 
+export interface ConfigLookupResult {
+  hostname: string;
+  user: string;
+  port: string;
+  identityFile: string[];
+  proxyJump?: string;
+  proxyCommand?: string;
+  /** keyword -> value; the LAST line wins for a keyword `ssh -G` repeats. No identityfile. */
+  all: Record<string, string>;
+  /**
+   * keyword -> every value, in ssh's order. `ssh -G` prints one line per value for
+   * identityfile, certificatefile, local/remote/dynamicforward, sendenv and setenv,
+   * which `all` collapses to the last.
+   */
+  multi: Record<string, string[]>;
+  raw: string;
+}
+
+// Defined here rather than in env.ts (which re-exports it) because diagnose() needs it
+// and env.ts imports this module.
+export function configLookup(host: string): ConfigLookupResult | { error: string } {
+  if (!isValidHostname(host)) {
+    return { error: `Invalid hostname: "${host}"` };
+  }
+
+  const { stdout, ok } = runArgs("ssh", ["-G", host]);
+  if (!ok) {
+    return { error: `Failed to resolve SSH config for ${host}: ${stdout}` };
+  }
+
+  const { all, identityFiles, multi } = parseSshConfigOutput(stdout);
+
+  return {
+    hostname: all.hostname || host,
+    user: all.user || "",
+    port: all.port || "22",
+    identityFile: identityFiles,
+    proxyJump: all.proxyjump && all.proxyjump !== "none" ? all.proxyjump : undefined,
+    proxyCommand: all.proxycommand && all.proxycommand !== "none" ? all.proxycommand : undefined,
+    all,
+    multi,
+    raw: stdout,
+  };
+}
+
+/** The host and port a tool that bypasses ssh_config (ssh-keyscan, ssh-keygen) must use. */
+export interface ScanTarget {
+  host: string;
+  port: number;
+  /** True when ssh_config changed the host or supplied the port. */
+  fromConfig: boolean;
+}
+
+/**
+ * Resolves an ssh_config alias the way ssh_exec dials it, for the tools that do NOT read
+ * ssh_config: ssh-keyscan and the `ssh-keygen -F/-R` known_hosts lookups. Given `web`
+ * with `HostName 10.0.0.5` / `Port 2222`, scanning or looking up `web` at :22 checks a
+ * name and port ssh_exec never uses. An explicit `port` wins, then the config's Port,
+ * then 22. Without a usable `ssh -G` this is the host as given at port 22 (the old
+ * behaviour). The HostName comes from operator config, but it still has to pass
+ * isValidHostname before it can reach an argv; a bare IPv6 HostName is bracketed to
+ * pass, and anything else that fails keeps the alias. Callers validate `host`.
+ */
+export function resolveScanTarget(host: string, port?: number): ScanTarget {
+  const asGiven: ScanTarget = { host, port: port ?? 22, fromConfig: false };
+  const cfg = configLookup(host);
+  if ("error" in cfg) return asGiven;
+
+  const raw = cfg.hostname;
+  const candidate = isIP(raw) === 6 ? `[${raw}]` : raw;
+  // ssh -G lowercases an unconfigured host, so a case-only change is not a resolution.
+  const resolvedHost = candidate.toLowerCase() !== host.toLowerCase() && isValidHostname(candidate) ? candidate : host;
+  const cfgPort = Number(cfg.port);
+  const resolvedPort = port ?? (Number.isInteger(cfgPort) && cfgPort >= 1 && cfgPort <= 65535 ? cfgPort : 22);
+  return {
+    host: resolvedHost,
+    port: resolvedPort,
+    fromConfig: resolvedHost !== host || (port === undefined && resolvedPort !== 22),
+  };
+}
+
 // Same rules as `unbracketHost` / `knownHostsTargets` in ssh.ts, kept local because
 // ssh.ts imports this module (importing back would make a cycle). For a default-port
 // entry ssh-keygen stores and matches the address BARE (`-F '::1'` hits a `::1` line,
@@ -425,9 +525,46 @@ function knownHostsEntryName(host: string, port: number): string {
  * ssh_config, and without `-p` it scans port 22. The host goes in bare, because
  * ssh-keyscan and `ssh-keygen -R` share `-F`'s bracket sensitivity.
  */
-export function keyscanCommand(host: string, port = 22): string {
+export function keyscanCommand(host: string, port = 22, platform: NodeJS.Platform = process.platform): string {
+  const scan = keyscanShellCommand(host, port, platform);
+  return platform === "win32" ? `${knownHostsFixHint(host, port)}, or in PowerShell: ${scan}` : scan;
+}
+
+/**
+ * The remedy for a CHANGED host key: drop the stale entry, then pin the current key.
+ * On win32 the tool comes first, and the shell fallback joins the two steps with `;`
+ * because Windows PowerShell 5.1 has no `&&`.
+ */
+export function replaceHostKeyCommand(host: string, port = 22, platform: NodeJS.Platform = process.platform): string {
+  const remove = `ssh-keygen -R "${knownHostsEntryName(host, port)}"`;
+  const scan = keyscanShellCommand(host, port, platform);
+  return platform === "win32"
+    ? `${knownHostsFixHint(host, port)} (it removes the stale key and pins the current one), or in PowerShell: ${remove}; ${scan}`
+    : `${remove} && ${scan}`;
+}
+
+// The ssh_known_hosts_fix tool does the scan-and-append in-process, so it has no shell
+// encoding to get wrong; on Windows it is the first thing to suggest. The port is
+// always given: the tool resolves an omitted one through ssh_config, and the host here
+// is already the resolved name, whose config may say something else.
+function knownHostsFixHint(host: string, port: number): string {
+  return `run ssh_known_hosts_fix with host "${unbracket(host)}" and port ${port}`;
+}
+
+// The shell half. POSIX appends with `>>` to `~/.ssh/known_hosts`. Windows cannot use
+// that line: Windows PowerShell 5.1's `>>` writes UTF-16LE, which OpenSSH cannot read
+// back (the appended entry is invisible, and a mixed-encoding file can hide the ones
+// after it), and cmd.exe never expands `~`. `Out-File -Encoding ascii` writes the
+// keyscan lines byte-for-byte (with CRLF endings): measured on
+// OpenSSH_for_Windows_9.5p2, a known_hosts written this way verified github.com under
+// StrictHostKeyChecking=yes. ssh-keyscan output is base64 and ASCII hostnames (or
+// hashed with -H), so `ascii` loses nothing.
+function keyscanShellCommand(host: string, port: number, platform: NodeJS.Platform): string {
   const portFlag = port !== 22 ? ` -p ${port}` : "";
-  return `ssh-keyscan -H${portFlag} "${unbracket(host)}" >> ~/.ssh/known_hosts`;
+  const scan = `ssh-keyscan -H${portFlag} "${unbracket(host)}"`;
+  return platform === "win32"
+    ? `${scan} | Out-File -Append -Encoding ascii "$env:USERPROFILE\\.ssh\\known_hosts"`
+    : `${scan} >> ~/.ssh/known_hosts`;
 }
 
 // What happens to a host that is not pinned, stated the way this server actually
@@ -450,20 +587,155 @@ function knownHostsHas(target: string): boolean {
  * situation (port 22, or no bare entry), so callers keep their "not in known_hosts"
  * wording. Callers have validated `host`.
  */
-export function portPinnedOnlyAt22Note(host: string, port: number): string | null {
+export function portPinnedOnlyAt22Note(host: string, port: number, output = ""): string | null {
   if (port === 22) return null;
+  if (!refusalNamesEntry(output, knownHostsEntryName(host, port))) return null;
   const bare = knownHostsLookupTargets(host, port)[1];
   if (bare === undefined || !knownHostsHas(bare)) return null;
   return `${host} is pinned in known_hosts only for port 22 (its bare "${bare}" entry), not for port ${port}. With SSH_MCP_STRICT_HOSTKEYS on, OpenSSH's strict checking looks up only "${knownHostsEntryName(host, port)}" and refuses it; ssh_exec accepts it only if the key matches the port-22 entry. To pin port ${port}: ${keyscanCommand(host, port)}`;
 }
 
-export function checkKnownHosts(host: string, port = 22): DiagnosticResult {
+/**
+ * Explains a strict-mode probe refusal (host-key-unknown) of an ssh_config alias whose
+ * key is recorded under the ALIAS but not under its HostName -- what
+ * ssh_known_hosts_fix wrote before it resolved aliases. buildHostVerifier (ssh.ts)
+ * checks the union of both names, so ssh_exec and checkKnownHosts accept it, while
+ * OpenSSH looks up only the HostName and refuses; "not in known_hosts" contradicted
+ * the other two. Null when ssh_config does not rename the host, the alias has no entry
+ * for this port, the HostName HAS one (then the refusal cannot be about it), or the
+ * refusal names some other host: a ProxyJump hop (the probe's -F file makes hops
+ * strict too) or a HostKeyAlias, which OpenSSH looks up INSTEAD of the HostName, so
+ * keyscan advice for the HostName would not clear it. Callers have validated both names.
+ */
+export function aliasOnlyPinNote(alias: string, resolvedHost: string, port: number, output = ""): string | null {
+  if (unbracket(alias).toLowerCase() === unbracket(resolvedHost).toLowerCase()) return null;
+  const hostEntry = knownHostsEntryName(resolvedHost, port);
+  if (!refusalNamesEntry(output, hostEntry)) return null;
+  const aliasEntry = knownHostsEntryName(alias, port);
+  if (!knownHostsHas(aliasEntry) || knownHostsHas(hostEntry)) return null;
+  return `${alias} is pinned under the alias only; OpenSSH looks up the HostName, "${hostEntry}", not "${aliasEntry}", so with SSH_MCP_STRICT_HOSTKEYS on its strict checking refuses it, while ssh_exec accepts a key that matches the alias entry. To pin the HostName: ${keyscanCommand(resolvedHost, port)}`;
+}
+
+/**
+ * The known_hosts name a strict-mode refusal is about: OpenSSH's "No <type> host key is
+ * known for <name> and you have requested strict checking." `<name>` is what it looked
+ * up -- the HostName, or HostKeyAlias when set, `[name]:port` off port 22 -- and on a
+ * ProxyJump connection it may be a HOP's. Undefined when the output carries no such line.
+ */
+export function strictRefusedName(output: string): string | undefined {
+  return /No \S+ host key is known for (\S+) and /.exec(output)?.[1];
+}
+
+// True unless the refusal line names a DIFFERENT entry than `entry`. An output with no
+// parseable line (an older wording, a caller without output) keeps the old behaviour,
+// so only a positive mismatch suppresses a note.
+function refusalNamesEntry(output: string, entry: string): boolean {
+  const refused = strictRefusedName(output);
+  return refused === undefined || refused.toLowerCase() === entry.toLowerCase();
+}
+
+/**
+ * For a host-key-unknown probe whose refusal names a host other than the target's own
+ * entry -- an unpinned ProxyJump hop, or a HostKeyAlias -- the line that says so. The
+ * generic "<target> is not in known_hosts" plus keyscan of the target was false there:
+ * the target may well be pinned, and pinning it again does not clear the refusal.
+ * Null when the refusal is about the target (or cannot be read).
+ */
+export function otherHostRefusalNote(host: string, resolvedHost: string, port: number, output: string): string | null {
+  const refused = strictRefusedName(output);
+  if (refused === undefined || refused.toLowerCase() === knownHostsEntryName(resolvedHost, port).toLowerCase()) {
+    return null;
+  }
+  return `Strict host-key checking (SSH_MCP_STRICT_HOSTKEYS) refused "${refused}", which has no known_hosts entry, on the way to ${host}: a ProxyJump hop, or the HostKeyAlias OpenSSH looks up instead of the HostName. Pin "${refused}" (ssh_known_hosts_fix with that host, or ssh-keyscan against the host it names) and retry.`;
+}
+
+/** The name a changed-key refusal is about, split for the replace commands. */
+export interface ChangedHostKey {
+  /** As OpenSSH printed it: `name`, or `[name]:port` off port 22. */
+  name: string;
+  /** Command-ready host: the name unbracketed, an IPv6 literal re-bracketed. */
+  host: string;
+  port: number;
+  /** `FILE:LINE` from "Offending <type> key in FILE:LINE", when printed. */
+  offending?: string;
+}
+
+/**
+ * Parses OpenSSH's refusal of a CHANGED key: "Host key for <name> has changed and you
+ * have requested strict checking." -- printed under both StrictHostKeyChecking=yes and
+ * accept-new (measured on OpenSSH_10.6p2 and OpenSSH_for_Windows_9.5p2, identical
+ * lines), after the banner's "Offending ED25519 key in FILE:LINE". `<name>` is what
+ * OpenSSH looked up: `[HostName]:port` off port 22, or the HostKeyAlias, which it prints
+ * BARE whatever the port. On a ProxyJump connection it is the HOP's when the hop's key
+ * is the one that changed. Undefined with no such line, or a name that is not safe to
+ * put in a command (it is pasted into ssh-keygen / ssh-keyscan advice).
+ */
+export function changedHostKey(output: string): ChangedHostKey | undefined {
+  const name = /Host key for (\S+) has changed and you have requested strict checking/.exec(output)?.[1];
+  if (name === undefined) return undefined;
+  const bracketed = /^\[([^\]]+)\]:(\d+)$/.exec(name);
+  const bare = bracketed ? bracketed[1] : name;
+  const port = bracketed ? Number(bracketed[2]) : 22;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+  const host = isIP(bare) === 6 ? `[${bare}]` : bare;
+  if (!isValidHostname(host)) return undefined;
+  const offending = /^Offending \S+ key in (.+:\d+)\s*$/m.exec(output)?.[1];
+  return { name, host, port, ...(offending ? { offending } : {}) };
+}
+
+/**
+ * The changed-key refusal when it names a host other than the target's own known_hosts
+ * entry -- a ProxyJump hop, or a HostKeyAlias -- else undefined (about the target, or
+ * unreadable: callers keep their target advice). The counterpart of strictRefusedName /
+ * otherHostRefusalNote for a key that is pinned but different.
+ */
+export function otherHostKeyChange(resolvedHost: string, port: number, output: string): ChangedHostKey | undefined {
+  const changed = changedHostKey(output);
+  if (changed === undefined) return undefined;
+  return changed.name.toLowerCase() === knownHostsEntryName(resolvedHost, port).toLowerCase() ? undefined : changed;
+}
+
+/**
+ * For a host-key-mismatch probe whose refusal names a host other than the target's own
+ * entry, the message that says so, with that host's own port and replace command.
+ * Replacing the target's key, the old advice, left the stale entry that actually failed
+ * in place. Null when the refusal is about the target (or cannot be read). Shared by
+ * diagnose()'s connectivity check, ssh_test and ssh_git_check.
+ */
+export function otherHostKeyChangeNote(
+  host: string,
+  resolvedHost: string,
+  port: number,
+  output: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const changed = otherHostKeyChange(resolvedHost, port, output);
+  if (changed === undefined) return null;
+  const where = changed.offending ? ` (offending entry: ${changed.offending})` : "";
+  // A bare name may be a HostKeyAlias, which ssh-keyscan cannot resolve.
+  const aliasCaveat = changed.name.startsWith("[")
+    ? ""
+    : ` If "${changed.name}" is a HostKeyAlias rather than a reachable host, remove it with ssh-keygen -R "${changed.name}" and record the real host's current key under that name instead.`;
+  return `Host key verification failed for "${changed.name}" on the way to ${host}: the key it presented does not match the one pinned in known_hosts${where} (the key changed, or something is intercepting the connection). "${changed.name}" is not ${host}'s own entry: it is a ProxyJump hop, or the HostKeyAlias OpenSSH looks up instead of the HostName, so replacing ${host}'s key would not clear it. Nothing was written to known_hosts.${aliasCaveat} If the change is expected: ${replaceHostKeyCommand(changed.host, changed.port, platform)}`;
+}
+
+/**
+ * `aliases` are further names the connection verifier also looks the host up under --
+ * in practice the caller's ssh_config alias when `host` is its resolved HostName.
+ * buildHostVerifier (ssh.ts) checks the UNION of the alias and the resolved name, so an
+ * entry recorded under `web` (what ssh_known_hosts_fix wrote before it resolved aliases)
+ * verifies ssh_exec, and reporting it "not in known_hosts" contradicted that. Each name
+ * gets the same port rules: on a non-22 port only its `[name]:port` entry is a pass.
+ */
+export function checkKnownHosts(host: string, port = 22, aliases: readonly string[] = []): DiagnosticResult {
   if (!isValidHostname(host)) {
     return { status: "error", message: `Invalid hostname: "${host}"` };
   }
+  const names = [host, ...aliases.filter((a) => a !== host && isValidHostname(a))];
 
   const knownHostsPath = join(homedir(), ".ssh", "known_hosts");
-  const quoted = port !== 22 ? `"${host}" (port ${port})` : `"${host}"`;
+  const quote = (name: string) => (port !== 22 ? `"${name}" (port ${port})` : `"${name}"`);
+  const quoted = quote(host);
 
   if (!existsSync(knownHostsPath)) {
     return {
@@ -477,13 +749,18 @@ export function checkKnownHosts(host: string, port = 22): DiagnosticResult {
   // consults it -- but only to ACCEPT a matching key; it never rejects a different
   // one there, so a host pinned only bare is still unverified on this port. Reporting
   // that as "found" showed PASS for a host a MITM on :port gets through.
-  const [portTarget, bareTarget] = knownHostsLookupTargets(host, port);
-  if (knownHostsHas(portTarget)) return { status: "ok", message: `Host ${quoted} found in known_hosts` };
-  if (bareTarget !== undefined && knownHostsHas(bareTarget)) {
-    return {
-      status: "warning",
-      message: `Host ${quoted} is pinned in known_hosts only for port 22 (its bare "${bareTarget}" entry), not for port ${port}. That entry can accept but never reject a key on port ${port}, so a different key there is accepted unverified (or refused when SSH_MCP_STRICT_HOSTKEYS=1). To pin port ${port}: ${keyscanCommand(host, port)}`,
-    };
+  for (const name of names) {
+    const [portTarget] = knownHostsLookupTargets(name, port);
+    if (knownHostsHas(portTarget)) return { status: "ok", message: `Host ${quote(name)} found in known_hosts` };
+  }
+  for (const name of names) {
+    const [, bareTarget] = knownHostsLookupTargets(name, port);
+    if (bareTarget !== undefined && knownHostsHas(bareTarget)) {
+      return {
+        status: "warning",
+        message: `Host ${quote(name)} is pinned in known_hosts only for port 22 (its bare "${bareTarget}" entry), not for port ${port}. That entry can accept but never reject a key on port ${port}, so a different key there is accepted unverified (or refused when SSH_MCP_STRICT_HOSTKEYS=1). To pin port ${port}: ${keyscanCommand(host, port)}`,
+      };
+    }
   }
 
   return {
@@ -514,6 +791,8 @@ export interface SshProbeResult {
   output: string;
   /** Wall time of the ssh invocation. Only `testConnection` surfaces this. */
   elapsedMs: number;
+  /** A caveat every caller appends to its message (an unisolated ProxyJump hop). */
+  note?: string;
 }
 
 // Classifies the output of the `echo SSH_OK` probe below (and checkGitSsh's
@@ -585,40 +864,231 @@ export function isStrictHostKeyMode(env: NodeJS.ProcessEnv = process.env): boole
 // itself, which sidesteps a home directory containing spaces (the list is
 // whitespace-separated). These two files are OpenSSH's own default list.
 export const PROBE_PIN_FILES: readonly string[] = ["~/.ssh/known_hosts", "~/.ssh/known_hosts2"];
-export const PROBE_USER_KNOWN_HOSTS = ["/dev/null", ...PROBE_PIN_FILES].join(" ");
+const PROBE_NULL_DEVICE = "/dev/null";
+
+/** The probe's UserKnownHostsFile list: the null device first (see above), then `pinFiles`. */
+function probeUserKnownHosts(pinFiles: readonly string[]): string {
+  return [PROBE_NULL_DEVICE, ...pinFiles].join(" ");
+}
+
+/** The UserKnownHostsFile value the probe runs with in production. */
+export const PROBE_USER_KNOWN_HOSTS = probeUserKnownHosts(PROBE_PIN_FILES);
+
+/**
+ * The probe's ssh options -- the ONE list both renderings come from: the command
+ * line's `-o Key=Value` (probeSshArgs) and the generated -F file's `Key Value`
+ * (probeConfigText). Exported so a test can pin that neither spells a value itself.
+ */
+export function probeOptions(pinFiles: readonly string[], strict: boolean): Array<[string, string]> {
+  return [
+    ["ConnectTimeout", "5"],
+    ["BatchMode", "yes"],
+    ["StrictHostKeyChecking", strict ? "yes" : "accept-new"],
+    ["UserKnownHostsFile", probeUserKnownHosts(pinFiles)],
+    ["GlobalKnownHostsFile", PROBE_NULL_DEVICE],
+    ["UpdateHostKeys", "no"],
+  ];
+}
+
+/**
+ * The probe's options as `-o Key=Value` flags, then `-F configFile` when there is one:
+ * the part of the argv every known_hosts-isolated ssh run shares (the probe below and
+ * checkGitSsh in env.ts).
+ */
+export function probeIsolationArgs(pinFiles: readonly string[], strict: boolean, configFile?: string): string[] {
+  return [
+    ...probeOptions(pinFiles, strict).flatMap(([k, v]) => ["-o", `${k}=${v}`]),
+    ...(configFile !== undefined ? ["-F", configFile] : []),
+  ];
+}
 
 /**
  * The probe's ssh argv. `pinFiles` replaces the operator's known_hosts files ONLY so a
  * test can run the real client against scratch files; production always passes the
  * default. Everything else -- the null-device-first list, the strict switch -- is the
- * same code path either way.
+ * same code path either way. `configFile` is the generated -F file (probeConfigText),
+ * when withProbeConfigFile could make one.
  */
 export function probeSshArgs(
   host: string,
-  port: number,
+  port: number | undefined,
   pinFiles: readonly string[] = PROBE_PIN_FILES,
   strict: boolean = isStrictHostKeyMode(),
+  configFile?: string,
 ): string[] {
   return [
-    "-o",
-    "ConnectTimeout=5",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    `StrictHostKeyChecking=${strict ? "yes" : "accept-new"}`,
-    "-o",
-    `UserKnownHostsFile=${["/dev/null", ...pinFiles].join(" ")}`,
-    "-o",
-    "GlobalKnownHostsFile=/dev/null",
-    "-o",
-    "UpdateHostKeys=no",
-    "-p",
-    String(port),
+    ...probeIsolationArgs(pinFiles, strict, configFile),
+    // Only an explicit port. A command-line -p beats ssh_config's Port, so forcing
+    // -p 22 when the caller gave none probed :22 for a host ssh_exec dials elsewhere.
+    ...(port !== undefined ? ["-p", String(port)] : []),
     "--",
     host,
     "echo",
     "SSH_OK",
   ];
+}
+
+// WHY the probe needs a generated -F file on top of its -o flags: ProxyJump. OpenSSH
+// runs a jump host as `ssh [-l user] [-p port] [-F config] [-v] [-J rest] -W
+// '[%h]:%p' hop` -- command-line -o options are NOT passed to that hop, only a
+// command-line -F is (measured on OpenSSH_10.6p2, "Executing proxy command: exec ssh
+// -l hopuser -p 1 -F <cfg> -v -W '[127.0.0.2]:1' 127.0.0.1"). So the hop ran with
+// the operator's own config, where `StrictHostKeyChecking accept-new` pinned the
+// bastion's key into ~/.ssh/known_hosts and a default UpdateHostKeys could rewrite
+// it. The generated file opens with the probe's options at top level (before any
+// Host line, so they apply to every host) and, since in ssh_config the FIRST value
+// obtained wins, they beat anything the operator's files say; then it Includes those
+// files, which a -F would otherwise stop ssh reading at all.
+//
+// How this differs from ssh's normal reading of the two files (OpenSSH readconf.c /
+// ssh.c; the -G results checked on OpenSSH_10.6p2 and OpenSSH_for_Windows_9.5p2):
+//   - Order is the same (user config, then system config), so Host/Match blocks
+//     resolve as before; only the options above them are new.
+//   - A -F file is read as a USER config and Include passes that on, so a RELATIVE
+//     Include inside the system config resolves against ~/.ssh instead of /etc/ssh
+//     (the shipped system configs use absolute paths), and the system file gets the
+//     user-file permission check (a root-owned 0644 file passes).
+//   - `~/.ssh/config` is spelled with ssh's own `~`, which expands from the same
+//     passwd home ssh reads its default from. An Include matching no file is skipped
+//     ("matched no files"), so a missing user or system config is fine.
+//   - The system path is the platform's usual compiled-in default (probeConfigIncludes);
+//     a build with a different SSHDIR (Homebrew, nix) gets /etc/ssh/ssh_config instead.
+
+/** Whether the `ssh` Node would spawn on Windows is an MSYS/Cygwin build, not Windows' own. */
+export function windowsSshIsPosixBuild(env: NodeJS.ProcessEnv = process.env): boolean {
+  for (const dir of (env.PATH ?? env.Path ?? "").split(delimiter)) {
+    if (!dir || !existsSync(join(dir, "ssh.exe"))) continue;
+    return existsSync(join(dir, "msys-2.0.dll")) || existsSync(join(dir, "cygwin1.dll"));
+  }
+  return false;
+}
+
+/**
+ * The files the probe's -F file Includes: ssh's default user config and the system
+ * config. On Windows the two ssh builds disagree on paths: MSYS/Cygwin ssh treats
+ * `C:/...` as RELATIVE (it became `~/.ssh/C:/...`) and maps `/etc` into its own tree,
+ * while Windows' OpenSSH reads `/etc/ssh/ssh_config` off the current drive's root, a
+ * directory any user can create -- so each gets only its own spelling.
+ */
+export function probeConfigIncludes(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  posixBuild: boolean = platform === "win32" ? windowsSshIsPosixBuild(env) : true,
+): string[] {
+  if (platform !== "win32" || posixBuild) return ["~/.ssh/config", "/etc/ssh/ssh_config"];
+  const programData = (env.PROGRAMDATA ?? env.ProgramData ?? "C:/ProgramData").replaceAll("\\", "/");
+  return ["~/.ssh/config", `${programData}/ssh/ssh_config`];
+}
+
+/** The generated probe config: the probe's options first, then the Includes. */
+export function probeConfigText(
+  includes: readonly string[],
+  pinFiles: readonly string[] = PROBE_PIN_FILES,
+  strict: boolean = isStrictHostKeyMode(),
+): string {
+  const lines = probeOptions(pinFiles, strict).map(([k, v]) => `${k} ${v}`);
+  for (const path of includes) {
+    // ssh_config has no escape for a double quote inside a quoted argument.
+    if (path.includes('"')) continue;
+    lines.push(/\s/.test(path) ? `Include "${path}"` : `Include ${path}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+// OpenSSH splices the -F path into the hop's command line UNQUOTED (after its own
+// %-token expansion, so no `%` either) and runs it through a shell -- /bin/sh -c on
+// POSIX builds, the Windows build's own command line -- so a space, a quote or a
+// backslash (Windows separators) would break or reroute it. Forward slashes work for
+// every ssh build; any other path means no -F, and the probe falls back to its -o
+// flags alone -- correct for a direct host, unprotected through a ProxyJump hop.
+//
+// `~` is allowed, but not first: Windows 8.3 short names put one in the temp dir
+// (C:/Users/JOHNSM~1/AppData/Local/Temp), and sh expands `~` only at the start of a
+// word, cmd never. Measured on Git for Windows' OpenSSH_10.6 and
+// OpenSSH_for_Windows_9.5: a hop given `-F .../JOHNSM~1/ssh_config` read that file.
+const SHELL_SAFE_PATH = /^[A-Za-z0-9_.:/-][A-Za-z0-9_.:/~-]*$/;
+
+const PROBE_DIR_PREFIX = "ssh-mcp-probe-";
+
+/**
+ * Where withProbeConfigFile may make its private directory, in order: the temp dir;
+ * its resolved long spelling (realpathSync.native expands a Windows 8.3 name, which
+ * also matters when a `~` is not the only problem); then ~/.ssh, the user's own
+ * directory and never world-writable, for a temp dir that is not shell-safe however it
+ * is spelled (a user name with a space). Each attempt is a fresh mkdtemp (0700), so
+ * nothing in a shared directory can be pre-planted.
+ */
+export function probeConfigDirCandidates(base: string = tmpdir(), home: string = homedir()): string[] {
+  const dirs = [base];
+  try {
+    const long = realpathSync.native(base);
+    if (long !== base) dirs.push(long);
+  } catch {
+    // An unresolvable temp dir fails its own mkdtemp below; nothing to add.
+  }
+  dirs.push(join(home, ".ssh"));
+  return dirs;
+}
+
+/**
+ * Writes `text` to a private temp file, calls `fn` with its forward-slash path (or
+ * undefined when no candidate dir yields a shell-safe, writable path), and removes it
+ * afterwards, also when `fn` throws. `dirs` is injectable for tests.
+ */
+export function withProbeConfigFile<T>(
+  text: string,
+  fn: (configPath: string | undefined) => T,
+  dirs: readonly string[] = probeConfigDirCandidates(),
+): T {
+  let dir: string | undefined;
+  let path: string | undefined;
+  for (const base of dirs) {
+    // The mkdtemp suffix is alphanumeric, so a safe base gives a safe file path; check
+    // first so nothing is created in a directory that cannot be used anyway.
+    if (!SHELL_SAFE_PATH.test(join(base, `${PROBE_DIR_PREFIX}X`, "ssh_config").replaceAll("\\", "/"))) continue;
+    let made: string | undefined;
+    try {
+      made = mkdtempSync(join(base, PROBE_DIR_PREFIX));
+      const file = join(made, "ssh_config").replaceAll("\\", "/");
+      if (!SHELL_SAFE_PATH.test(file)) throw new Error("unsafe");
+      writeFileSync(file, text, { mode: 0o600 });
+      dir = made;
+      path = file;
+      break;
+    } catch {
+      if (made) removeProbeDir(made);
+    }
+  }
+  try {
+    return fn(path);
+  } finally {
+    if (dir) removeProbeDir(dir);
+  }
+}
+
+// Cleanup must never replace the probe's result (or the callback's own error): on
+// Windows an antivirus scanner briefly holding the new file makes rmSync throw EBUSY /
+// EPERM, which a bare call in `finally` turned into the tool's answer. maxRetries
+// covers the transient case; a dir that still will not go is left behind (0700, a few
+// hundred bytes of the probe's own options) rather than failing the diagnostic.
+function removeProbeDir(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  } catch {
+    // See above.
+  }
+}
+
+/**
+ * The line the probe adds when it could not isolate a ProxyJump hop: no candidate dir
+ * gave a shell-safe -F path, so the hop ran under the operator's own ssh_config, where
+ * e.g. `StrictHostKeyChecking accept-new` can pin the bastion's key. Said rather than
+ * silently dropped. Spawns `ssh -G` only on that rare no-file path.
+ */
+function unisolatedHopNote(host: string): string | undefined {
+  const cfg = configLookup(host);
+  if ("error" in cfg || !cfg.proxyJump) return undefined;
+  return `Note: the ProxyJump hop (${cfg.proxyJump}) could not be isolated: no shell-safe temp path was available for the probe's -F config, so the hop ran under your own ssh_config and may have recorded its host key in known_hosts.`;
 }
 
 // Runs the shared SSH reachability probe. Callers own their own wording.
@@ -640,6 +1110,8 @@ export function probeSshArgs(
 //     GlobalKnownHostsFile=/dev/null because the connection path's verifier reads
 //     only the user file; UpdateHostKeys=no stops the hostkeys-update extension from
 //     rewriting known_hosts when the server offers extra keys.
+//   - all of the above also reach every ProxyJump hop, through the generated -F file
+//     (see withProbeConfigFile); the -o flags alone stop at the outer ssh.
 // Measured with both ssh builds above against github.com: an empty scratch file
 // stayed empty, and a wrong pinned key failed with "Host key verification failed."
 // and left the file unchanged.
@@ -649,19 +1121,92 @@ export function probeSshArgs(
 // host the client attempts pubkey auth with whatever answers on this port, so the
 // public keys of the identities it offers are observable to it. For real
 // connections, hostVerifier in resolveConfig (src/ssh.ts) applies known_hosts.
-export function probeSshConnection(host: string, port: number): SshProbeResult {
+export function probeSshConnection(
+  host: string,
+  port?: number,
+  configDirs: readonly string[] = probeConfigDirCandidates(),
+): SshProbeResult {
   const start = Date.now();
-  const { ok, stdout } = runArgs("ssh", probeSshArgs(host, port));
-  return { outcome: classifySshProbe(ok, stdout), output: stdout, elapsedMs: Date.now() - start };
+  const { ok, stdout, note } = runIsolatedSsh(
+    host,
+    (strict, cfg) => probeSshArgs(host, port, PROBE_PIN_FILES, strict, cfg),
+    configDirs,
+  );
+  const elapsedMs = Date.now() - start;
+  return { outcome: classifySshProbe(ok, stdout), output: stdout, elapsedMs, ...(note ? { note } : {}) };
 }
 
-export function checkConnectivity(host: string, port = 22): DiagnosticResult {
+/**
+ * Runs `ssh` with the probe's known_hosts isolation: `argsFor` builds the argv from the
+ * strict switch and the generated -F path (undefined when none could be made), and is
+ * expected to start it with probeIsolationArgs. Shared by probeSshConnection and
+ * checkGitSsh (env.ts), so no ssh this server runs for a diagnostic can pin or rewrite
+ * a known_hosts entry. `note` is the unisolated-hop caveat (unisolatedHopNote) when no
+ * -F file could be made. Callers validate `host`.
+ */
+export function runIsolatedSsh(
+  host: string,
+  argsFor: (strict: boolean, configFile: string | undefined) => string[],
+  configDirs: readonly string[] = probeConfigDirCandidates(),
+): { ok: boolean; stdout: string; note?: string } {
+  const strict = isStrictHostKeyMode();
+  const text = probeConfigText(probeConfigIncludes(), PROBE_PIN_FILES, strict);
+  let isolated = false;
+  const { ok, stdout } = withProbeConfigFile(
+    text,
+    (cfg) => {
+      isolated = cfg !== undefined;
+      return runArgs("ssh", argsFor(strict, cfg));
+    },
+    configDirs,
+  );
+  const note = isolated ? undefined : unisolatedHopNote(host);
+  return { ok, stdout, ...(note ? { note } : {}) };
+}
+
+/** Appends the probe's note, if any, to a caller's message. */
+export function withProbeNote<R extends { message: string }>(result: R, note: string | undefined): R {
+  if (!note) return result;
+  // Several messages ("... succeeded") end without a period.
+  const sep = /[.!?]$/.test(result.message) ? " " : ". ";
+  return { ...result, message: `${result.message}${sep}${note}` };
+}
+
+/**
+ * `explicitPort` is the caller's port, if any (the probe passes -p only then); `target`
+ * is the ssh_config-resolved host:port (resolveScanTarget) for the wording and the
+ * known_hosts advice. Without one it is the host as given at the given port, else 22.
+ */
+export function checkConnectivity(
+  host: string,
+  explicitPort?: number,
+  target: ScanTarget = { host, port: explicitPort ?? 22, fromConfig: false },
+): DiagnosticResult {
   if (!isValidHostname(host)) {
     return { status: "error", message: `Invalid hostname: "${host}"` };
   }
 
-  const { outcome, output } = probeSshConnection(host, port);
+  return connectivityCheck(host, explicitPort, target).result;
+}
 
+// checkConnectivity plus the probe output, which diagnose() needs to aim its
+// replace-key suggestions at the name the refusal is about.
+function connectivityCheck(
+  host: string,
+  explicitPort: number | undefined,
+  target: ScanTarget,
+): { result: DiagnosticResult; output: string } {
+  const { outcome, output, note } = probeSshConnection(host, explicitPort);
+  return { result: withProbeNote(connectivityResult(host, target, outcome, output), note), output };
+}
+
+function connectivityResult(
+  host: string,
+  target: ScanTarget,
+  outcome: SshProbeOutcome,
+  output: string,
+): DiagnosticResult {
+  const port = target.port;
   switch (outcome) {
     case "ok":
       return { status: "ok", message: `SSH connection to ${host}:${port} succeeded` };
@@ -680,17 +1225,24 @@ export function checkConnectivity(host: string, port = 22): DiagnosticResult {
         status: "error",
         message: `Connection timed out to ${host}:${port}. Host may be down, port may be blocked by firewall, or DNS resolution failed.`,
       };
-    case "host-key-mismatch":
+    case "host-key-mismatch": {
+      // A changed key on a ProxyJump hop or under a HostKeyAlias is about that name.
+      const other = otherHostKeyChangeNote(host, target.host, port, output);
+      if (other) return { status: "error", message: other };
       return {
         status: "error",
-        message: `Host key verification failed for ${host}. The host key changed (instance recreated?). Fix: ssh-keygen -R "${knownHostsEntryName(host, port)}" && ${keyscanCommand(host, port)}`,
+        message: `Host key verification failed for ${host}. The host key changed (instance recreated?). Fix: ${replaceHostKeyCommand(target.host, port)}`,
       };
+    }
     case "host-key-unknown": {
-      const note = portPinnedOnlyAt22Note(host, port);
+      const other = otherHostRefusalNote(host, target.host, port, output);
+      if (other) return { status: "error", message: other };
+      const note =
+        portPinnedOnlyAt22Note(target.host, port, output) ?? aliasOnlyPinNote(host, target.host, port, output);
       if (note) return { status: "error", message: `Host ${note}` };
       return {
         status: "error",
-        message: `Host ${host} (port ${port}) is not in known_hosts and SSH_MCP_STRICT_HOSTKEYS is on, so it is refused. To pin it: ${keyscanCommand(host, port)}`,
+        message: `Host ${host} (port ${port}) is not in known_hosts and SSH_MCP_STRICT_HOSTKEYS is on, so it is refused. To pin it: ${keyscanCommand(target.host, port)}`,
       };
     }
     case "dns-failure":
@@ -703,21 +1255,44 @@ export function checkConnectivity(host: string, port = 22): DiagnosticResult {
   }
 }
 
-// Tests a single (already un-negated) ssh_config host pattern against a hostname.
+// Tests a single (already un-negated) ssh_config host pattern against a hostname:
+// `*` matches any run of characters (including none), `?` exactly one, and every
+// other character only itself -- `[`, `.`, `+` and the rest are literal, as in
+// OpenSSH's match_pattern.
 //
-// SSH config supports `*` (any chars) and `?` (single char) as wildcards.
-// Escape every regex meta first, then translate the wildcards. Without
-// escaping `?`, `[`, `+`, `(`, etc., a literal pattern like `?prod` or
-// `srv[12].example.com` would be misinterpreted as regex syntax and
-// match unintended hosts.
+// CASE-SENSITIVE, deliberately. ssh matches Host patterns against the host as typed,
+// before lowercasing it for HostName. Measured with `ssh -G` on OpenSSH_10.6p2 and
+// OpenSSH_for_Windows_9.5p2: `Host Prod` selects `Prod` but neither `prod` nor
+// `PROD`. Folding case would report a block for `prod` that ssh does not apply --
+// the wrong-way-round failure this diagnostic must not have.
+//
+// A linear glob walk, not a regex: translating `*` to `.*` backtracked
+// polynomially (`Host *a*a*a*a*a*a*b` against 250 `a`s ran for minutes, blocking the
+// event loop). Two pointers with one saved star position: on a mismatch, retry from
+// the LAST `*` with it absorbing one more host character. Earlier stars never need
+// revisiting, because a later star can absorb anything an earlier one could, so the
+// walk is O(pattern x host) worst case with no exponential branching.
 function matchesHostPattern(pattern: string, host: string): boolean {
-  if (pattern === "*") return true;
-  if (pattern === host) return true;
-  if (pattern.includes("*") || pattern.includes("?")) {
-    const escaped = pattern.replace(/[\\^$.|+()[\]{}]/g, "\\$&");
-    return new RegExp("^" + escaped.replace(/\*/g, ".*").replace(/\?/g, ".") + "$").test(host);
+  let p = 0;
+  let h = 0;
+  let star = -1; // pattern index just after the last `*` seen
+  let starHost = 0; // host index that `*` is currently absorbing up to
+  while (h < host.length) {
+    if (p < pattern.length && (pattern[p] === "?" || pattern[p] === host[h])) {
+      p++;
+      h++;
+    } else if (p < pattern.length && pattern[p] === "*") {
+      star = ++p;
+      starHost = h;
+    } else if (star !== -1) {
+      p = star;
+      h = ++starHost;
+    } else {
+      return false;
+    }
   }
-  return false;
+  while (p < pattern.length && pattern[p] === "*") p++;
+  return p === pattern.length;
 }
 
 // Decides whether a `Host` line's pattern list selects `host`, per ssh_config(5)
@@ -756,7 +1331,12 @@ export function checkSshConfig(host: string): DiagnosticResult {
     // `#.*$` cannot reach end-of-line) and trails into every reported directive.
     // Same hazard ssh-config.ts documents for `ssh -G` output on Windows.
     const lines = content.split(/\r?\n/);
-    let inHostBlock = false;
+    // Directives before the first Host/Match line are global: ssh applies them to
+    // every host (measured: a leading `User globaluser` showed up in `ssh -G` for
+    // every name tried). So the walk starts INSIDE a block that selects this host,
+    // and the first such directive is labelled so the operator can tell it apart.
+    let inHostBlock = true;
+    let inGlobals = true;
     const hostConfig: string[] = [];
 
     for (const rawLine of lines) {
@@ -781,6 +1361,7 @@ export function checkSshConfig(host: string): DiagnosticResult {
       // `Host foo` and `Host=foo` are both valid separators in ssh_config. The
       // character class also keeps `HostName foo` from being read as a Host line
       // (after "Host" comes "N", which is neither whitespace nor "=").
+      if (/^(Host|Match)[\s=]/i.test(trimmed)) inGlobals = false;
       if (/^Host[\s=]/i.test(trimmed)) {
         const patternList = trimmed.replace(/^Host[\s=]+/i, "").trim();
         inHostBlock = hostLineSelects(patternList, host);
@@ -792,6 +1373,7 @@ export function checkSshConfig(host: string): DiagnosticResult {
         // this host. `ssh -G` is the authority; see the note at the top of this file.
         inHostBlock = false;
       } else if (inHostBlock && trimmed) {
+        if (inGlobals && hostConfig.length === 0) hostConfig.push("# global (before any Host line):");
         hostConfig.push(trimmed);
       }
       // Empty lines within a Host block are valid SSH config syntax and must
@@ -808,7 +1390,12 @@ export function checkSshConfig(host: string): DiagnosticResult {
   }
 }
 
-export function diagnose(host: string, port = 22): DiagnosticReport {
+/**
+ * `port` is the caller's explicit port, if any. The ssh probe gets only that (ssh then
+ * applies ssh_config itself); the known_hosts checks and keyscan advice use the
+ * resolveScanTarget host:port, returned as `target` for the report header.
+ */
+export function diagnose(host: string, port?: number): DiagnosticReport {
   const checks: Array<{ name: string } & DiagnosticResult> = [];
   const suggestions: string[] = [];
 
@@ -836,15 +1423,26 @@ export function diagnose(host: string, port = 22): DiagnosticReport {
   const config = checkSshConfig(host);
   checks.push({ name: "SSH Config", ...config });
 
-  const known = checkKnownHosts(host, port);
+  const target = resolveScanTarget(host, port);
+  // The alias too: ssh_exec's verifier consults both names (see checkKnownHosts).
+  const known = checkKnownHosts(target.host, target.port, [host]);
   checks.push({ name: "Known Hosts", ...known });
-  if (known.status === "warning") suggestions.push(`Add host key: ${keyscanCommand(host, port)}`);
+  if (known.status === "warning") suggestions.push(`Add host key: ${keyscanCommand(target.host, target.port)}`);
 
-  const conn = checkConnectivity(host, port);
+  const { result: conn, output: connOutput } = connectivityCheck(host, port, target);
   checks.push({ name: "Connectivity", ...conn });
   if (conn.status === "error" && conn.message.includes("Host key verification")) {
-    suggestions.push(`Remove stale host key: ssh-keygen -R "${knownHostsEntryName(host, port)}"`);
-    suggestions.push(`Re-add host key: ${keyscanCommand(host, port)}`);
+    // The stale entry is the one the refusal names: a ProxyJump hop's or a
+    // HostKeyAlias's when it is not the target's own.
+    const stale = otherHostKeyChange(target.host, target.port, connOutput) ?? target;
+    if (process.platform === "win32") {
+      // One line: the win32 remedy leads with ssh_known_hosts_fix, which removes the
+      // stale key itself, so a separate `ssh-keygen -R` step ahead of it is redundant.
+      suggestions.push(`Replace stale host key: ${replaceHostKeyCommand(stale.host, stale.port)}`);
+    } else {
+      suggestions.push(`Remove stale host key: ssh-keygen -R "${knownHostsEntryName(stale.host, stale.port)}"`);
+      suggestions.push(`Re-add host key: ${keyscanCommand(stale.host, stale.port)}`);
+    }
   }
   if (conn.status === "error" && conn.message.includes("Permission denied")) {
     suggestions.push("Check loaded keys: ssh-add -l");
@@ -857,5 +1455,5 @@ export function diagnose(host: string, port = 22): DiagnosticReport {
       ? "warning"
       : "ok";
 
-  return { overall, checks, suggestions };
+  return { overall, checks, suggestions, target };
 }

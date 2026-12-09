@@ -898,7 +898,8 @@ describe("remediation commands use the RESOLVED hostname and port", () => {
     expect(verify(keyBlob("ssh-ed25519", "offered"))).toBe(false);
     const message = resolved.hostKeyRejection?.current?.message ?? "";
     expect(resolved.hostKeyRejection?.current?.reason).toBe("algorithm-not-in-known-hosts");
-    expect(message).toContain(`ssh-keyscan -H -p 2222 "${ADDR}" >> ~/.ssh/known_hosts`);
+    // The platform-neutral part: win32 pipes it to Out-File instead of `>>` (keyscanCommand).
+    expect(message).toContain(`ssh-keyscan -H -p 2222 "${ADDR}"`);
     expect(message).not.toContain(`ssh-keyscan -H "${ALIAS}"`);
   });
 
@@ -922,7 +923,9 @@ describe("remediation commands use the RESOLVED hostname and port", () => {
     stubs.knownHostsCheck = { status: "warning", message: "no entry" };
     const { resolved } = aliasOnPort("2222", {});
     const enhanced = enhanceSshError(new Error("boom"), ALIAS, resolved) as Error;
-    expect(enhanced.message).toContain(`Add host key: ssh-keyscan -H -p 2222 "${ADDR}"`);
+    // win32 puts ssh_known_hosts_fix ahead of the scan (keyscanCommand); both name the target.
+    expect(enhanced.message).toContain("Add host key: ");
+    expect(enhanced.message).toContain(`ssh-keyscan -H -p 2222 "${ADDR}"`);
   });
 
   it("formatDiagnostics' Known Hosts check looks up the resolved address AND port, not the alias", () => {

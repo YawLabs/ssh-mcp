@@ -1,7 +1,9 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
+import { homedir, hostname, userInfo } from "node:os";
 import { join } from "node:path";
+import { domainToASCII } from "node:url";
 import {
   Client,
   type ClientChannel,
@@ -19,6 +21,7 @@ import {
   checkSshKeys,
   type DiagnosticResult,
   INVALID_SSH_HOST_SUGGESTION,
+  isInternationalHostname,
   isStrictHostKeyMode,
   isValidHostname,
   isValidSshHost,
@@ -26,7 +29,16 @@ import {
   runArgs,
   WINDOWS_AGENT_PIPE,
 } from "./diagnose.js";
-import { parseSshConfigOutput } from "./ssh-config.js";
+import {
+  connectViaProxyCommand,
+  isProxyCommandError,
+  PROXY_COMMAND_ERROR_CODE,
+  ProxyCommandError,
+  proxyTokenValueIsSafe,
+} from "./proxy-command.js";
+import { expandSshTokens, PROXY_COMMAND_TOKENS, parseSshConfigOutput } from "./ssh-config.js";
+
+export { isProxyCommandError, PROXY_COMMAND_ERROR_CODE, ProxyCommandError };
 
 export interface SSHConfig {
   host: string;
@@ -55,6 +67,18 @@ interface SshConfigResult {
   port: string;
   identityFiles: string[];
   proxyJump?: string;
+  /**
+   * The `proxycommand` line, verbatim (tokens unexpanded), and only when no ProxyJump
+   * applies. `ssh -G` prints just the first-obtained of the two (measured, OpenSSH
+   * 10.6p2 and Win32 9.5p2), and `ProxyCommand none` prints no line at all.
+   */
+  proxyCommand?: string;
+  /** `proxyusefdpass yes`: the command hands back a socket fd, which we cannot take. */
+  proxyUseFdpass?: boolean;
+  /** The `identityagent` line, verbatim; absent when ssh_config has no IdentityAgent. */
+  identityAgent?: string;
+  /** The `hostkeyalias` line, for the %k token. */
+  hostKeyAlias?: string;
 }
 
 /** Why the hostVerifier turned a server's host key down. */
@@ -74,6 +98,12 @@ export interface HostKeyRejection {
 export interface ResolvedConfig {
   connectConfig: ConnectConfig;
   proxyJump?: string;
+  /**
+   * The ssh_config ProxyCommand, tokens EXPANDED (expandProxyCommand), when the
+   * connection is carried over that local command's stdio instead of a TCP dial.
+   * Never set together with `proxyJump`. Part of the pool key, like `proxyJump`.
+   */
+  proxyCommand?: string;
   /**
    * Side channel written by `connectConfig.hostVerifier` when it rejects a key.
    * ssh2 reports every rejection with the same opaque "Host denied (verification
@@ -96,7 +126,16 @@ export interface ResolvedConfig {
    * offer. `keyFile` is the key file loaded, if any. Absent on a hand-built
    * ResolvedConfig, which the diagnostics treat as "unknown, assume default".
    */
-  auth?: { source: "privateKeyPath" | "password" | "default"; keyFile?: string };
+  auth?: {
+    source: "privateKeyPath" | "password" | "default";
+    keyFile?: string;
+    /**
+     * The ssh_config IdentityAgent value (as `ssh -G` printed it) when that directive
+     * chose the agent -- or chose none -- for the default offer. Absent when the
+     * caller's `agent`, $SSH_AUTH_SOCK or the Windows pipe default decided it.
+     */
+    identityAgent?: string;
+  };
   /**
    * Written by `connectWithProxy` when the connection to a ProxyJump hop failed, so
    * the target was never reached: the DEEPEST hop that failed, as named in the
@@ -158,14 +197,83 @@ function resolveFromSshConfigUncached(host: string): SshConfigResult | null {
   if (!ok) return null;
 
   const { all, identityFiles } = parseSshConfigOutput(stdout);
+  const proxyJump = all.proxyjump && all.proxyjump !== "none" ? all.proxyjump : undefined;
 
   return {
     hostname: all.hostname || host,
     user: all.user || "",
     port: all.port || "22",
     identityFiles,
-    proxyJump: all.proxyjump && all.proxyjump !== "none" ? all.proxyjump : undefined,
+    proxyJump,
+    // ProxyJump wins if both were ever printed: it is the route this module already
+    // knows, and OpenSSH never uses both for one connection.
+    proxyCommand: !proxyJump && all.proxycommand && all.proxycommand !== "none" ? all.proxycommand : undefined,
+    proxyUseFdpass: all.proxyusefdpass?.toLowerCase() === "yes",
+    // `ssh -G` prints no identityagent line at all when the directive is absent
+    // (measured, OpenSSH 10.6p2 and Windows 9.5p2), so undefined means "unset".
+    identityAgent: all.identityagent || undefined,
+    hostKeyAlias: all.hostkeyalias || undefined,
   };
+}
+
+/**
+ * The agent socket the default offer uses, and the raw IdentityAgent value when that
+ * directive decided it. Precedence: an explicit caller `agent` > ssh_config
+ * IdentityAgent > $SSH_AUTH_SOCK > the Windows OpenSSH pipe.
+ *
+ * The IdentityAgent value is used as `ssh -G` printed it, NOT re-run through
+ * expandSshTokens: ssh -G has already expanded ~, % tokens and ${VAR} in it (measured
+ * on OpenSSH 10.6p2 and OpenSSH_for_Windows 9.5p2), so a second pass would turn the
+ * `%` a `%%` left behind into a bogus token. Only a leading `~` is expanded again,
+ * which is a no-op on an expanded path and covers an ssh that prints it raw.
+ */
+function resolveAgentSocket(
+  explicit: string | undefined,
+  identityAgent: string | undefined,
+  home: string,
+): { sock: string | undefined; identityAgent?: string } {
+  // Unset, or the SSH_AUTH_SOCK keyword (OpenSSH: "read the location from
+  // SSH_AUTH_SOCK"): the environment, else the Windows pipe -- which is also what
+  // Win32-OpenSSH falls back to when the variable is unset.
+  const fromEnv = () => process.env.SSH_AUTH_SOCK || (process.platform === "win32" ? WINDOWS_AGENT_PIPE : undefined);
+  if (explicit) return { sock: explicit };
+  // The keyword is NOT recorded as an IdentityAgent decision: it chose exactly what the
+  // unset case chooses, so diagnostics must treat it as unset (offeredAgentIsProbed keeps
+  // the "SSH_AUTH_SOCK is not set" check, which is the relevant one when it is unset).
+  if (identityAgent === undefined || identityAgent === "SSH_AUTH_SOCK") return { sock: fromEnv() };
+  // `none` disables the agent outright; the Windows pipe default does not apply.
+  if (identityAgent === "none") return { sock: undefined, identityAgent };
+  // `$NAME` (no braces) names the variable holding the socket; ssh -G leaves this form
+  // verbatim. Unset means no agent, as in OpenSSH -- not a fall back to SSH_AUTH_SOCK.
+  if (identityAgent.startsWith("$") && !identityAgent.startsWith("${")) {
+    return { sock: process.env[identityAgent.slice(1)] || undefined, identityAgent };
+  }
+  let sock = expandTilde(identityAgent, home);
+  // An MSYS / Git-for-Windows ssh first on PATH prints its own drive spelling
+  // (`/c/Users/...`), which Node on Windows cannot open. `//./pipe/...` is untouched:
+  // its second character is a slash, and ssh2 recognizes that pipe form itself.
+  // Only drive paths are rewritten: an MSYS-only path such as `/tmp/ssh-XXXX/agent.N`
+  // has no Windows spelling Node can derive, so it passes through and ssh2 will fail to
+  // open it -- the same as such a path in SSH_AUTH_SOCK.
+  if (process.platform === "win32") {
+    const msys = /^\/([a-zA-Z])\//.exec(sock);
+    if (msys) sock = `${msys[1].toUpperCase()}:/${sock.slice(3)}`;
+  }
+  return { sock, identityAgent };
+}
+
+/** The local uid for %i. Node has no getuid on Windows; Win32-OpenSSH 9.5p2 printed 1. */
+function localUid(): string {
+  return typeof process.getuid === "function" ? String(process.getuid()) : "1";
+}
+
+/** The local user name for %u, without throwing in an env-stripped container. */
+function localUserName(): string {
+  try {
+    return userInfo().username;
+  } catch {
+    return process.env.USER || process.env.USERNAME || "";
+  }
 }
 
 /**
@@ -523,15 +631,16 @@ function buildHostVerifier(
 // empty file carries none, and neither does a `.pub` (the classic `IdentityFile
 // ~/.ssh/id_ed25519.pub` typo), a stray known_hosts, or any text file left at a
 // key's path. The identity walk skips whatever fails this WHETHER OR NOT an agent
-// is configured -- unlike the encrypted-key skip below, this one is not a heuristic
+// is configured -- unlike the ssh2-parse skip below, this one is not a heuristic
 // about which credential to prefer: such a file is not a key in any format, so
 // offering it can only shadow the real key further down the list and hand ssh2
 // bytes it must error on.
 //
 // The marker set is deliberately WIDER than what ssh2 can parse (PKCS#8 and the
 // PuTTY header included). The question here is "is a key present at all", not "will
-// ssh2 like it" -- a file that genuinely holds a key should reach ssh2 so that ITS
-// error is what the user sees, rather than vanishing behind a silent skip. A
+// ssh2 like it" -- with no agent, a file that genuinely holds a key should reach
+// ssh2 so that ITS error is what the user sees, rather than vanishing behind a
+// silent skip (with an agent, ssh2CanUseKey asks the second question). A
 // zero-byte file needs no special case: it carries no marker, so it fails here like
 // any other non-key.
 const PRIVATE_KEY_MARKER = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
@@ -540,41 +649,63 @@ function looksLikePrivateKey(content: Buffer): boolean {
   return PRIVATE_KEY_MARKER.test(text) || text.trimStart().startsWith("PuTTY-User-Key-File-");
 }
 
-// Heuristic: is this private-key file passphrase-encrypted -- or malformed in a way
-// that makes it unusable? An encrypted key is useless in a non-interactive ssh2
-// connect (it errors with "no passphrase given"), so we must not fold one in
-// alongside the agent -- the common setup is an encrypted key on disk with its
-// decrypted copy held in the agent. Detects the classic PEM markers (Proc-Type/
-// DEK-Info, PKCS#8 "BEGIN ENCRYPTED PRIVATE KEY") and reads the ciphername field of
-// the OpenSSH new format ("none" => unencrypted).
+// Can ssh2 actually USE this file as `privateKey` with no passphrase? Answered by
+// ssh2's own parser, run the same way Client.connect() runs it (ssh2
+// lib/client.js, the `this.config.privateKey` block): `parseKey` RETURNS -- never
+// throws -- an Error for anything it cannot take, and connect() turns that into a
+// synchronous "Cannot parse privateKey" throw; a success is a parsed key (an array
+// of one for the openssh-key-v1 format), and connect() still throws if that key has
+// no private half. Mirroring both checks here means the walk skips exactly what
+// connect() would die on.
 //
-// A file wearing OPENSSH armor whose body is NOT a valid openssh-key-v1 container
-// answers true as well, and BOTH ways of being malformed land there. The magic
-// mismatch is the reachable one: Node's base64 decoder is LENIENT -- it drops
-// characters it does not recognise instead of throwing -- so a corrupted body still
-// decodes, just to bytes whose magic does not match. The catch needs a container
-// truncated to ~17 bytes, where the magic survives but the length field does not.
-// Answering "encrypted" for both is what makes the caller's `agentSock &&` skip keep
-// such a file away from ssh2, instead of letting it kill a connect the agent alone
-// would have completed. With no agent the caller loads it regardless and ssh2 still
-// surfaces its own parse error -- there is nothing else left to offer.
-function isEncryptedKey(content: Buffer): boolean {
-  const text = content.toString("utf8");
-  if (text.includes("ENCRYPTED")) return true;
-  const m = text.match(/-----BEGIN OPENSSH PRIVATE KEY-----([\s\S]+?)-----END/);
-  if (m) {
+// What lands on the Error side: an encrypted key (OpenSSH v1, traditional PEM,
+// PPK v2 -- parseKey bails with "no passphrase given" BEFORE any KDF runs, so the
+// trial costs no bcrypt rounds); a malformed or truncated container; and formats
+// ssh2 has no parser for at all -- PKCS#8 "BEGIN PRIVATE KEY" (its PEM parser takes
+// RSA/DSA/EC armor only), FIDO sk-* keys in an otherwise ordinary openssh-key-v1
+// container ("Unsupported OpenSSH private key type"), PuTTY v3, and PuTTY v2 for
+// anything but ssh-rsa/ssh-dss. The caller consults this ONLY when an agent is
+// configured: a hardware-key user's `id_ed25519_sk` at the head of the list would
+// otherwise kill every connect the agent alone would have completed. With no agent
+// the file is loaded regardless and ssh2's own error is the one the user sees.
+// Nothing about the key is logged or kept; the parsed object is dropped here.
+//
+// The parser is loaded by the same two routes as loadSsh2Constants, NOT as
+// `import { utils } from "ssh2"`: ssh2's index.js exports `utils: { ... }` as an
+// object literal, which Node's CJS named-export detection cannot see, so that
+// import is a SyntaxError in the published ESM dist. If neither route loads it the
+// answer is "usable" -- the pre-trial behavior, where ssh2 reports its own error.
+type Ssh2ParsedKey = { getPrivatePEM(): string | null };
+type Ssh2ParseKey = (data: Buffer) => Error | Ssh2ParsedKey | Ssh2ParsedKey[];
+let ssh2ParseKey: Ssh2ParseKey | null | undefined;
+function loadSsh2ParseKey(): Ssh2ParseKey | null {
+  if (ssh2ParseKey !== undefined) return ssh2ParseKey;
+  let mod: { parseKey?: unknown } | null = null;
+  try {
+    // Route 1 -- keep the specifier a LITERAL (see loadSsh2Constants).
+    mod = require("ssh2/lib/protocol/keyParser.js");
+  } catch {
     try {
-      const raw = Buffer.from(m[1].replace(/\s+/g, ""), "base64");
-      const magic = "openssh-key-v1\0";
-      if (raw.toString("latin1", 0, magic.length) !== magic) return true; // malformed container
-      const cipherLen = raw.readUInt32BE(magic.length);
-      const cipher = raw.toString("latin1", magic.length + 4, magic.length + 4 + cipherLen);
-      return cipher !== "none";
+      mod = createRequire(import.meta.url)("ssh2/lib/protocol/keyParser.js");
     } catch {
-      return true; // unparseable -> be conservative, don't fold it in
+      mod = null;
     }
   }
-  return false;
+  ssh2ParseKey = typeof mod?.parseKey === "function" ? (mod.parseKey as Ssh2ParseKey) : null;
+  return ssh2ParseKey;
+}
+
+function ssh2CanUseKey(content: Buffer): boolean {
+  const parseKey = loadSsh2ParseKey();
+  if (!parseKey) return true;
+  try {
+    const parsed = parseKey(content);
+    if (parsed instanceof Error) return false;
+    const key = Array.isArray(parsed) ? parsed[0] : parsed;
+    return key !== undefined && key.getPrivatePEM() !== null;
+  } catch {
+    return false;
+  }
 }
 
 /** `code` of the error the connection path throws for a host it refuses to look up or dial. */
@@ -617,7 +748,16 @@ export function isInvalidHostError(err: unknown): err is InvalidHostError {
   return typeof err === "object" && err !== null && (err as { code?: unknown }).code === INVALID_HOST_ERROR_CODE;
 }
 
-export function resolveConfig(config: SSHConfig): ResolvedConfig {
+export function resolveConfig(
+  config: SSHConfig,
+  /**
+   * `ignoreProxyCommand`: the caller has its own route for this host (connectWithProxy's
+   * non-last ProxyJump hop), so the ssh_config ProxyCommand is not expanded at all --
+   * expanding it could refuse (ProxyUseFdpass, %C, an unsafe %r) a command that would
+   * never run.
+   */
+  options: { ignoreProxyCommand?: boolean } = {},
+): ResolvedConfig {
   // The connection path's single input gate. Every way in -- connect(), each pool
   // acquire (so every remote tool), and connectWithProxy's hops -- resolves through
   // here, so a host such as `-oProxyCommand=x` or `host:22` is refused before the
@@ -662,6 +802,22 @@ export function resolveConfig(config: SSHConfig): ResolvedConfig {
     hostVerifier: buildHostVerifier(verifierHosts, port, hostKeyRejection, { host: dialHost, port }),
   };
 
+  // ProxyCommand, expanded now (not at dial time) so the pool key can fold in the exact
+  // command: two aliases with one HostName behind different tunnels must not share a
+  // connection. Throws ProxyCommandError for a configuration we must not run.
+  const proxyCommand =
+    sshConfig?.proxyCommand && !options.ignoreProxyCommand
+      ? expandProxyCommand(sshConfig.proxyCommand, {
+          host: String(connectConfig.host),
+          originalHost: config.host,
+          port,
+          remoteUser: String(connectConfig.username),
+          remoteUserFromCaller: Boolean(config.username),
+          hostKeyAlias: sshConfig.hostKeyAlias,
+          useFdpass: sshConfig.proxyUseFdpass,
+        })
+      : undefined;
+
   // Prefer the host-key algorithms we already have a known_hosts entry for, the way
   // OpenSSH orders HostKeyAlgorithms from known_hosts. Without this, a host whose
   // only known_hosts line is ecdsa but whose server would rather offer ed25519 gets
@@ -699,15 +855,16 @@ export function resolveConfig(config: SSHConfig): ResolvedConfig {
   // chain: the agent and an on-disk identity are set TOGETHER and ssh2 presents
   // both, letting the server pick.
   //
-  //   3. the agent (explicit `agent`, else $SSH_AUTH_SOCK, else the Windows
-  //      OpenSSH named pipe), AND
+  //   3. the agent (explicit `agent`, else ssh_config IdentityAgent -- where `none`
+  //      offers no agent at all -- else $SSH_AUTH_SOCK, else the Windows OpenSSH
+  //      named pipe; see resolveAgentSocket), AND
   //   4. the ssh_config IdentityFile list, else
   //   5. the default key paths (~/.ssh/id_ed25519, id_rsa, id_ecdsa).
   //
   // First-match-wins applies WITHIN 4/5 -- the first USABLE key file in the list is
   // the one loaded -- but step 3 never suppresses them. "Usable" is doing real work
   // there: a candidate that carries no private-key armor at all is passed over, as
-  // is an encrypted or malformed one when an agent is configured. Both filters live
+  // is one ssh2 cannot parse when an agent is configured. Both filters live
   // on that branch; see the comment there.
   const home = homedir();
   let auth: NonNullable<ResolvedConfig["auth"]>;
@@ -720,8 +877,9 @@ export function resolveConfig(config: SSHConfig): ResolvedConfig {
     auth = { source: "password" };
   } else {
     auth = { source: "default" };
-    const agentSock =
-      config.agent || process.env.SSH_AUTH_SOCK || (process.platform === "win32" ? WINDOWS_AGENT_PIPE : undefined);
+    const agent = resolveAgentSocket(config.agent, sshConfig?.identityAgent, home);
+    const agentSock = agent.sock;
+    if (agent.identityAgent !== undefined) auth.identityAgent = agent.identityAgent;
     if (agentSock) {
       connectConfig.agent = agentSock;
     }
@@ -743,24 +901,67 @@ export function resolveConfig(config: SSHConfig): ResolvedConfig {
     //                            A zero-byte file or a `.pub` is not a key in any
     //                            format, so offering it buys nothing and costs the
     //                            real key further down the list.
-    //   encrypted / malformed -> skip ONLY when an agent is configured
-    //                            (isEncryptedKey). ssh2 parses `privateKey` eagerly
-    //                            and would throw "no passphrase given", breaking the
-    //                            encrypted-key-on-disk / decrypted-copy-in-the-agent
-    //                            setup. With no agent there is nothing else to
-    //                            offer, so we load it and let ssh2 surface the
-    //                            passphrase (or parse) error itself.
+    //   ssh2 cannot parse it  -> skip ONLY when an agent is configured
+    //                            (ssh2CanUseKey: encrypted, malformed, or a format
+    //                            ssh2 lacks -- PKCS#8, FIDO sk-*, PuTTY v3). ssh2
+    //                            parses `privateKey` synchronously in connect() and
+    //                            throws, which would break the encrypted-key-on-disk
+    //                            / decrypted-copy-in-the-agent setup and a hardware-
+    //                            key user's agent alike. With no agent there is
+    //                            nothing else to offer, so we load it and let ssh2
+    //                            surface the passphrase (or parse) error itself.
     //
     // If every candidate is skipped, privateKey stays unset and the agent -- if
     // there is one -- is offered alone, rather than alongside bytes that can only
     // fail. First-existing-key-wins still holds; it now holds among the candidates
     // that survive these two filters.
-    const keyPaths =
-      sshConfig && sshConfig.identityFiles.length > 0
-        ? sshConfig.identityFiles.map((p) => expandTilde(p, home))
-        : [join(home, ".ssh", "id_ed25519"), join(home, ".ssh", "id_rsa"), join(home, ".ssh", "id_ecdsa")];
+    //
+    // ssh_config IdentityFile entries also carry OpenSSH's % tokens and ${VAR}, which
+    // `ssh -G` prints unexpanded. Tilde first, then tokens, in OpenSSH's order; an
+    // entry the expander refuses (unknown token, unset variable) maps to null and is
+    // skipped like an unreadable file -- ssh itself errors on it, we keep walking.
+    //
+    // Known gap: %r / %p here use the CALLER's username / port (connectConfig), but the
+    // IdentityAgent value was expanded by `ssh -G <host>` with ssh_config's User / Port,
+    // because resolveFromSshConfig passes no -l / -p (and caches per host). With a caller
+    // override, `IdentityAgent ~/a-%r.sock` and `IdentityFile ~/.ssh/%r_key` can disagree.
+    // Likewise %i: localUid() says "1" on win32 (Win32-OpenSSH), while an MSYS ssh first on
+    // PATH expands IdentityAgent's %i with its own uid. Both are rare enough to leave.
+    let keyPaths: Array<string | null>;
+    if (sshConfig && sshConfig.identityFiles.length > 0) {
+      const tokenContext = {
+        home,
+        localUser: localUserName(),
+        localHost: hostname(),
+        uid: localUid(),
+        // OpenSSH lowercases the host before expansion; `ssh -G` already prints it so.
+        host: String(connectConfig.host).toLowerCase(),
+        originalHost: config.host,
+        port,
+        remoteUser: String(connectConfig.username),
+        hostKeyAlias: sshConfig.hostKeyAlias,
+        // %j is the LAST hop's host alone (measured: `u1@first:2,u2@second:3` -> "second").
+        jumpHost: sshConfig.proxyJump ? parseJumpSpec(sshConfig.proxyJump).at(-1)?.host : undefined,
+      };
+      // A substituted value the CALLER controls must stay one path component: with
+      // `IdentityFile ~/.ssh/%r_key`, a username of `../../x` would otherwise read any
+      // local file the caller names as a key candidate. %r is the caller's only when
+      // they passed `username` (an ssh_config User is the operator's own text, as
+      // expandProxyCommand treats it); %n is always the caller's host, and %h / %k
+      // default to it. No real host carries a separator or `..`, so vetting those three
+      // costs nothing. A refused value skips the candidate, like an unknown token.
+      const confinedValue = (token: string, value: string): boolean =>
+        !(["h", "n", "k"].includes(token) || (token === "r" && config.username)) ||
+        !(value.includes("/") || value.includes("\\") || value.includes(".."));
+      keyPaths = sshConfig.identityFiles.map((p) =>
+        expandSshTokens(expandTilde(p, home), tokenContext, { checkValue: confinedValue }),
+      );
+    } else {
+      keyPaths = [join(home, ".ssh", "id_ed25519"), join(home, ".ssh", "id_rsa"), join(home, ".ssh", "id_ecdsa")];
+    }
 
     for (const keyPath of keyPaths) {
+      if (keyPath === null) continue; // the expander refused it; see above
       let keyData: Buffer;
       try {
         keyData = readFileSync(keyPath);
@@ -768,14 +969,122 @@ export function resolveConfig(config: SSHConfig): ResolvedConfig {
         continue; // Key doesn't exist, try next
       }
       if (!looksLikePrivateKey(keyData)) continue;
-      if (agentSock && isEncryptedKey(keyData)) continue;
+      if (agentSock && !ssh2CanUseKey(keyData)) continue;
       connectConfig.privateKey = keyData;
       auth.keyFile = keyPath;
       break;
     }
   }
 
-  return { connectConfig, proxyJump: sshConfig?.proxyJump, hostKeyRejection, applyHostKeyAlgorithms, auth };
+  return {
+    connectConfig,
+    proxyJump: sshConfig?.proxyJump,
+    proxyCommand,
+    hostKeyRejection,
+    applyHostKeyAlgorithms,
+    auth,
+  };
+}
+
+/**
+ * Expand an ssh_config ProxyCommand the way sshconnect.c expand_proxy_command does:
+ * %h (resolved HostName) %n (the host as the caller gave it) %p %r %k (HostKeyAlias,
+ * else %n) and %%; any other token is refused, as ssh refuses it ("unknown key").
+ * `${VAR}` is left for the shell, which is where ssh leaves it.
+ *
+ * Every substituted value must pass proxyTokenValueIsSafe: %n and, through an absent
+ * HostName, %h are the caller's host (already isValidSshHost, so this is a backstop),
+ * and %r is the caller's `username`, which nothing else validates -- a login such as
+ * `x;touch pwned` would otherwise be shell syntax. Same rule OpenSSH 9.6 adopted
+ * (CVE-2023-51385), and the same scope: like ssh, which vets only a COMMAND-LINE user,
+ * %r is vetted only when the caller supplied it (`remoteUserFromCaller`, default true).
+ * An ssh_config User or the local-user default is the operator's own text and is
+ * substituted as ssh substitutes it, so `User DOMAIN\svc` keeps working.
+ *
+ * `%` is refused in a vetted %r everywhere, and in every value on Windows: cmd.exe
+ * expands `%NAME%` before it parses metacharacters. A POSIX IPv6 zone id keeps it.
+ *
+ * On Windows every vetted value is also ASCII-only (proxyTokenValueIsSafe's
+ * `asciiOnly`): an ANSI-argv child's "best fit" conversion turns some letters into
+ * quotes. An IDN host keeps working there because %h / %n / %k substitute its punycode
+ * form (`bücher.de` -> `xn--bcher-kva.de`), which every resolver accepts.
+ *
+ * %p must be an integer 1..65535: ctx.port is typed a number, but a library caller can
+ * hand resolveConfig a string, and %p is otherwise text spliced into a shell command.
+ */
+export function expandProxyCommand(
+  template: string,
+  ctx: {
+    host: string;
+    originalHost: string;
+    port: number;
+    remoteUser: string;
+    /** False when remoteUser came from ssh_config or the local user, not the caller. */
+    remoteUserFromCaller?: boolean;
+    hostKeyAlias?: string;
+    useFdpass?: boolean;
+  },
+): string {
+  if (ctx.useFdpass) {
+    throw new ProxyCommandError(
+      `ProxyCommand ${JSON.stringify(template)} is configured with ProxyUseFdpass yes, which hands the connection back as a passed file descriptor; ssh-mcp cannot receive one. Set ProxyUseFdpass no for this host (the command must then relay the connection over its stdin/stdout).`,
+      { command: template },
+    );
+  }
+  const onWindows = process.platform === "win32";
+  const hostText = (value: string): string =>
+    onWindows && isInternationalHostname(value) ? domainToASCII(value) : value;
+  let unsafe: { token: string; value: string } | null = null;
+  const expanded = expandSshTokens(
+    template,
+    {
+      // %h %n %p %r %k are the only fields reachable with PROXY_COMMAND_TOKENS; the
+      // local-side fields are required by the type and never read.
+      home: "",
+      localUser: "",
+      localHost: "",
+      uid: "",
+      host: hostText(ctx.host),
+      originalHost: hostText(ctx.originalHost),
+      port: ctx.port,
+      remoteUser: ctx.remoteUser,
+      hostKeyAlias: ctx.hostKeyAlias === undefined ? undefined : hostText(ctx.hostKeyAlias),
+    },
+    {
+      tokens: PROXY_COMMAND_TOKENS,
+      envVars: false,
+      checkValue: (token, value) => {
+        if (token === "p") {
+          const port = Number(value);
+          if (/^[0-9]+$/.test(value) && Number.isInteger(port) && port >= 1 && port <= 65535) return true;
+          unsafe = { token, value };
+          return false;
+        }
+        if (token === "r" && ctx.remoteUserFromCaller === false) return true;
+        // A login never needs `%`; a host only for a zone id, which cmd.exe would read
+        // as the start of a %VAR% expansion.
+        if (proxyTokenValueIsSafe(value, { allowPercent: token !== "r" && !onWindows, asciiOnly: onWindows })) {
+          return true;
+        }
+        unsafe = { token, value };
+        return false;
+      },
+    },
+  );
+  if (expanded === null) {
+    const bad = unsafe as { token: string; value: string } | null;
+    throw new ProxyCommandError(
+      bad?.token === "p"
+        ? `ProxyCommand ${JSON.stringify(template)} from ssh_config was not run: %p would substitute ${JSON.stringify(bad.value)}, which is not a port number (an integer from 1 to 65535).`
+        : bad
+          ? `ProxyCommand ${JSON.stringify(template)} from ssh_config was not run: %${bad.token} would substitute ${JSON.stringify(bad.value)}, which contains characters a shell would interpret (allowed: ${
+              onWindows ? "ASCII letters, digits" : "letters, digits"
+            } and . _ @ : + -${bad.token === "r" || onWindows ? "" : ", %"}, no leading -).`
+          : `ProxyCommand ${JSON.stringify(template)} from ssh_config uses a token ssh does not expand there (ProxyCommand accepts %h %k %n %p %r and %%), or ends in a lone %.`,
+      { command: template },
+    );
+  }
+  return expanded;
 }
 
 // Short TTL cache for the non-host-specific diagnostic checks. Under a burst of
@@ -852,6 +1161,13 @@ export function classifySshFailure(err: unknown, resolved?: ResolvedConfig): Ssh
   const { level, code, message } = err as { level?: unknown; code?: unknown; message?: unknown };
   const text = typeof message === "string" ? message : "";
 
+  // A ProxyCommand that would not start, was refused, or died before the handshake:
+  // the server was never reached, so the agent/key checks have nothing to explain.
+  if (isProxyCommandError(err)) return "network";
+  // An established connection that could not open a channel (it dropped, or the server
+  // refused the channel): authentication already succeeded on it, so the agent/key
+  // checks would only bury the answer. See preChannelFailureClient.
+  if (preChannelFailureClient(err)) return "network";
   if (level === "agent" || level === "client-authentication") return "auth";
   if (level === "client-socket" || level === "client-dns" || level === "client-timeout") return "network";
   if (text.startsWith("Host denied (verification failed)")) return "host-key";
@@ -891,17 +1207,25 @@ function offeredAgentIsProbed(resolved: ResolvedConfig | undefined): boolean {
   if (resolved.auth.source !== "default") return false;
   const offered = resolved.connectConfig.agent;
   // None offered (no SSH_AUTH_SOCK, not Windows): the check says why, which is relevant.
-  if (offered === undefined) return true;
+  // But not when ssh_config's IdentityAgent switched the agent off (`none`, or a `$VAR`
+  // that is unset): the probe would describe SSH_AUTH_SOCK, which was never offered.
+  if (offered === undefined) return resolved.auth.identityAgent === undefined;
   if (typeof offered !== "string") return false;
   const sock = process.env.SSH_AUTH_SOCK;
   if (sock) return offered === sock;
-  return process.platform === "win32" && offered.toLowerCase() === WINDOWS_AGENT_PIPE;
+  return process.platform === "win32" && isWindowsAgentPipe(offered);
+}
+
+// ssh2 accepts either slash direction for a pipe, and IdentityAgent commonly spells it
+// `//./pipe/openssh-ssh-agent`, so both name the default Windows agent.
+function isWindowsAgentPipe(agent: string): boolean {
+  return agent.replace(/\//g, "\\").toLowerCase() === WINDOWS_AGENT_PIPE;
 }
 
 /** How the agent the connection offered is named in the auth-failure note. */
 function offeredAgentLabel(agent: string): string {
   if (agent === process.env.SSH_AUTH_SOCK) return `SSH_AUTH_SOCK (${JSON.stringify(agent)})`;
-  if (agent.toLowerCase() === WINDOWS_AGENT_PIPE) return `the Windows OpenSSH agent pipe (${agent})`;
+  if (isWindowsAgentPipe(agent)) return `the Windows OpenSSH agent pipe (${agent})`;
   return JSON.stringify(agent);
 }
 
@@ -921,6 +1245,11 @@ function describeAuthOffer(resolved: ResolvedConfig): string | null {
     if (typeof connectConfig.agent === "string") items.push(`the agent at ${offeredAgentLabel(connectConfig.agent)}`);
     if (auth.keyFile) items.push(`the key file ${JSON.stringify(auth.keyFile)}`);
     offered = items.length > 0 ? items.join(" and ") : "nothing: no agent and no usable key file was found";
+    // Say when ssh_config chose the agent: an IdentityAgent path, `none`, or an unset
+    // `$VAR` is otherwise indistinguishable from "this machine has no agent".
+    if (auth.identityAgent !== undefined) {
+      offered += ` (agent chosen by IdentityAgent ${JSON.stringify(auth.identityAgent)} in ssh_config)`;
+    }
   }
   return `[INFO] Authentication: user ${user} at ${target} offered ${offered}.`;
 }
@@ -929,7 +1258,12 @@ function describeAuthOffer(resolved: ResolvedConfig): string | null {
 function describeDialTarget(host: string, resolved: ResolvedConfig): string | null {
   const dialHost = resolved.connectConfig.host;
   if (!dialHost) return null;
-  let line = `[INFO] Target: dialed ${dialHost} port ${resolved.connectConfig.port ?? 22}`;
+  // Through a ProxyCommand nothing is dialed: the command carries the bytes, and the
+  // HostName / port are only what it was told (%h / %p). Say so, and name the command,
+  // since that is where a failure most likely is.
+  let line = resolved.proxyCommand
+    ? `[INFO] Target: ${dialHost} port ${resolved.connectConfig.port ?? 22}`
+    : `[INFO] Target: dialed ${dialHost} port ${resolved.connectConfig.port ?? 22}`;
   // Case-insensitive: hostnames are, and `ssh -G` lowercases the HostName it prints,
   // so a plain `Example.COM` with no ssh_config entry comes back as example.com.
   if (unbracketHost(dialHost).toLowerCase() !== unbracketHost(host).toLowerCase()) {
@@ -937,6 +1271,8 @@ function describeDialTarget(host: string, resolved: ResolvedConfig): string | nu
   }
   if (resolved.proxyJump) {
     line += `, through ProxyJump ${JSON.stringify(resolved.proxyJump)} from ssh_config, so the failure may be on that hop`;
+  } else if (resolved.proxyCommand) {
+    line += `, reached through ProxyCommand ${JSON.stringify(resolved.proxyCommand)} from ssh_config (not dialed directly), so the failure may be in that command or beyond it`;
   }
   return `${line}.`;
 }
@@ -1193,15 +1529,34 @@ export function formatJumpHop(hop: JumpHop): string {
 export const MAX_PROXY_JUMP_DEPTH = 8;
 
 /**
+ * Where `connectWithProxy` gets the client for the hop adjacent to the target, when it
+ * should not dial a private one. ConnectionPool supplies this so hop connections are
+ * pooled, shared and counted like any other entry. `acquire` receives the hop's
+ * ResolvedConfig (its own upstream route already in `proxyJump`) and the jump chain so
+ * far, for loop detection further up. `release` is called exactly once per successful
+ * `acquire`, when the target no longer needs the hop: the target closed or errored, its
+ * connect() threw, or the bastion refused the forwarded channel. The hop is never
+ * end()ed here -- siblings may be riding on it.
+ */
+export interface JumpHopSource {
+  acquire(resolved: ResolvedConfig, chain: ReadonlySet<string>): Promise<Client>;
+  release(client: Client): void;
+}
+
+/**
  * `visited` is internal recursion state: the `host:port` of every hop already on
  * this chain, target included. `ssh -G` catches a self-referential ProxyJump
  * ("jumphost loop via bastion") but not a cycle of two or more hosts (`Host a`
  * ProxyJump b / `Host b` ProxyJump a), which used to recurse until "Maximum call
  * stack size exceeded" -- synchronously, before the first await.
+ *
+ * `hopSource`: see JumpHopSource. Without one (connect(), a library caller) every hop
+ * is a private connection owned by this target and ended with it, as before.
  */
 export async function connectWithProxy(
   resolved: ResolvedConfig,
   visited: ReadonlySet<string> = new Set(),
+  hopSource?: JumpHopSource,
 ): Promise<Client> {
   // This is the dial path -- the only place `connectConfig.algorithms` is ever read --
   // so materialize the host-key preference order now. Deliberately not done in
@@ -1212,7 +1567,9 @@ export async function connectWithProxy(
 
   const hops = resolved.proxyJump ? parseJumpSpec(resolved.proxyJump) : [];
   if (hops.length === 0) {
-    return connectRaw(resolved.connectConfig);
+    return resolved.proxyCommand
+      ? connectViaProxyCommand(resolved.connectConfig, resolved.proxyCommand)
+      : connectRaw(resolved.connectConfig);
   }
   // resolveConfig would refuse a bad hop too, but as an "SSH host" the caller never
   // named. Check EVERY hop here, left to right, before anything is resolved or
@@ -1242,7 +1599,15 @@ export async function connectWithProxy(
   // Separate fields, not one re-joined string: resolveConfig honors an explicit
   // `port` / `username` over `ssh -G`, and that is the only mechanism by which a
   // spec-supplied port or login survives at all.
-  const jumpResolved = resolveConfig({ host: jumpHop.host, port: jumpHop.port, username: jumpHop.username });
+  // The explicit chain is this hop's route; its own ssh_config ProxyCommand is not (one
+  // connection never uses both), so it is not even expanded -- expansion can refuse a
+  // command (ProxyUseFdpass, %C, an unsafe %r) that would never run. A lone last hop
+  // keeps its ProxyCommand: that is how OpenSSH's inner `ssh -W` would reach a bastion
+  // configured with one.
+  const jumpResolved = resolveConfig(
+    { host: jumpHop.host, port: jumpHop.port, username: jumpHop.username },
+    { ignoreProxyCommand: hops.length > 1 },
+  );
   if (hops.length > 1) {
     jumpResolved.proxyJump = hops.slice(0, -1).map(formatJumpHop).join(",");
   }
@@ -1257,7 +1622,12 @@ export async function connectWithProxy(
   }
   let jumpClient: Client;
   try {
-    jumpClient = await connectWithProxy(jumpResolved, chain); // recursive for chained proxies
+    // Pooled: the source dials (recursively, through this function with the same kind of
+    // source) or reuses a shared hop. Nothing may be awaited between the loop checks above
+    // and this call: a pool joins in-flight hop dials, and it is the synchronous descent
+    // of each new dial through its whole chain -- with `chain` carried along -- that lets
+    // the visited check above reject a route cycle before two dials could wait on each other.
+    jumpClient = hopSource ? await hopSource.acquire(jumpResolved, chain) : await connectWithProxy(jumpResolved, chain); // recursive for chained proxies
   } catch (err: unknown) {
     // A host-key rejection on the BASTION lands in jumpResolved's own side channel,
     // which nobody upstream ever looks at: connect() and ConnectionPool.acquire hand
@@ -1292,7 +1662,18 @@ export async function connectWithProxy(
   // Centralize jump-client teardown so the error and close paths can't double-throw on a
   // second end() call. ssh2's Client.end() is normally idempotent, but every other
   // end-call site in this module wraps in try/catch -- these two were the outliers.
+  //
+  // A pooled hop is shared, so this target lets go of its reference instead of ending
+  // it, and exactly once: ssh2 emits close after error, and a second release would steal
+  // a sibling target's reference.
+  let jumpReleased = false;
   const endJump = () => {
+    if (hopSource) {
+      if (jumpReleased) return;
+      jumpReleased = true;
+      hopSource.release(jumpClient);
+      return;
+    }
     try {
       jumpClient.end();
     } catch {
@@ -1301,13 +1682,21 @@ export async function connectWithProxy(
   };
 
   const stream = await new Promise<any>((resolve, reject) => {
-    jumpClient.forwardOut("127.0.0.1", 0, targetHost, targetPort, (err, stream) => {
-      if (err) {
-        endJump();
-        return reject(err);
-      }
-      resolve(stream);
-    });
+    // A pooled hop can be one that died a moment ago, and ssh2 throws synchronously
+    // ("Not connected") on a channel open over a closed transport -- which would skip
+    // the callback and leak this target's hop reference.
+    try {
+      jumpClient.forwardOut("127.0.0.1", 0, targetHost, targetPort, (err, stream) => {
+        if (err) {
+          endJump();
+          return reject(err);
+        }
+        resolve(stream);
+      });
+    } catch (err) {
+      endJump();
+      reject(err);
+    }
   });
 
   // Connect through the tunnel
@@ -1321,8 +1710,22 @@ export async function connectWithProxy(
       })
       .on("close", () => {
         endJump();
-      })
-      .connect({ ...resolved.connectConfig, sock: stream });
+      });
+    // ssh2 validates the config inside connect() itself, so a bad one ("Cannot parse
+    // privateKey") throws synchronously before any event can fire. Neither handler
+    // above runs then: without this teardown the throw still rejects, but the
+    // forwarded channel and the bastion connection behind it stay open.
+    try {
+      client.connect({ ...resolved.connectConfig, sock: stream });
+    } catch (err) {
+      try {
+        stream.close?.();
+      } catch {
+        // channel already gone
+      }
+      endJump();
+      reject(err);
+    }
   });
 }
 
@@ -1382,6 +1785,101 @@ export async function connect(config: SSHConfig): Promise<Client> {
 // dropped and a truncation marker is appended to the captured output.
 export const DEFAULT_MAX_EXEC_BYTES = 10 * 1024 * 1024; // 10 MB per stream
 
+// ---------------------------------------------------------------------------
+// Pre-channel failures: the hook ConnectionPool.withConnection uses to retry a call
+// that landed on a pooled connection which had silently died.
+//
+// A peer that vanished without a FIN/RST is only noticed by the keepalive (15s x 3),
+// so for up to ~45s the pool hands out a dead client. The call is safe to repeat on a
+// fresh connection ONLY when nothing reached the remote: the session channel never
+// opened. Once it opens, the exec / subsystem request is on the wire and the command
+// may have run, so a retry could run `rm` or a write twice.
+//
+// The tag is applied at the exact call sites that open a channel (exec() and
+// getSftp()), never by message alone: ssh2 reuses "No response from server" for an
+// SFTP channel lost MID-operation, which must not be retried.
+// ---------------------------------------------------------------------------
+
+// Symbol.for so the CLI and library bundles (separate module copies) agree on it.
+const PRE_CHANNEL_CLIENT = Symbol.for("ssh-mcp.preChannelFailureClient");
+// Channel-open attempts made by ONE withConnection call. withConnection retries only when
+// the failing open was the FIRST channel op of the call: a callback that already ran
+// `step-1` and then failed to open `step-2` must not re-run `step-1`. The count is per
+// CALL, not per client, because concurrent calls share a pooled client: counted per client,
+// every parallel holder's open bumped one shared number, so after an idle spell a burst of
+// N parallel ssh_exec calls on a dead connection got one retry instead of N. Another
+// holder's channel cannot have run anything for THIS call. An AsyncLocalStorage scope is
+// what lets exec()/getSftp() find the call that invoked them without changing the signature
+// of every tool callback (verified to propagate the same way on Node and on oam).
+export interface ChannelOpenCounter {
+  opens: number;
+}
+// Each scope links to the one it was opened inside, so a withConnection nested in another
+// call's callback still counts toward the outer call: the inner work ran on the remote on
+// behalf of the outer fn (possibly on the very same pooled client), and a retry of the outer
+// fn would repeat it.
+interface ChannelOpenScope {
+  counter: ChannelOpenCounter;
+  parent: ChannelOpenScope | undefined;
+}
+const channelOpenScope = new AsyncLocalStorage<ChannelOpenScope>();
+
+/** Runs `fn` with `counter.opens` counting each exec/SFTP channel open `fn` attempts. */
+export function countChannelOpens<T>(counter: ChannelOpenCounter, fn: () => Promise<T>): Promise<T> {
+  return channelOpenScope.run({ counter, parent: channelOpenScope.getStore() }, fn);
+}
+
+// The ssh2 errors that mean "the channel was never opened". ssh2 1.17 (lib/client.js,
+// lib/utils.js): "Not connected" is thrown by exec()/sftp() on an unwritable socket;
+// "No response from server" is what a pending channel open gets when the socket closes;
+// "(SSH) Channel open failure: ..." is the server's CHANNEL_OPEN_FAILURE (or a CLOSE in
+// its place); "Channel is not open" is reqExec/reqSubsystem finding the channel already
+// gone, before the request is written. Deliberately NOT here: "Unable to exec" -- that is
+// also what an exec request gets when the connection drops AFTER it was sent, so the
+// command may have run. ("Unable to start subsystem: sftp" IS safe for sftp, see getSftp.)
+// Every string here is compared EXACTLY (bar the open-failure prefix) against what ssh2
+// builds, and src/tests/pool-dead-retry.test.ts captures each one from a live ssh2
+// client/server pair -- a hand-written test string once hid a constant ssh2 never produced. No
+// socket error codes either: in ssh2 1.17 an ECONNRESET/EPIPE goes to the client's 'error'
+// event, never to these callbacks, so a code arriving here would come from some future
+// ssh2 code path whose timing relative to the exec request is unknown -- not provably safe.
+const PRE_CHANNEL_MESSAGES = new Set(["Not connected", "No response from server", "Channel is not open"]);
+
+function isPreChannelShape(err: unknown, extraMessage?: string): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const { message } = err as { message?: unknown };
+  if (typeof message !== "string") return false;
+  return (
+    PRE_CHANNEL_MESSAGES.has(message) || message === extraMessage || message.startsWith("(SSH) Channel open failure")
+  );
+}
+
+function noteChannelAttempt(): void {
+  for (let scope = channelOpenScope.getStore(); scope; scope = scope.parent) scope.counter.opens++;
+}
+
+// Returns `err` itself (tagged when it is a pre-channel failure), so call sites stay
+// one expression and the caller sees the original ssh2 error, stack and all.
+function tagPreChannel(err: unknown, client: Client, extraMessage?: string): unknown {
+  if (isPreChannelShape(err, extraMessage)) {
+    try {
+      Object.defineProperty(err, PRE_CHANNEL_CLIENT, { value: client, configurable: true });
+    } catch {
+      // A frozen error object: it simply is not retried.
+    }
+  }
+  return err;
+}
+
+/**
+ * The client a channel failed to open on, when `err` is such a failure from exec() or an
+ * SFTP helper; otherwise undefined. A failure with this set never reached the remote.
+ */
+export function preChannelFailureClient(err: unknown): Client | undefined {
+  if (typeof err !== "object" || err === null) return undefined;
+  return (err as { [PRE_CHANNEL_CLIENT]?: Client })[PRE_CHANNEL_CLIENT];
+}
+
 export function exec(
   client: Client,
   command: string,
@@ -1436,15 +1934,18 @@ export function exec(
     // socket died while the caller held it. Without this catch the promise still
     // rejected (the executor throwing), but the timer above was never cleared and
     // held the event loop for the full timeoutMs.
+    noteChannelAttempt();
     try {
       client.exec(command, onExec);
     } catch (err: unknown) {
-      settle(() => reject(err));
+      settle(() => reject(tagPreChannel(err, client)));
     }
 
     function onExec(err: Error | undefined, stream: ClientChannel): void {
       if (err) {
-        settle(() => reject(err));
+        // A timeout that already settled wins; the tag only matters on the rejection
+        // that actually reaches the caller.
+        settle(() => reject(tagPreChannel(err, client)));
         return;
       }
       activeStream = stream;
@@ -1535,10 +2036,24 @@ function cappedCapture(maxBytes: number) {
 
 function getSftp(client: Client): Promise<SFTPWrapper> {
   return new Promise((resolve, reject) => {
-    client.sftp((err, sftp) => {
-      if (err) return reject(err);
-      resolve(sftp);
-    });
+    noteChannelAttempt();
+    // Retry-safe HERE, unlike exec's "Unable to exec". ssh2 1.17's reqSubsystem builds
+    // `Unable to start subsystem: ${name}` (lib/client.js) when the subsystem request gets
+    // CHANNEL_FAILURE, or when the channel closes with that request still pending. Both
+    // reach Client.sftp's reqSubsystemCb BEFORE it attaches the SFTP instance or calls
+    // sftp._init(), so not even the SFTP INIT packet -- let alone a file op -- was sent.
+    // The suffix is the subsystem name ssh2 itself passes ('sftp'), so match it exactly.
+    const SUBSYSTEM_REFUSED = "Unable to start subsystem: sftp";
+    // client.sftp() throws "Not connected" synchronously on a dead socket; caught here
+    // (rather than left to the executor) so it is tagged like the async failures.
+    try {
+      client.sftp((err, sftp) => {
+        if (err) return reject(tagPreChannel(err, client, SUBSYSTEM_REFUSED));
+        resolve(sftp);
+      });
+    } catch (err: unknown) {
+      reject(tagPreChannel(err, client, SUBSYSTEM_REFUSED));
+    }
   });
 }
 
@@ -1990,12 +2505,22 @@ export async function deleteFile(
 // `mkdir -p` semantics: a segment that already exists AS A DIRECTORY (the leaf
 // included) is fine, so the call is idempotent. Any other failure is surfaced with
 // its own error. Non-recursive mode is plain `mkdir`: an existing path errors.
+//
+// A leading `~` is refused, not walked: SFTP has no shell to expand it, so "~/a" used to
+// be treated as a relative path and create a literal "./~" directory in the SFTP working
+// directory. The other SFTP tools refuse ~ in their schema (AbsoluteRemotePathSchema,
+// tools.ts); this check is the library-level twin of ssh_mkdir's schema, which shares
+// SFTP_TILDE_MESSAGE. A directory really named `~x` is still reachable as "./~x".
+export const SFTP_TILDE_MESSAGE =
+  "~ is not expanded over SFTP (there is no shell). Pass an absolute path, or a path relative to the SFTP working directory (normally the remote user's home): use a/b for ~/a/b, and ./~x for a directory literally named ~x.";
+
 export async function makeDir(
   client: Client,
   remotePath: string,
   recursive = false,
   timeoutMs = DEFAULT_SFTP_TIMEOUT_MS,
 ): Promise<void> {
+  if (remotePath.startsWith("~")) throw new Error(SFTP_TILDE_MESSAGE);
   return withSftp(client, `mkdir of ${remotePath}`, timeoutMs, (sftp) => makeDirOn(sftp, remotePath, recursive));
 }
 
@@ -2016,8 +2541,9 @@ async function makeDirOn(sftp: SFTPWrapper, remotePath: string, recursive: boole
     return;
   }
 
-  // Normalize and walk segments. POSIX absolute paths start with /, agents may also pass
-  // home-relative paths -- we don't expand ~ here; ssh_exec'd shell handles that.
+  // Normalize and walk segments. POSIX absolute paths start with /; a relative path
+  // resolves against the SFTP working directory. A leading ~ never gets here -- makeDir
+  // refuses it, since SFTP has no shell to expand it.
   //
   // The seed carries the absolute/relative distinction on its own: "" grows to "/a",
   // "/a/b"; "." grows to "./a", "./a/b". The per-iteration append is therefore the same

@@ -293,7 +293,9 @@ describe("fixKnownHosts reports the removal that actually happened", () => {
     expect(result.status).toBe("error");
     expect(result.message).toContain("known_hosts was left unchanged");
     expect(result.actions).toEqual([]);
-    expect(order).toEqual(["ssh-keyscan -H"]);
+    // `ssh -G` is the read-only ssh_config resolution of the scan target; nothing
+    // touches known_hosts before the scan.
+    expect(order).toEqual(["ssh -G", "ssh-keyscan -H"]);
     expect(appendSpy).not.toHaveBeenCalled();
   });
 
@@ -305,7 +307,7 @@ describe("fixKnownHosts reports the removal that actually happened", () => {
     });
 
     expect(fixKnownHosts("pinned.example.com").status).toBe("error");
-    expect(order).toEqual(["ssh-keyscan"]);
+    expect(order).toEqual(["ssh", "ssh-keyscan"]); // ssh = the read-only `ssh -G`
   });
 
   // IPv6 targeting. Probed against OpenSSH_10.2p1 with a seeded known_hosts:
@@ -932,8 +934,8 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
       // ssh-add gets the EXPANDED path: no shell is involved (execFileSync
       // spawns it directly), so a literal "~/..." would be looked up as a
       // directory actually named "~".
-      expect(loadCall?.args).toEqual([KEY_RESOLVED]);
-      expect(loadCall?.args[0].startsWith("~")).toBe(false);
+      expect(loadCall?.args).toEqual(["--", KEY_RESOLVED]);
+      expect(loadCall?.args[1].startsWith("~")).toBe(false);
       expect(result.message).toBe(`Key loaded: ${KEY_RESOLVED}`);
     });
 
@@ -1046,7 +1048,7 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
   // -- passphrase ------------------------------------------------------------
 
   describe("passphrase-protected key -> ssh-add manually", () => {
-    const passphraseMessage = `Key ${KEY_RESOLVED} requires a passphrase. Add it manually: ssh-add ${KEY_RESOLVED}`;
+    const passphraseMessage = `Key ${KEY_RESOLVED} requires a passphrase, and ssh_key_load cannot enter a passphrase (it never prompts). Run this yourself in a terminal: ssh-add ${/\s/.test(KEY_RESOLVED) ? `"${KEY_RESOLVED}"` : KEY_RESOLVED}`;
 
     it("classifies on 'passphrase' alone", () => {
       agentUp({ fail: true, stderr: `Enter passphrase for ${KEY_RESOLVED}:` });
@@ -1144,9 +1146,9 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
 
       expect(result).toEqual({ status: "ok", message: `Key loaded: ${KEY_RESOLVED}` });
       // No extra flags: a stray `-q`, `-t`, or `-l` here changes what the agent
-      // ends up holding.
+      // ends up holding. `--` only ends option parsing (loadkey.test.ts).
       expect(calls.filter((c) => c.cmd === "ssh-add" && c.args[0] !== "-l")).toEqual([
-        { cmd: "ssh-add", args: [KEY_RESOLVED] },
+        { cmd: "ssh-add", args: ["--", KEY_RESOLVED] },
       ]);
     });
 

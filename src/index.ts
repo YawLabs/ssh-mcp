@@ -1,9 +1,16 @@
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { killStartedAgent } from "./env.js";
-import { ConnectionPool } from "./pool.js";
-import { createServer, version } from "./server.js";
+// The ONLY static import. ESM evaluates every static import before the first
+// line of this module runs, so anything imported here loads before the
+// --version check below -- and a load failure there (a node:crypto gap in an
+// oam runtime that ssh2 probes at import, a broken optional dependency, a
+// partial install) would crash `ssh-mcp --version`, the very command used to
+// check an install. src/version.ts imports only node: builtins and never
+// throws. The MCP SDK, ssh2 and the tool graph are loaded with import() inside
+// main(), after the check; keep it that way (src/tests/cli-lifecycle.test.ts
+// runs --version with every one of them failing to load).
+import { version } from "./version.js";
 
-// Handle --version BEFORE main() (which connects stdio and blocks forever).
+// Handle --version BEFORE main() (which loads the server modules, connects
+// stdio and blocks forever), and before any of those modules is even loaded.
 //
 // Two consumers depend on this, and a change here is only safe if it holds for
 // every one of them. Not CI: this repo has no .github/workflows, it releases
@@ -44,6 +51,14 @@ if (process.argv[2] === "--version" || process.argv[2] === "version") {
 const EOF_DRAIN_GRACE_MS = 5 * 60_000;
 
 async function main() {
+  // Loaded here, not statically: see the note on the version import above. A
+  // failure to load lands in main().catch below ("ssh-mcp failed to start").
+  const [{ StdioServerTransport }, { killStartedAgent }, { ConnectionPool }, { createServer }] = await Promise.all([
+    import("@modelcontextprotocol/sdk/server/stdio.js"),
+    import("./env.js"),
+    import("./pool.js"),
+    import("./server.js"),
+  ]);
   const pool = new ConnectionPool();
   const server = createServer(pool);
   const transport = new StdioServerTransport();
@@ -66,12 +81,14 @@ async function main() {
     // alive across the grace window.
     setTimeout(() => process.exit(0), 100);
   };
-  process.on("SIGINT", () => {
-    shutdown().catch(() => process.exit(1));
-  });
-  process.on("SIGTERM", () => {
-    shutdown().catch(() => process.exit(1));
-  });
+  // SIGHUP too: the launcher (bin/ssh-mcp.mjs) forwards it, and its default
+  // action kills the process without running the 'exit' backstop below, which
+  // would leak a self-started ssh-agent.
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.on(signal, () => {
+      shutdown().catch(() => process.exit(1));
+    });
+  }
   // A stdio MCP server normally ends by the host closing the pipe, which fires
   // neither signal. StdioServerTransport listens only for stdin 'data' and
   // 'error', so EOF alone ends nothing: the process used to linger until the

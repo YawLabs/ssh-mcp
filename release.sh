@@ -203,6 +203,322 @@ npm_version_live() {
   fi
 }
 
+# version_gt <a> <b>: true when semver <a> is strictly greater than <b>. The
+# pre-flight uses it so a FRESH run cannot release a version at or below the
+# one in package.json (a typo like 0.2.1 for 0.21.1 used to bump backwards and
+# then fail only at npm's E403, after the tag was pushed). Plain numeric
+# x.y.z, plus a -prerelease suffix ranked the way semver does (1.0.0-rc.1 <
+# 1.0.0), since package.json may carry one even though this script only
+# releases plain x.y.z. A +build suffix parses and is ignored, as semver's
+# precedence rules say. Exit 0 greater, 1 not greater, 2 unparseable (with the
+# offending version on stderr) -- the caller reports 2 as its own failure, so
+# a version it cannot read is never described as "not greater", nor a pass.
+version_gt() {
+  node -e '
+    const parse = (v) => {
+      const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(v);
+      return m ? { core: [+m[1], +m[2], +m[3]], pre: m[4] ? m[4].split(".") : [] } : null;
+    };
+    const a = parse(process.argv[1]), b = parse(process.argv[2]);
+    if (!a || !b) {
+      console.error("unparseable version: " + (a ? process.argv[2] : process.argv[1]));
+      process.exit(2);
+    }
+    const cmp = (x, y) => {
+      for (let i = 0; i < 3; i++) if (x.core[i] !== y.core[i]) return x.core[i] - y.core[i];
+      if (!x.pre.length || !y.pre.length) return y.pre.length - x.pre.length;
+      for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+        const p = x.pre[i], q = y.pre[i];
+        if (p === undefined) return -1;
+        if (q === undefined) return 1;
+        if (p === q) continue;
+        const pn = /^\d+$/.test(p), qn = /^\d+$/.test(q);
+        if (pn && qn) return +p - +q;
+        if (pn !== qn) return pn ? -1 : 1;
+        return p < q ? -1 : 1;
+      }
+      return 0;
+    };
+    process.exit(cmp(a, b) > 0 ? 0 : 1);
+  ' "$1" "$2"
+}
+
+# origin_tag_refs: origin's refs/tags/v${VERSION} line and its ^{} peel line,
+# from one ls-remote, shared by every check that asks origin about the tag.
+# ls-remote exits 0 with no output for an absent tag, so a non-zero exit is a
+# network or auth failure, never "absent". It does not call fail itself: it
+# runs inside $(), where fail would end only the subshell, so each caller
+# decides how to fail closed. The refs are exact paths, and ref_sha compares
+# whole names, so v0.20.10 is never read as v0.20.1.
+origin_tag_refs() {
+  git ls-remote --tags origin "refs/tags/v${VERSION}" "refs/tags/v${VERSION}^{}"
+}
+
+# ref_sha <ls-remote output> <ref>: the SHA printed for exactly <ref>, or empty.
+ref_sha() { echo "$1" | awk -v r="$2" '$2 == r {print $1}'; }
+
+# assert_tag_at_head: once v${VERSION} exists locally, it must name HEAD. A tag
+# left behind by an earlier, abandoned attempt (or made by hand) used to be
+# skipped as "already exists", so the release pushed HEAD to main while npm,
+# the GitHub release and the registry described whatever the old tag held.
+# Recoveries differ by case. HEAD descending from the tag is a resume whose
+# main gained commits after tagging. If the tag never reached origin, nothing
+# public names it, so the cheap fix is to drop it and let step 3 re-tag HEAD.
+# If origin has it, the version is pinned there, so main must go back to the
+# tag -- a bare checkout would not do, since the pre-flight requires main.
+# When origin cannot be asked, both are offered with the probe that picks one:
+# this is a failure path already, so guessing either way would be the risk.
+# Anything else is a tag from an abandoned attempt.
+assert_tag_at_head() {
+  local tag_commit head refs
+  tag_commit=$(git rev-parse -q --verify "refs/tags/v${VERSION}^{commit}" 2>/dev/null) || return 0
+  head=$(git rev-parse HEAD)
+  [ "$tag_commit" = "$head" ] && return 0
+  if git merge-base --is-ancestor "$tag_commit" "$head"; then
+    local moved="Tag v${VERSION} points at ${tag_commit}, but HEAD (${head}) has moved past it."
+    local retag="delete the tag and re-run, so v${VERSION} is re-tagged at HEAD --
+    git tag -d v${VERSION} && ./release.sh ${VERSION}"
+    local back="main must be back at the tag: if the commits after it
+  are not on origin/main yet, park them, re-run, then restore them --
+    git branch after-v${VERSION} && git reset --keep v${VERSION}
+  Otherwise leave v${VERSION} as it is and release the next version instead."
+    if ! refs=$(origin_tag_refs 2>/dev/null); then
+      fail "${moved}
+  git ls-remote could not reach origin to tell whether v${VERSION} was pushed.
+  If git ls-remote --tags origin v${VERSION} prints nothing, it was not:
+  ${retag}
+  If it prints the tag, ${back}"
+    fi
+    local origin_sha origin_commit local_sha
+    origin_sha=$(ref_sha "$refs" "refs/tags/v${VERSION}")
+    if [ -z "$origin_sha" ]; then
+      fail "${moved}
+  v${VERSION} was never pushed to origin, so ${retag}"
+    fi
+    # Resetting main to the LOCAL tag is only a resume if it is the tag origin
+    # has. When they differ, the reset would rebuild a release whose tag step 4
+    # then refuses as drift, after lint, build and tests had run again. The tag
+    # object is compared as well as the commit it peels to (a lightweight tag
+    # has no ^{} line, so its own SHA is the commit): a re-annotated tag at the
+    # same commit fails step 4 just the same.
+    origin_commit=$(ref_sha "$refs" "refs/tags/v${VERSION}^{}")
+    [ -n "$origin_commit" ] || origin_commit="$origin_sha"
+    local_sha=$(git rev-parse "refs/tags/v${VERSION}")
+    if [ "$origin_commit" != "$tag_commit" ] || [ "$origin_sha" != "$local_sha" ]; then
+      fail "${moved}
+  The local v${VERSION} (tag ${local_sha}, commit ${tag_commit}) differs from origin's
+  (tag ${origin_sha}, commit ${origin_commit}), and origin's is the published one.
+  Replace the local tag with origin's and re-run; the check then advises on
+  origin's tag --
+    git tag -d v${VERSION} && git fetch origin tag v${VERSION}"
+    fi
+    fail "${moved}
+  v${VERSION} is already on origin, so to resume it ${back}"
+  fi
+  # Not in the history of HEAD: a tag from an abandoned attempt. origin picks the
+  # recovery, as above, so only the advice that fits is printed.
+  local off="Tag v${VERSION} points at ${tag_commit}, but HEAD is ${head}."
+  if ! refs=$(origin_tag_refs 2>/dev/null); then
+    fail "${off}
+  git ls-remote could not reach origin to tell whether v${VERSION} was pushed.
+  If git ls-remote --tags origin v${VERSION} prints nothing, it was not, so
+  delete it and re-run: git tag -d v${VERSION}
+  If it prints the tag, that version is taken -- release the next one instead."
+  fi
+  if [ -z "$(ref_sha "$refs" "refs/tags/v${VERSION}")" ]; then
+    fail "${off}
+  v${VERSION} was never pushed to origin, so delete it and re-run: git tag -d v${VERSION}"
+  fi
+  fail "${off}
+  v${VERSION} is already on origin, so that version is taken -- release the next one instead."
+}
+
+# local_tag_exists: the exact ref, never a pattern -- `git tag -l | grep -q
+# v0.20.1` also matched v0.20.10, so step 3 skipped creating the real tag.
+local_tag_exists() { git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; }
+
+# assert_fresh_tag_absent: on a FRESH run (VERSION above package.json) a local
+# v${VERSION} is stale by definition -- the bump commit it should name does not
+# exist yet, since every interrupted run past the bump resumes instead. Checked
+# in the pre-flight so it fails before the bump, not at step 3 after it.
+# Origin is asked too: a v${VERSION} there (pushed from another clone, or the
+# local copy deleted) means the version is taken, and the local check alone let
+# a fresh run bump, commit and tag before step 4 found the drift. Fails CLOSED
+# on an ls-remote error, for the same reason assert_origin_tag_matches does.
+# Origin is asked BEFORE the local refusal so that refusal can name the one
+# recovery that fits (delete an unpushed tag, or move to the next version)
+# instead of handing the user an ls-remote to run and interpret by hand.
+assert_fresh_tag_absent() {
+  local refs on_origin=""
+  if ! refs=$(origin_tag_refs); then
+    # Still fail closed, but say a local tag is there too: otherwise fixing the
+    # connection only leads to a second refusal, this time over the tag.
+    local also=""
+    local_tag_exists && also="
+  Tag v${VERSION} also exists locally; once origin answers, the re-run says whether to delete it or release the next version."
+    fail "git ls-remote origin failed -- cannot check whether v${VERSION} is already taken on origin; fix the connection or auth and re-run${also}"
+  fi
+  if [ -n "$(ref_sha "$refs" "refs/tags/v${VERSION}")" ]; then on_origin=1; fi
+  if local_tag_exists; then
+    if [ -n "$on_origin" ]; then
+      fail "Tag v${VERSION} already exists locally and on origin, but package.json is still at ${CURRENT_VERSION}, so no run of this script made it -- that version is taken; release the next one instead"
+    fi
+    fail "Tag v${VERSION} already exists, but package.json is still at ${CURRENT_VERSION}, so no run of this script made it.
+  It was never pushed to origin, so delete it and re-run: git tag -d v${VERSION}"
+  fi
+  if [ -n "$on_origin" ]; then
+    fail "Tag v${VERSION} already exists on origin, but package.json is still at ${CURRENT_VERSION} -- that version is taken; release the next one instead"
+  fi
+}
+
+# assert_origin_tag_matches: the step-4 tag-drift check (see there). Fails
+# CLOSED: ls-remote exits 0 with no output for an absent tag, so a non-zero
+# exit is a network or auth failure, and reading that as "no tag on origin"
+# would skip the very check that keeps the GitHub release off a stale commit.
+# The ^{} line is the commit an annotated tag peels to; a lightweight tag has
+# none, and its own SHA is the commit.
+assert_origin_tag_matches() {
+  local refs origin_sha origin_commit local_sha head
+  refs=$(origin_tag_refs) \
+    || fail "git ls-remote origin failed -- cannot check whether v${VERSION} already exists on origin; fix the connection or auth and re-run"
+  origin_sha=$(ref_sha "$refs" "refs/tags/v${VERSION}")
+  [ -n "$origin_sha" ] || return 0
+  local_sha=$(git rev-parse "v${VERSION}")
+  if [ "$origin_sha" != "$local_sha" ]; then
+    fail "Tag v${VERSION} exists on origin at $origin_sha but local tag points to $local_sha -- resolve the drift before re-running"
+  fi
+  # Equal tag objects already imply this via the step-3 check; it is spelled
+  # out so origin's copy is held to HEAD directly, not by inference.
+  origin_commit=$(ref_sha "$refs" "refs/tags/v${VERSION}^{}")
+  [ -n "$origin_commit" ] || origin_commit="$origin_sha"
+  head=$(git rev-parse HEAD)
+  if [ "$origin_commit" != "$head" ]; then
+    fail "Tag v${VERSION} on origin points at $origin_commit, not HEAD ($head) -- that version is already taken on origin; release the next one instead"
+  fi
+}
+
+# assert_release_state <before what>: re-read the release state from disk at a
+# step boundary instead of trusting what an earlier step left in variables:
+# package.json and server.json (both of its version fields) must carry VERSION,
+# and the tag, once it exists, must name HEAD. Run before each step that makes
+# the release public (push, npm publish, MCP Registry publish).
+assert_release_state() {
+  local what=$1 v
+  v=$(node -p "require('./package.json').version")
+  [ "$v" = "$VERSION" ] || fail "Before $what: package.json is at $v, not $VERSION"
+  if [ -f server.json ]; then
+    v=$(node -p "require('./server.json').version")
+    [ "$v" = "$VERSION" ] || fail "Before $what: server.json .version is $v, not $VERSION"
+    v=$(node -p "require('./server.json').packages[0].version")
+    [ "$v" = "$VERSION" ] || fail "Before $what: server.json .packages[0].version is $v, not $VERSION"
+  fi
+  assert_tag_at_head
+}
+
+# preflight_repo: the pre-flight's repo checks, run before anything is touched.
+# A function (not inline) so the tests can execute it against a temp repo and a
+# temp bare origin instead of pattern-matching the script text. Sets the global
+# CURRENT_VERSION that the confirmation prompt and step 2 read.
+preflight_repo() {
+  # DIRTY_TREE (and BUMP_FILES in commit_and_tag) stay upper-case although
+  # local: src/release-metadata.test.ts pins the resume-mode exclude list to
+  # the step-3 bump files by those names.
+  local branch version_cmp DIRTY_TREE
+  branch=$(git rev-parse --abbrev-ref HEAD)
+  if [ "$branch" != "main" ]; then
+    fail "Must be on main (currently on '$branch')"
+  fi
+
+  CURRENT_VERSION=$(node -p "require('./package.json').version")
+
+  if [ "$CURRENT_VERSION" = "$VERSION" ]; then
+    info "Resuming release v${VERSION}"
+    # A resume may already carry its tag; a stale one used to surface only at
+    # step 3, after lint, build, tests and the compliance gate had run and
+    # step 2 had rewritten server.json and CHANGELOG.md. No-op without a tag.
+    assert_tag_at_head
+  else
+    # package.json equal to VERSION is the resume path above; anything else
+    # must move forward, or the bump, commit and tag would all land before npm
+    # refused the version.
+    version_cmp=0
+    version_gt "$VERSION" "$CURRENT_VERSION" || version_cmp=$?
+    case $version_cmp in
+      0) info "Current version: $CURRENT_VERSION -> $VERSION"
+         assert_fresh_tag_absent ;;
+      2) fail "Unparseable version: cannot compare $VERSION with package.json's $CURRENT_VERSION (expected x.y.z, optionally with -prerelease and/or +build)" ;;
+      *) fail "Version $VERSION is not greater than the current $CURRENT_VERSION in package.json" ;;
+    esac
+  fi
+
+  # The header's tree prerequisites, enforced. Step 3 stages ONLY the bump
+  # files, so uncommitted source changes used to be built, tested and published
+  # to npm while the tag pointed at a commit without them. A resume run may
+  # leave ONLY the bump files dirty (the run it resumes can die between bumping
+  # and committing them); any other change is refused on a resume too, or a
+  # resume would publish it exactly the same way. Behind origin/main is refused
+  # either way -- the step-4 push would fail, but only after this run had
+  # bumped and tagged.
+  if [ "$CURRENT_VERSION" = "$VERSION" ]; then
+    DIRTY_TREE=$(git status --porcelain -- . ':(exclude)package.json' ':(exclude)package-lock.json' ':(exclude)CHANGELOG.md' ':(exclude)server.json')
+  else
+    DIRTY_TREE=$(git status --porcelain)
+  fi
+  if [ -n "$DIRTY_TREE" ]; then
+    echo "$DIRTY_TREE"
+    fail "Working tree is not clean -- commit or stash the changes above first, so the published package matches the tag"
+  fi
+  git fetch --quiet origin main || fail "git fetch origin main failed -- cannot check that main is up to date"
+  if ! git merge-base --is-ancestor origin/main HEAD; then
+    fail "Local main is behind origin/main -- pull first"
+  fi
+}
+
+# commit_and_tag: step 3. The tag check runs BEFORE the bump commit. It used to
+# run after: a resume with dirty bump files and a stale v${VERSION} committed
+# the bump first and only then refused the tag, leaving a commit behind that
+# the recovery advice did not account for. With the tag already at HEAD, dirty
+# bump files are refused rather than committed: the commit would move HEAD past
+# the tag, which the next assert_release_state rejects -- again after a commit.
+# A function so the tests can execute it against a temp repo.
+commit_and_tag() {
+  # Only files that exist: `git add` refuses a pathspec that matches nothing.
+  local BUMP_FILES="package.json"
+  [ -f package-lock.json ] && BUMP_FILES="$BUMP_FILES package-lock.json"
+  [ -f CHANGELOG.md ] && BUMP_FILES="$BUMP_FILES CHANGELOG.md"
+  [ -f server.json ] && BUMP_FILES="$BUMP_FILES server.json"
+  local bump_dirty
+  # $BUMP_FILES unquoted on purpose: it is a space-separated list of paths.
+  # shellcheck disable=SC2086
+  bump_dirty=$(git status --porcelain -- $BUMP_FILES 2>/dev/null)
+
+  if local_tag_exists; then
+    # Skipped only when it already names this commit; a stale tag fails here.
+    assert_tag_at_head
+    if [ -n "$bump_dirty" ]; then
+      echo "$bump_dirty"
+      fail "Tag v${VERSION} already names HEAD, but the bump files above have uncommitted changes -- committing them would move HEAD past the tag. Inspect git diff, then discard them (git checkout -- <file>) or, if they belong in the release, delete the unpushed tag (git tag -d v${VERSION}) and re-run."
+    fi
+    info "Already committed -- skipping"
+    info "Tag v${VERSION} already exists at HEAD -- skipping"
+    return 0
+  fi
+
+  if [ -n "$bump_dirty" ]; then
+    # shellcheck disable=SC2086
+    git add -- $BUMP_FILES
+    git commit -m "v${VERSION}"
+    info "Committed version bump"
+  else
+    info "Already committed -- skipping"
+  fi
+  # Annotated (-a) so `git push --follow-tags` below picks it up;
+  # lightweight tags are ignored by --follow-tags and would silently
+  # fail to publish (release commit lands but tag-push is a no-op).
+  git tag -a "v${VERSION}" -m "v${VERSION}"
+  info "Tag v${VERSION} created"
+}
+
 # SKIP_LINT=1 escape hatch -- wraps `npm` so lint-related runs are no-ops.
 #
 # THIS SHOULD NOW BE UNNECESSARY, and reaching for it is a signal something
@@ -265,39 +581,7 @@ if [ -f server.json ]; then
 fi
 command -v gh >/dev/null || fail "gh CLI not installed"
 
-CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
-if [ "$CURRENT_BRANCH" != "main" ]; then
-  fail "Must be on main (currently on '$CURRENT_BRANCH')"
-fi
-
-CURRENT_VERSION=$(node -p "require('./package.json').version")
-
-if [ "$CURRENT_VERSION" = "$VERSION" ]; then
-  info "Resuming release v${VERSION}"
-else
-  info "Current version: $CURRENT_VERSION -> $VERSION"
-fi
-
-# The header's tree prerequisites, enforced. Step 3 stages ONLY the bump files,
-# so uncommitted source changes used to be built, tested and published to npm
-# while the tag pointed at a commit without them. A resume run may leave ONLY
-# the bump files dirty (the run it resumes can die between bumping and
-# committing them); any other change is refused on a resume too, or a resume
-# would publish it exactly the same way. Behind origin/main is refused either
-# way -- the step-4 push would fail, but only after this run had bumped and tagged.
-if [ "$CURRENT_VERSION" = "$VERSION" ]; then
-  DIRTY_TREE=$(git status --porcelain -- . ':(exclude)package.json' ':(exclude)package-lock.json' ':(exclude)CHANGELOG.md' ':(exclude)server.json')
-else
-  DIRTY_TREE=$(git status --porcelain)
-fi
-if [ -n "$DIRTY_TREE" ]; then
-  echo "$DIRTY_TREE"
-  fail "Working tree is not clean -- commit or stash the changes above first, so the published package matches the tag"
-fi
-git fetch --quiet origin main || fail "git fetch origin main failed -- cannot check that main is up to date"
-if ! git merge-base --is-ancestor origin/main HEAD; then
-  fail "Local main is behind origin/main -- pull first"
-fi
+preflight_repo
 
 if [ "$CURRENT_VERSION" != "$VERSION" ]; then
   echo ""
@@ -401,26 +685,7 @@ assert_changelog_promoted
 # Step 3: Commit and tag
 step 3 "Commit and tag"
 
-BUMP_FILES="package.json package-lock.json"
-[ -f CHANGELOG.md ] && BUMP_FILES="$BUMP_FILES CHANGELOG.md"
-[ -f server.json ] && BUMP_FILES="$BUMP_FILES server.json"
-if [ -n "$(git status --porcelain $BUMP_FILES 2>/dev/null)" ]; then
-  git add $BUMP_FILES
-  git commit -m "v${VERSION}"
-  info "Committed version bump"
-else
-  info "Already committed -- skipping"
-fi
-
-if git tag -l "v${VERSION}" | grep -q "v${VERSION}"; then
-  info "Tag v${VERSION} already exists -- skipping"
-else
-  # Annotated (-a) so `git push --follow-tags` below picks it up;
-  # lightweight tags are ignored by --follow-tags and would silently
-  # fail to publish (release commit lands but tag-push is a no-op).
-  git tag -a "v${VERSION}" -m "v${VERSION}"
-  info "Tag v${VERSION} created"
-fi
+commit_and_tag
 
 # Step 4: Push
 step 4 "Push to origin"
@@ -435,14 +700,9 @@ step 4 "Push to origin"
 # reports success, but origin's tag stays at the old SHA -- and the later
 # `gh release create` step then creates a GitHub release linked to that
 # stale commit while npm carries the new one.
-ORIGIN_TAG_SHA=$(git ls-remote --tags origin "refs/tags/v${VERSION}" 2>/dev/null | awk '{print $1}')
-if [ -n "$ORIGIN_TAG_SHA" ]; then
-  LOCAL_TAG_SHA=$(git rev-parse "v${VERSION}")
-  if [ "$ORIGIN_TAG_SHA" != "$LOCAL_TAG_SHA" ]; then
-    fail "Tag v${VERSION} exists on origin at $ORIGIN_TAG_SHA but local tag points to $LOCAL_TAG_SHA -- resolve the drift before re-running"
-  fi
-fi
+assert_origin_tag_matches
 
+assert_release_state "the push"
 git push origin main --follow-tags
 info "Pushed commit and tag"
 
@@ -450,6 +710,7 @@ info "Pushed commit and tag"
 # The workstation is the only publisher: publish locally, with an EOTP retry
 # for fresh WebAuthn sessions.
 step 5 "Publish to npm"
+assert_release_state "npm publish"
 if npm_version_live; then NPM_VERSION="$VERSION"; else NPM_VERSION=""; fi
 if [ "$NPM_VERSION" = "$VERSION" ]; then
   info "Already published to npm -- skipping"
@@ -684,6 +945,7 @@ mcp_login_fail() {
 MCP_TIMEOUT_READY=""
 
 step 7 "Publish to MCP Registry"
+assert_release_state "the MCP Registry publish"
 
 if [ ! -f server.json ]; then
   info "No server.json -- not an MCP server, skipping registry publish"

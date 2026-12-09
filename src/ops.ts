@@ -9,6 +9,28 @@ export function shellQuote(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
 
+// shellQuote for a remote PATH operand that may start with the current user's `~`. A fully
+// quoted `'~/app.log'` reaches the remote literally (`tail: cannot open '~/app.log'`), so a
+// leading `~` or `~/` is rewritten to "$HOME": double-quoted, so the remote shell expands it
+// without word-splitting a home containing spaces, with the rest still single-quoted.
+//
+// Only the current user's spelling is expanded -- the same rule as expandTilde (ssh.ts).
+// `~alice/x` and `~backup.log` stay quoted literals: the remote's own "No such file" then
+// names exactly what was passed, rather than us guessing at another user's home.
+//
+// "$HOME", not "${HOME:?}": the command runs in the remote user's login shell, which need not
+// be POSIX (csh, fish), and `${VAR:?}` is a syntax error there while "$HOME" works in all of
+// them. sshd sets HOME from the passwd entry, so an empty HOME is a broken account; even
+// then the result is a read of `/rest` by a read-only tool (find, tail), not a mutation.
+//
+// Callers that defuse a leading `-` must test the RAW path, not this output: a `~/` path
+// becomes `"$HOME"/...`, which never starts with `-` as the remote command sees it.
+export function quoteRemotePath(path: string): string {
+  if (path === "~") return '"$HOME"';
+  if (path.startsWith("~/")) return `"$HOME"/${shellQuote(path.slice(2))}`;
+  return shellQuote(path);
+}
+
 // --- Multi-host execution ---
 
 export interface MultiExecResult {
@@ -168,7 +190,12 @@ export async function multiExec(
         parked++;
         let woken: boolean;
         try {
-          woken = await pool.waitForCapacity(waitMs, starvation.signal);
+          // The rejection itself, not just its `slotsNeeded`: a host behind an unpooled bastion
+          // needs a slot for the hop too (a park that re-checked for one would wake at once and
+          // spin on microtasks), and passing the error lets the pool re-count that need once a
+          // sibling pools the hop -- a bare count would go stale and leave this host parked
+          // with the one slot it now needs free.
+          woken = await pool.waitForCapacity(waitMs, starvation.signal, rejection);
         } finally {
           parked--;
         }
@@ -275,7 +302,10 @@ export async function find(client: Client, options: FindOptions, timeoutMs = 300
   // Every other path is passed through untouched, so ordinary absolute and relative paths
   // (and the printed results for them) are unchanged.
   const defuseFindOperand = (p: string): string => (p.startsWith("-") || FIND_EXPRESSION_TOKENS.has(p) ? `./${p}` : p);
-  const args: string[] = [shellQuote(defuseFindOperand(options.path))];
+  //
+  // A leading `~` is expanded remotely (quoteRemotePath); `~...` never matches the defusal
+  // tests above, so the two never interact.
+  const args: string[] = [quoteRemotePath(defuseFindOperand(options.path))];
 
   // Every operand is quoted, the validated ones included: validation is what gives a bad
   // value a clear error, quoting is what keeps the shell out of it even if a check is ever
@@ -290,7 +320,7 @@ export async function find(client: Client, options: FindOptions, timeoutMs = 300
   // leading-dash token sits in the same position find parses predicates, so `./` removes
   // the ambiguity for every find flavor without changing behavior -- with the file present
   // both forms reference it identically, and both fail with "No such file or directory".
-  if (options.newer) args.push("-newer", shellQuote(defuseFindOperand(options.newer)));
+  if (options.newer) args.push("-newer", quoteRemotePath(defuseFindOperand(options.newer)));
 
   const command = `find ${args.join(" ")}`;
   const result = await exec(client, command, timeoutMs);
@@ -318,18 +348,23 @@ export async function tail(
   if (!isNonNegativeInteger(lines) || lines === 0) {
     throw new Error(`Invalid lines: ${String(lines)}. Expected a positive integer`);
   }
-  // `--` so a path starting with `-` isn't parsed as a tail flag.
-  let command = `tail -n ${lines} -- ${shellQuote(path)}`;
+  // `--` so a path starting with `-` isn't parsed as a tail flag. A leading `~` is expanded
+  // by the remote shell (quoteRemotePath).
+  let command = `tail -n ${lines} -- ${quoteRemotePath(path)}`;
   if (grep) {
     // `-e PATTERN` so a grep pattern starting with `-` isn't parsed as a flag.
     command += ` | grep -i -e ${shellQuote(grep)}`;
   }
 
   const result = await exec(client, command, timeoutMs);
-  // Surface real errors from tail (file missing, permission denied, etc.).
-  // grep returning no matches exits with code 1 but writes nothing to stderr —
-  // that's not an error and we pass through the empty output.
-  if (result.stderr.trim()) {
+  // Surface real errors from tail (file missing, permission denied, etc.) -- but only
+  // when there is no output, matching find(). stderr alone is not failure: a login
+  // shell's .bashrc (stty on a non-tty) or a GNU grep "stray \" warning writes there
+  // while the real lines arrive on stdout, and throwing would lose them. stdout is
+  // returned as-is in that case; the noise is dropped. grep returning no matches
+  // exits with code 1 but writes nothing to stderr -- that's not an error and we
+  // pass through the empty output.
+  if (!result.stdout.trim() && result.stderr.trim()) {
     throw new Error(result.stderr.trim());
   }
   return result.stdout;
@@ -354,6 +389,45 @@ export interface ServiceStatus {
   unknown: boolean;
 }
 
+/**
+ * The unindented unit line of a `systemctl status` header: an optional state glyph
+ * (`●`/`○`/`×`/`↻`, or the ASCII `*`/`x` a non-UTF-8 terminal gets), the unit name (it
+ * contains a `.` and never a `/`, so a lone script path from rc noise is not taken), then either ` - <description>` or the end of the line (a masked unit).
+ * Group 1 is the description.
+ */
+const UNIT_LINE = /^(?:[●○×↻*x][ \t]+)?[^\s/]*\.[^\s/]+(?:[ \t]+-[ \t]+(.*?))?[ \t]*$/m;
+/** An indented systemd key that only the status header carries, for a header with no unit line. */
+const HEADER_KEY_LINE = /^[ \t]+(?:Loaded|Active):/m;
+
+/**
+ * The unit's status header from `systemctl status` output. It is anchored on the first
+ * indented `Loaded:`/`Active:` key, starting one line earlier when that line is the unit
+ * line, rather than at offset 0: a login shell's rc noise ("stty: 'standard input':
+ * Inappropriate ioctl for device") arrives first via 2>&1, often followed by a blank line, and
+ * must not become the header. UNIT_LINE alone is not the anchor because it also matches any
+ * dotted token on its own line (a hostname, `v1.2.3` from `node -v` in .bashrc); a bare
+ * UNIT_LINE match is used only when no key line exists (a masked or minimal unit). It ends at
+ * the next blank line, which separates it from the journal tail. With neither marker the text
+ * from the first non-blank line is used. CRLF is normalised to LF.
+ */
+function serviceStatusHeader(raw: string): string {
+  const text = raw.replace(/\r\n?/g, "\n");
+  let start = text.search(HEADER_KEY_LINE);
+  if (start !== -1) {
+    // The line just before the key, when it is the unit line, opens the header.
+    const prevEnd = start - 1;
+    if (prevEnd >= 0) {
+      const prevStart = text.lastIndexOf("\n", prevEnd - 1) + 1;
+      if (UNIT_LINE.test(text.slice(prevStart, prevEnd))) start = prevStart;
+    }
+  } else {
+    start = text.search(UNIT_LINE);
+  }
+  const body = start === -1 ? text.replace(/^(?:[ \t]*\n)+/, "") : text.slice(start);
+  const blank = body.search(/\n[ \t]*(?:\n|$)/);
+  return blank === -1 ? body : body.slice(0, blank);
+}
+
 export async function serviceStatus(client: Client, serviceName: string, timeoutMs = 30000): Promise<ServiceStatus> {
   // `--` so a service name starting with `-` isn't parsed as a systemctl flag.
   // LC_ALL=C is a literal env assignment prefix, deliberately not shellQuoted: it pins
@@ -362,20 +436,32 @@ export async function serviceStatus(client: Client, serviceName: string, timeout
   // active:false with the status falling back to "active" and no error anywhere).
   const result = await exec(client, `LC_ALL=C systemctl status -- ${shellQuote(serviceName)} 2>&1`, timeoutMs);
   const raw = result.stdout;
+  // Every field is parsed from the status header only, and only as a line's own key. The
+  // journal tail below the header is arbitrary log text: an inactive unit whose log quotes
+  // "Main PID: 1234" or "Active: active (running)" must not report those as its own.
+  const header = serviceStatusHeader(raw);
 
-  // `since` is captured from the Active line itself. Matching it anywhere in the output let a
-  // journal line ("idle since 12:00; retrying") stand in for a unit whose Active line has none.
-  // The `since` group may follow further text on that line: a restarting unit prints a second
-  // parenthesised state, "Active: activating (auto-restart) (Result: exit-code) since ...;".
-  const activeMatch = raw.match(/Active:[ \t]+(\S+)[ \t]+\(([^)\n]+)\)(?:[^\n]*?[ \t]since[ \t]+([^;\n]+?);)?/);
+  // `since` is captured from the Active line itself, so a journal line ("idle since 12:00;
+  // retrying") cannot stand in for a unit whose Active line has none. The `since` group may
+  // follow further text on that line: a restarting unit prints a second parenthesised
+  // state, "Active: activating (auto-restart) (Result: exit-code) since ...;".
+  const activeMatch = header.match(
+    /^[ \t]*Active:[ \t]+(\S+)[ \t]+\(([^)\n]+)\)(?:[^\n]*?[ \t]since[ \t]+([^;\n]+?);)?/m,
+  );
   // systemctl puts the description on the UNINDENTED header line, e.g.
   // "* nginx.service - A high performance web server" (optionally led by a status
   // bullet). Match an optional bullet/leading non-word run, the unit token, " - ",
-  // then the description. The old /^\s+/ anchor required leading whitespace and so
-  // never matched the header (the indented lines below it have no " - " separator),
-  // leaving description permanently undefined.
-  const descMatch = raw.match(/^[^\w\n]*\S+\s+-\s+(.+)$/m);
-  const pidMatch = raw.match(/Main PID:\s+(\d+)/);
+  // then the description. Indented lines (the keyed fields, CGroup process lines) are
+  // excluded, so a process command line containing " - " is never read as the description.
+  // UNIT_LINE is tried first: it knows the ASCII `x` glyph ("x foo.service - Foo"), which
+  // the generic form reads as the unit token. The generic form covers a dotless unit token.
+  const unitLine = header.match(UNIT_LINE);
+  const descMatch = unitLine?.[1] !== undefined ? unitLine : header.match(/^(?![ \t])[^\w\n]*\S+[ \t]+-[ \t]+(.+)$/m);
+  // Line-anchored: a CGroup line ("└─55 /bin/sh -c 'echo Main PID: 1234'") is in the header
+  // too, and its command line is arbitrary text. A Main PID that records an exit
+  // ("Main PID: 9 (code=exited, status=0/SUCCESS)", or code=killed/dumped) names a process
+  // that is gone, so it is not reported as the unit's pid.
+  const pidMatch = header.match(/^[ \t]*Main PID:[ \t]+(\d+)(?![^\n]*\(code=)/m);
 
   // No `Active:` line + non-zero exit means systemctl could not answer (unit missing,
   // systemd not running, permission denied). That's an error case agents need to
@@ -391,7 +477,8 @@ export async function serviceStatus(client: Client, serviceName: string, timeout
     name: serviceName,
     active: activeMatch ? activeMatch[1] === "active" : fallbackStatus === "active",
     status: activeMatch ? `${activeMatch[1]} (${activeMatch[2]})` : fallbackStatus,
-    description: descMatch?.[1]?.trim(),
+    // An empty description ("● a.service - ") is no description.
+    description: descMatch?.[1]?.trim() || undefined,
     since: activeMatch?.[3]?.trim(),
     pid: pidMatch ? Number.parseInt(pidMatch[1], 10) : undefined,
     raw,

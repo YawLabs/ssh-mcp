@@ -132,6 +132,27 @@ describe("tail error surfacing", () => {
     const out = await tail(client, "/var/log/app.log");
     expect(out).toContain("line1");
   });
+
+  it("returns stdout unchanged when stderr carries only noise (login-shell stty, grep warning)", async () => {
+    // A .bashrc running `stty` on a non-tty, or GNU grep's "stray \" warning, writes to
+    // stderr while the real lines arrive on stdout -- that must not fail the tail.
+    const client = fakeClient({
+      stdout: "line1\nline2\n",
+      stderr: "stty: 'standard input': Inappropriate ioctl for device\ngrep: warning: stray \\ before -",
+      code: 0,
+    });
+    const out = await tail(client, "/var/log/app.log", 100, "line");
+    expect(out).toBe("line1\nline2\n");
+  });
+
+  it("still throws when stdout is only whitespace and stderr is set", async () => {
+    const client = fakeClient({
+      stdout: "\n",
+      stderr: "tail: cannot open '/nope' for reading: Permission denied",
+      code: 1,
+    });
+    await expect(tail(client, "/nope")).rejects.toThrow("Permission denied");
+  });
 });
 
 describe("serviceStatus unknown vs inactive", () => {
@@ -502,6 +523,240 @@ describe("serviceStatus — parsing edge cases", () => {
     expect(status.pid).toBe(42);
   });
 
+  it("reads no pid from a journal line for an inactive unit with no Main PID line", async () => {
+    // Only the status header (text before the first blank line) describes the unit. A journal
+    // line quoting "Main PID: 1234" used to be reported as the dead unit's pid.
+    const cap = capturingClient({
+      stdout: [
+        "○ worker.service - Queue worker",
+        "     Loaded: loaded (/etc/systemd/system/worker.service; disabled; preset: enabled)",
+        "     Active: inactive (dead)",
+        "",
+        "Jun 04 08:12:03 host systemd[1]: worker.service: Main PID: 1234 exited",
+        "Jun 04 08:12:04 host worker[9]:    Main PID: 1234 (worker)",
+      ].join("\n"),
+      code: 3,
+    });
+    const status = await serviceStatus(cap.client, "worker");
+    expect(status.status).toBe("inactive (dead)");
+    expect(status.pid).toBeUndefined();
+  });
+
+  it("still parses an active unit's own Main PID when journal lines quote another", async () => {
+    const cap = capturingClient({
+      stdout: [
+        "● nginx.service - A high performance web server",
+        "     Active: active (running) since Mon 2025-01-01 12:00:00 UTC; 1h ago",
+        "   Main PID: 777 (nginx)",
+        "     CGroup: /system.slice/nginx.service",
+        "             └─777 /usr/sbin/nginx -g 'Main PID: 1234'",
+        "",
+        "Jan 01 12:00:00 host app[1]:    Main PID: 1234 (other)",
+      ].join("\n"),
+      code: 0,
+    });
+    const status = await serviceStatus(cap.client, "nginx");
+    expect(status.pid).toBe(777);
+  });
+
+  it("ignores a Main PID quoted on a CGroup process line inside the header", async () => {
+    // CGroup lines list process command lines, which are arbitrary text. The field must be
+    // the line's own key, not a substring of a process's arguments.
+    const cap = capturingClient({
+      stdout: [
+        "● job.service - Oneshot job",
+        "     Active: active (exited) since Mon 2025-01-01 12:00:00 UTC; 1h ago",
+        "     CGroup: /system.slice/job.service",
+        "             └─55 /bin/sh -c 'echo Main PID: 1234'",
+      ].join("\n"),
+      code: 0,
+    });
+    const status = await serviceStatus(cap.client, "job");
+    expect(status.status).toBe("active (exited)");
+    expect(status.pid).toBeUndefined();
+  });
+
+  it.each([
+    ["●", "active (running)", 0],
+    ["○", "inactive (dead)", 3],
+    ["×", "failed (Result: exit-code)", 3],
+  ])("parses a %s-bulleted header with CRLF line endings", async (bullet, state, code) => {
+    const cap = capturingClient({
+      stdout: [
+        `${bullet} app.service - My App`,
+        "     Loaded: loaded (/etc/systemd/system/app.service; enabled; preset: enabled)",
+        `     Active: ${state} since Wed 2025-06-04 08:12:03 UTC; 3s ago`,
+        "   Main PID: 4321 (app)",
+        "",
+        "Jun 04 08:12:00 host app[1]:    Main PID: 1234 (x)",
+        "",
+      ].join("\r\n"),
+      code,
+    });
+    const status = await serviceStatus(cap.client, "app");
+    expect(status.status).toBe(state);
+    expect(status.active).toBe(state.startsWith("active "));
+    expect(status.description).toBe("My App");
+    expect(status.since).toBe("Wed 2025-06-04 08:12:03 UTC");
+    expect(status.pid).toBe(4321);
+    expect(status.unknown).toBe(false);
+  });
+
+  it("reads no Active state from a journal line when the header has none", async () => {
+    // A cut-off or non-standard header: the journal's "Active: active (running) since ...;"
+    // must not stand in for the unit's own state.
+    const cap = capturingClient({
+      stdout: [
+        "× app.service",
+        "     Loaded: loaded (/etc/systemd/system/app.service; enabled; preset: enabled)",
+        "",
+        "Jun 04 08:12:00 host app[1]:      Active: active (running) since Mon 2025-01-01 12:00:00 UTC; 1h ago",
+      ].join("\n"),
+      code: 3,
+    });
+    const status = await serviceStatus(cap.client, "app");
+    expect(status.active).toBe(false);
+    expect(status.status).toBe("inactive");
+    expect(status.since).toBeUndefined();
+    expect(status.unknown).toBe(true);
+  });
+
+  it("reads no description from a journal line when the header has none", async () => {
+    const cap = capturingClient({
+      stdout: [
+        "● postfix.service",
+        "     Loaded: masked (Reason: Unit postfix.service is masked.)",
+        "     Active: inactive (dead)",
+        "",
+        "-- postfix.service - Fake description from the journal",
+        "postfix.service - Another fake description",
+      ].join("\n"),
+      code: 3,
+    });
+    const status = await serviceStatus(cap.client, "postfix");
+    expect(status.description).toBeUndefined();
+    expect(status.status).toBe("inactive (dead)");
+  });
+
+  it("finds the header past login-shell rc noise and its blank line", async () => {
+    // A login shell's .bashrc (stty on a non-tty) writes before systemctl, and 2>&1 folds it
+    // into stdout. Taking the first blank-line block from offset 0 made the noise the header.
+    const cap = capturingClient({
+      stdout: [
+        "stty: 'standard input': Inappropriate ioctl for device",
+        "",
+        "● a.service - A",
+        "     Loaded: loaded (/etc/systemd/system/a.service; enabled; preset: enabled)",
+        "     Active: active (running) since Mon 2025-01-01 12:00:00 UTC; 1h ago",
+        "   Main PID: 321 (a)",
+        "",
+        "Jan 01 12:00:00 host a[1]:    Main PID: 1234 (x)",
+        "Jan 01 12:00:00 host a[1]:      Active: failed (Result: x) since Tue 2025-01-02 00:00:00 UTC; ago",
+      ].join("\n"),
+      code: 0,
+    });
+    const status = await serviceStatus(cap.client, "a");
+    expect(status).toMatchObject({
+      active: true,
+      status: "active (running)",
+      description: "A",
+      since: "Mon 2025-01-01 12:00:00 UTC",
+      pid: 321,
+      unknown: false,
+    });
+  });
+
+  it.each([
+    ["a hostname", "myhost.example.com"],
+    ["a version string", "v1.2.3"],
+    ["a dashed dotted line", "x.y - z"],
+  ])("does not take rc noise shaped like a unit line (%s) as the header", async (_label, noise) => {
+    // UNIT_LINE matches any dotted token on its own line, so the header is anchored on the
+    // first indented Loaded:/Active: key, not on the first UNIT_LINE match anywhere.
+    const cap = capturingClient({
+      stdout: [
+        noise,
+        "",
+        "● a.service - A",
+        "     Active: active (running) since Mon 2025-01-01 12:00:00 UTC; 1h ago",
+        "   Main PID: 42 (a)",
+        "",
+      ].join("\n"),
+      code: 0,
+    });
+    const status = await serviceStatus(cap.client, "a");
+    expect(status).toMatchObject({
+      active: true,
+      status: "active (running)",
+      description: "A",
+      since: "Mon 2025-01-01 12:00:00 UTC",
+      pid: 42,
+      unknown: false,
+    });
+  });
+
+  it("still reads a key-less (masked/minimal) header from a bare unit line", async () => {
+    const cap = capturingClient({ stdout: "stty: noise\n\n○ a.service - A\n", code: 3 });
+    const status = await serviceStatus(cap.client, "a");
+    expect(status.description).toBe("A");
+  });
+
+  it("reports an empty unit-line description as undefined", async () => {
+    const cap = capturingClient({
+      stdout: ["● a.service - ", "     Active: active (running) since Mon 2025-01-01 12:00:00 UTC; 1h ago"].join("\n"),
+      code: 0,
+    });
+    const status = await serviceStatus(cap.client, "a");
+    expect(status.description).toBeUndefined();
+  });
+
+  it("finds a header with no unit line by its indented Loaded:/Active: keys past rc noise", async () => {
+    const cap = capturingClient({
+      stdout: [
+        "stty: 'standard input': Inappropriate ioctl for device",
+        "",
+        "     Loaded: loaded (/etc/systemd/system/a.service; enabled; preset: enabled)",
+        "     Active: active (running) since Mon 2025-01-01 12:00:00 UTC; 1h ago",
+        "   Main PID: 55 (a)",
+        "",
+        "Jan 01 12:00:00 host a[1]:    Main PID: 1234 (x)",
+      ].join("\n"),
+      code: 0,
+    });
+    const status = await serviceStatus(cap.client, "a");
+    expect(status).toMatchObject({ active: true, status: "active (running)", pid: 55, unknown: false });
+  });
+
+  it("reads the description from an ASCII `x`-glyph unit line", async () => {
+    const cap = capturingClient({
+      stdout: [
+        "x foo.service - Foo",
+        "     Active: failed (Result: exit-code) since Wed 2025-06-04 08:12:03 UTC; 3s ago",
+      ].join("\n"),
+      code: 3,
+    });
+    const status = await serviceStatus(cap.client, "foo");
+    expect(status.description).toBe("Foo");
+    expect(status.status).toBe("failed (Result: exit-code)");
+  });
+
+  it.each([
+    ["inactive (dead)", "9 (code=exited, status=0/SUCCESS)"],
+    ["failed (Result: signal)", "9 (code=killed, signal=KILL)"],
+  ])("reports no live pid for a %s unit whose Main PID line records an exited process", async (state, mainPid) => {
+    const cap = capturingClient({
+      stdout: [
+        "○ job.service - Job",
+        `     Active: ${state} since Wed 2025-06-04 08:12:03 UTC; 3s ago`,
+        `   Main PID: ${mainPid}`,
+      ].join("\n"),
+      code: 3,
+    });
+    const status = await serviceStatus(cap.client, "job");
+    expect(status.status).toBe(state);
+    expect(status.pid).toBeUndefined();
+  });
+
   it("derives `active` and `status` from the same exit-code fallback when no Active line parses", async () => {
     // Exit 0 with no `Active:` line (a non-systemd shim, a cut-off output, a format change)
     // used to report status "active" beside active:false. `systemctl status` exits 0 only
@@ -512,5 +767,49 @@ describe("serviceStatus — parsing edge cases", () => {
     // The non-zero side is unchanged: no Active line + non-zero exit is `unknown`.
     const missing = await serviceStatus(capturingClient({ stdout: "no such unit\n", code: 4 }).client, "nope");
     expect(missing).toMatchObject({ active: false, status: "inactive", unknown: true });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ~ in find/tail paths reaches the remote shell as "$HOME", not a quoted literal
+// ---------------------------------------------------------------------------
+
+describe("find/tail expand a leading ~ through the remote shell", () => {
+  // shellQuote alone made `~/app.log` a literal: `tail: cannot open '~/app.log'`. The
+  // current user's `~` is rewritten to "$HOME" (double-quoted, so the remote shell expands
+  // it but does not word-split it) and the rest stays single-quoted.
+  it.each([
+    ["~", `find "$HOME"`],
+    ["~/", `find "$HOME"/''`],
+    ["~/a b", `find "$HOME"/'a b'`],
+    // The leading-dash defusal is for the operand as find sees it, and "$HOME"/... never
+    // starts with `-`, so no `./` is added in front of "$HOME".
+    ["~/-x", `find "$HOME"/'-x'`],
+    ["~/it's", `find "$HOME"/'it'\\''s'`],
+    // Another user's home is not expanded (same rule as expandTilde in ssh.ts): it stays a
+    // quoted literal, and the remote's own "No such file" names exactly what was passed.
+    ["~user/x", `find '~user/x'`],
+    ["~backup", `find '~backup'`],
+  ])("find path %s", async (path, expected) => {
+    const cap = capturingClient({ stdout: "", code: 0 });
+    await find(cap.client, { path });
+    expect(cap.lastCommand()).toBe(expected);
+  });
+
+  it("find expands ~ in the -newer operand too", async () => {
+    const cap = capturingClient({ stdout: "", code: 0 });
+    await find(cap.client, { path: "~/logs", newer: "~/-stamp" });
+    expect(cap.lastCommand()).toBe(`find "$HOME"/'logs' -newer "$HOME"/'-stamp'`);
+  });
+
+  it.each([
+    ["~", `tail -n 100 -- "$HOME"`],
+    ["~/a b", `tail -n 100 -- "$HOME"/'a b'`],
+    ["~/-x", `tail -n 100 -- "$HOME"/'-x'`],
+    ["~user/x", `tail -n 100 -- '~user/x'`],
+  ])("tail path %s", async (path, expected) => {
+    const cap = capturingClient({ stdout: "", code: 0 });
+    await tail(cap.client, path, 100);
+    expect(cap.lastCommand()).toBe(expected);
   });
 });

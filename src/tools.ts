@@ -22,10 +22,12 @@ import {
   makeDir,
   readFile,
   readFileRange,
+  SFTP_TILDE_MESSAGE,
   statFile,
   uploadFile,
   writeFile,
 } from "./ssh.js";
+import { canonicalSshKeyword, REPEATABLE_SSH_KEYWORDS } from "./ssh-config.js";
 
 const HostSchema = z.string().describe("SSH hostname or IP address");
 
@@ -33,13 +35,19 @@ const HostSchema = z.string().describe("SSH hostname or IP address");
 // relative paths through a shell — they land on the server verbatim, relative
 // to the SFTP CWD (usually the user's home dir). Absolute paths are unambiguous;
 // ~ paths cause ENOENT on most servers. ssh_mkdir is intentionally excluded:
-// makeDir (src/ssh.ts) walks
-// path segments itself and handles a CWD-relative path, so ssh_mkdir takes a
-// plain z.string() and its `path` description spells out that both forms work.
+// makeDir (src/ssh.ts) walks path segments itself and handles a CWD-relative
+// path, so ssh_mkdir takes SftpMkdirPathSchema below, which refuses only ~.
 const AbsoluteRemotePathSchema = z.string().refine((p) => p.startsWith("/"), {
   message: "Path must be absolute (start with /). SFTP does not expand ~ or resolve relative paths through a shell.",
 });
+// ssh_mkdir's path: absolute or CWD-relative, but never a leading ~, which SFTP would
+// otherwise create as a literal "./~" directory. makeDir enforces the same rule for
+// library callers; the shared message keeps the two refusals identical.
+const SftpMkdirPathSchema = z.string().refine((p) => !p.startsWith("~"), { message: SFTP_TILDE_MESSAGE });
 const PortSchema = z.number().int().min(1).max(65535).optional().describe("SSH port (default: 22)");
+// ssh_diagnose / ssh_known_hosts_fix / ssh_test resolve an omitted port through
+// ~/.ssh/config (as ssh_exec does), so their default is not a flat 22.
+const ConfigPortSchema = PortSchema.describe("SSH port (default: the host's Port in ~/.ssh/config, else 22)");
 const UsernameSchema = z.string().optional().describe("SSH username (default: current user)");
 const KeyPathSchema = z.string().optional().describe("Path to SSH private key");
 const PasswordSchema = z
@@ -61,7 +69,7 @@ const EnvSchema = z
   .record(z.string(), z.string())
   .optional()
   .describe(
-    "Environment variables to set for this command. Injected as a `KEY='value' ...` prefix; works on any sshd regardless of AcceptEnv config. VALUES are POSIX-single-quoted, so any byte is safe in a value. KEYS cannot be quoted (a shell assignment prefix requires a bare name), so each key must match /^[A-Za-z_][A-Za-z0-9_]*$/ (the POSIX name grammar) — a key outside that grammar is rejected and the call fails before anything is sent to a host. Command policy is checked against the PREFIXED command, so a `^`-anchored whitelist pattern stops matching once this is set, and while a whitelist is active the call is refused by default because variables such as LD_PRELOAD or PATH change what an allowed command runs.",
+    "Environment variables to set for this command. Injected as a `KEY='value' ...` prefix, so it works regardless of sshd's AcceptEnv config but needs the remote account's login shell to be POSIX-like (sh, bash, dash, ksh, zsh): csh/tcsh (FreeBSD's default for root) and fish reject the prefix, so use plain `env KEY=value cmd` in the command there. VALUES are POSIX-single-quoted, so any byte is safe in a value. KEYS cannot be quoted (a shell assignment prefix requires a bare name), so each key must match /^[A-Za-z_][A-Za-z0-9_]*$/ (the POSIX name grammar) — a key outside that grammar is rejected and the call fails before anything is sent to a host. Command policy is checked against the PREFIXED command, so a `^`-anchored whitelist pattern stops matching once this is set, and while a whitelist is active the call is refused by default because variables such as LD_PRELOAD or PATH change what an allowed command runs.",
   );
 
 const connectionParams = {
@@ -98,7 +106,10 @@ const SFTP_POOL_WAIT_NOTE = ` If the connection pool is full (SSH_MCP_MAX_POOL_S
 // which can START an ssh-agent; ssh_key_list only reads ~/.ssh and is the right probe.
 //
 // READ_ONLY_LOCAL: reads local state only, never the network.
-// READ_ONLY_REMOTE: reads (or, for ssh_diagnose, probes) a remote host, changes nothing.
+// READ_ONLY_REMOTE: reads (or, for ssh_diagnose, ssh_test and ssh_git_check, probes) a
+//   remote host, changes nothing. The probe never writes known_hosts (probeSshConnection,
+//   diagnose.ts), and ssh_git_check's `ssh -T` runs with the same isolation
+//   (runIsolatedSsh, diagnose.ts).
 // DESTRUCTIVE_REMOTE: can overwrite or remove remote data (ssh_write_file, ssh_upload,
 //   ssh_delete).
 // DESTRUCTIVE_LOCAL: talks to a remote host and can overwrite a LOCAL file (ssh_download).
@@ -115,6 +126,18 @@ const READ_ONLY_REMOTE = { readOnlyHint: true, openWorldHint: true } as const;
 const DESTRUCTIVE_REMOTE = { readOnlyHint: false, destructiveHint: true, openWorldHint: true } as const;
 const DESTRUCTIVE_LOCAL = { readOnlyHint: false, destructiveHint: true, openWorldHint: true } as const;
 const ADDITIVE_REMOTE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
+
+/**
+ * An SFTP time (seconds since the epoch) as ISO 8601. The attrs carry times only when
+ * the server sets the ACMODTIME flag, so ssh2 can hand back undefined, and
+ * `new Date(NaN).toISOString()` throws a RangeError that failed the whole ssh_stat
+ * call over one missing field. Out-of-range values throw the same way.
+ */
+export function formatSftpTime(seconds: number | undefined): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds)) return "(not reported by the server)";
+  const date = new Date(seconds * 1000);
+  return Number.isNaN(date.getTime()) ? `(out of range: ${seconds})` : date.toISOString();
+}
 
 // Standard note appended to every tool description that command policy does NOT cover.
 // See the SCOPE LIMIT block in src/policy.ts -- a blacklist is not whole-server coverage,
@@ -411,8 +434,8 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
           lines.push(`  Size: ${stats.size} bytes`);
           lines.push(`  Mode: ${stats.modeOctal}`);
           lines.push(`  Owner: uid=${stats.uid} gid=${stats.gid}`);
-          lines.push(`  Modified: ${new Date(stats.mtime * 1000).toISOString()}`);
-          lines.push(`  Accessed: ${new Date(stats.atime * 1000).toISOString()}`);
+          lines.push(`  Modified: ${formatSftpTime(stats.mtime)}`);
+          lines.push(`  Accessed: ${formatSftpTime(stats.atime)}`);
           return { content: [{ type: "text", text: lines.join("\n") }] };
         },
         poolWait(),
@@ -422,14 +445,12 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
 
   server.tool(
     "ssh_mkdir",
-    `Create a directory on a remote host via SFTP. Set \`recursive: true\` to create parent directories as needed (like \`mkdir -p\`). Existing intermediate dirs are tolerated; an existing leaf path is still an error. Unlike the other SFTP tools, the path may be relative.${SFTP_POOL_WAIT_NOTE}${POLICY_EXEMPT_NOTE}`,
+    `Create a directory on a remote host via SFTP. Set \`recursive: true\` to create parent directories as needed (like \`mkdir -p\`). Existing intermediate dirs are tolerated; an existing leaf path is still an error. Unlike the other SFTP tools, the path may be relative; like them, a leading ~ is refused.${SFTP_POOL_WAIT_NOTE}${POLICY_EXEMPT_NOTE}`,
     {
       ...connectionParams,
-      path: z
-        .string()
-        .describe(
-          "Path of the directory to create. Absolute (starting with /) is recommended and unambiguous. A relative path is also accepted and resolves against the SFTP working directory, which is normally the remote user's home. ~ is NOT expanded — SFTP has no shell to expand it.",
-        ),
+      path: SftpMkdirPathSchema.describe(
+        "Path of the directory to create. Absolute (starting with /) is recommended and unambiguous. A relative path is also accepted and resolves against the SFTP working directory, which is normally the remote user's home (so a/b, not ~/a/b). A leading ~ is refused: SFTP has no shell to expand it.",
+      ),
       recursive: z
         .boolean()
         .optional()
@@ -475,14 +496,16 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
     "Diagnose SSH connectivity issues. Checks ssh-agent status, loaded keys, known_hosts, SSH config, and attempts a test connection. Use this BEFORE attempting SSH operations if you suspect connectivity issues, or AFTER a failed SSH operation to understand why it failed.",
     {
       host: HostSchema,
-      port: PortSchema,
+      port: ConfigPortSchema,
     },
     READ_ONLY_REMOTE,
     async ({ host, port }) => {
-      const report = diagnose(host, port || 22);
+      const report = diagnose(host, port);
 
       const lines: string[] = [];
-      lines.push(`SSH Diagnostic Report for ${host}:${port || 22}`);
+      const t = report.target;
+      const from = t?.fromConfig ? ` (from ssh_config: ${t.host}:${t.port})` : "";
+      lines.push(`SSH Diagnostic Report for ${host}:${t?.port ?? port ?? 22}${from}`);
       lines.push(`Overall: ${report.overall.toUpperCase()}`);
       lines.push("");
 
@@ -602,7 +625,7 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
 
   server.tool(
     "ssh_config_lookup",
-    "Resolve the effective SSH configuration for a host. Shows hostname, user, port, identity files, proxy settings, and all other options from ~/.ssh/config. Use this to understand how SSH will connect to a host.",
+    "Resolve the effective SSH configuration for a host. Shows hostname, user, port, identity files, proxy settings, and every value of the repeatable options (LocalForward, RemoteForward, DynamicForward, CertificateFile, SendEnv, SetEnv) from ~/.ssh/config. Use this to understand how SSH will connect to a host.",
     {
       host: HostSchema,
     },
@@ -614,14 +637,30 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
       }
 
       const lines: string[] = [`SSH config for "${host}":`, ""];
-      lines.push(`  Hostname: ${result.hostname}`);
-      lines.push(`  User: ${result.user}`);
-      lines.push(`  Port: ${result.port}`);
+      // Labels in ssh_config(5) spelling (canonicalSshKeyword), as the caller writes
+      // them in ~/.ssh/config; `ssh -G` itself prints every keyword lowercase.
+      lines.push(`  ${canonicalSshKeyword("hostname")}: ${result.hostname}`);
+      lines.push(`  ${canonicalSshKeyword("user")}: ${result.user}`);
+      lines.push(`  ${canonicalSshKeyword("port")}: ${result.port}`);
+      // One path per line, in ssh's order (the order keys are tried): a path can
+      // contain ", ", so a comma-joined line was ambiguous.
       if (result.identityFile.length > 0) {
-        lines.push(`  Identity files: ${result.identityFile.join(", ")}`);
+        lines.push("  Identity files:");
+        for (const f of result.identityFile) lines.push(`    ${f}`);
       }
-      if (result.proxyJump) lines.push(`  ProxyJump: ${result.proxyJump}`);
-      if (result.proxyCommand) lines.push(`  ProxyCommand: ${result.proxyCommand}`);
+      if (result.proxyJump) lines.push(`  ${canonicalSshKeyword("proxyjump")}: ${result.proxyJump}`);
+      if (result.proxyCommand) lines.push(`  ${canonicalSshKeyword("proxycommand")}: ${result.proxyCommand}`);
+      // Keywords `ssh -G` prints once per value: every value, one line each, as ssh
+      // printed them, under the keyword's ssh_config(5) name (an unknown one as ssh
+      // spelled it). A single-line list (UserKnownHostsFile, CanonicalDomains) is one
+      // value and not shown here; neither are the single-valued defaults.
+      const repeatable = Object.keys(result.multi).filter(
+        (k) => k !== "identityfile" && (REPEATABLE_SSH_KEYWORDS.has(k) || result.multi[k].length > 1),
+      );
+      if (repeatable.length > 0) {
+        lines.push("  Other repeatable options:");
+        for (const k of repeatable) for (const v of result.multi[k]) lines.push(`    ${canonicalSshKeyword(k)} ${v}`);
+      }
       return { content: [{ type: "text", text: lines.join("\n") }] };
     },
   );
@@ -631,10 +670,10 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
     "Remove a stale host key from known_hosts and re-scan the host to add the current key. Use this when you see 'Host key verification failed' errors, typically after a server has been recreated or reprovisioned.",
     {
       host: HostSchema,
-      port: PortSchema,
+      port: ConfigPortSchema,
     },
     async ({ host, port }) => {
-      const result = fixKnownHosts(host, port || 22);
+      const result = fixKnownHosts(host, port);
       const lines: string[] = [result.message];
       if (result.actions.length > 0) {
         lines.push("");
@@ -650,10 +689,11 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
     "Quick connectivity test to an SSH host. Reports success/failure with timing and actionable error details. Lighter and faster than a full SSH environment diagnosis — use this for a quick check before running operations.",
     {
       host: HostSchema,
-      port: PortSchema,
+      port: ConfigPortSchema,
     },
+    READ_ONLY_REMOTE,
     async ({ host, port }) => {
-      const result = testConnection(host, port || 22);
+      const result = testConnection(host, port);
       return { content: [{ type: "text", text: result.message }], isError: result.status === "error" };
     },
   );
@@ -678,6 +718,7 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
         .optional()
         .describe('SSH user for the git host (default: "git"). Omit for the default; an empty string is rejected.'),
     },
+    READ_ONLY_REMOTE,
     async ({ host, user }) => {
       const result = checkGitSsh(host || "github.com", user || "git");
       const lines: string[] = [result.message];
@@ -759,7 +800,11 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
     "Search for files on a remote host. Wraps the find command with structured parameters so you don't have to construct find syntax manually.",
     {
       ...connectionParams,
-      path: z.string().describe("Directory to search in (e.g. /var/log, /home/user)"),
+      path: z
+        .string()
+        .describe(
+          "Directory to search in (e.g. /var/log, ~/app). A leading ~ or ~/ is the remote user's home; ~otheruser is not expanded.",
+        ),
       name: z.string().optional().describe("Filename pattern with wildcards (e.g. '*.log', 'config.*')"),
       type: z.enum(["f", "d", "l"]).optional().describe("File type: f=file, d=directory, l=symlink"),
       maxdepth: z
@@ -773,7 +818,9 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
       newer: z
         .string()
         .optional()
-        .describe("Reference file path -- find matches files modified more recently than this file"),
+        .describe(
+          "Reference file path -- find matches files modified more recently than this file. A leading ~ or ~/ is expanded as for path.",
+        ),
       timeout: TimeoutSchema,
     },
     READ_ONLY_REMOTE,
@@ -798,7 +845,11 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
     "Read the last N lines of a file on a remote host, optionally filtering by a grep pattern. Use this for reading log files instead of running tail/grep by hand as a remote shell command.",
     {
       ...connectionParams,
-      path: z.string().describe("Absolute path to the file to tail"),
+      path: z
+        .string()
+        .describe(
+          "Path to the file to tail: absolute (/var/log/syslog) or ~-relative (~/app/app.log, expanded to the remote user's home; ~otheruser is not expanded). A plain relative path resolves against the remote login directory.",
+        ),
       lines: z
         .number()
         .int()
@@ -816,10 +867,11 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
         async (client) => {
           const output = await tail(client, path, lines || 100, grep, timeoutMs);
           if (!output.trim()) {
-            // Reachable only when the remote produced no stdout AND no stderr. A missing or
-            // unreadable file cannot land here: tail() throws on any non-empty stderr
-            // (src/ops.ts), which is exactly what tail writes for those cases. So the only
-            // thing this branch can be reporting is genuinely blank content.
+            // Reachable only when stdout is blank AND stderr is empty. A missing or
+            // unreadable file cannot land here: tail() (src/ops.ts) throws whenever stdout
+            // is blank and stderr is not, which is exactly what tail writes for those cases
+            // (stderr noise alongside real stdout is dropped, not thrown, but then stdout is
+            // not blank). So the only thing this branch can be reporting is blank content.
             return {
               content: [
                 {

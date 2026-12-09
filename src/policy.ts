@@ -10,7 +10,14 @@
 //
 // THIS IS NOT A SECURITY BOUNDARY. It is a regex over a string that a remote shell will
 // interpret: a guard rail against an agent going off-script, not containment of a hostile
-// one. Blacklists are best effort: `/bin/rm`, `\rm` and `r''m` all evade `^rm `. A whitelist
+// one. Blacklists are best effort: `/bin/rm`, `\rm` and `r''m` all evade `^rm `. (Leading
+// blanks and line breaks do not: each blacklist pattern is also tested against the command with
+// leading whitespace (JS `\s`: also VT, FF, NBSP, BOM, U+2028/9 and other Unicode spaces, which
+// PowerShell skips too) stripped and against each left-trimmed line (split on CR, LF, NEL, U+2028,
+// U+2029), so `  rm x` and `ls\nrm x` are caught -- see enforcePolicy. Other separators such as
+// `;` are not. The line split is shell-blind, so it can also deny a heredoc body, a quoted
+// multi-line string or a backslash-newline continuation line that merely starts with a denied
+// word: deny-only false positives, accepted.) A whitelist
 // is stronger, but an allowed program can itself run things (`find -exec`, `awk` system(),
 // `tar --checkpoint-action`), and an agent that has a shell and the credential by any other
 // route is not constrained by anything in this server.
@@ -67,7 +74,13 @@
 // a substring match. Comma is the delimiter, except where it is part of the regex: inside
 // a character class (`[,]`), when escaped (`\,`), or in a `{m,n}` quantifier. Any other
 // literal comma, including one inside a group, must be written `\,`, `[,]` or `\x2c`.
-// A class whose comma might really be a delimiter is refused (see splitPatternList).
+// Under a WHITELIST a class or escaped `\{...\}` span whose comma might really be a delimiter is
+// refused (see splitPatternList). Under a BLACKLIST the same span is split and accepted: each half
+// is a deny of its own, so the split can only deny more -- except across a backreference, which is
+// refused -- while a refusal would block every command.
+// The brace tracking is a heuristic with known limits: only `\{`, `\}`, `[{]`, `[\{]`, `[}]` and
+// `[\}]` are recognized as literal braces -- `\x7b` / `\x7d`, `\u{7b}` and mixed classes such as
+// `[{a]` are not -- so for those the general rule is the only guard: write a literal comma as `\,`.
 //
 // Env-prefix interaction: ssh_exec / ssh_multi_exec check policy against the FINAL command
 // string, which includes the `KEY='value' ...` prefix built from their `env` parameter.
@@ -88,7 +101,13 @@ const ALLOW_SHELL_SYNTAX_VAR = "SSH_MCP_COMMAND_ALLOW_SHELL_SYNTAX";
 // single quotes as an escape and runs `reboot`, and cmd.exe does not treat `'` as a quote at
 // all. Parens are included because they are command substitution in fish and PowerShell, and
 // `@{` because a PowerShell hash literal runs its values while the argument is evaluated.
-const SHELL_CONTROL_SYNTAX = /\$[([{]|@\{|[;&|`<>()\r\n]/;
+// VT, FF, NEL (U+0085), U+2028 and U+2029 are refused too, as fail-safe line terminators.
+// Measured 2026-12 on Windows 11: Windows PowerShell 5.1 (both `-File` with a UTF-8 BOM script
+// and `-Command`) reads every one of them as argument whitespace -- `Write-Output A<sep>Write-Output
+// B` printed the three arguments, it did not run a second command -- and cmd.exe echoed VT / FF
+// literally (pwsh 7 was not installed to measure). They are refused anyway: some other shell or
+// parser may end a line on them, and no legitimate command needs them.
+const SHELL_CONTROL_SYNTAX = /\$[([{]|@\{|[;&|`<>()\r\n\v\f\u0085\u2028\u2029]/;
 
 // An assignment at the start of the command -- `NAME=`, `NAME+=` or `NAME[i]=` -- which the
 // shell applies to the command that follows, the way LD_PRELOAD and PATH redirect an allowed
@@ -98,13 +117,40 @@ const SHELL_CONTROL_SYNTAX = /\$[([{]|@\{|[;&|`<>()\r\n]/;
 // unaffected, and a later `env` argument (`ls env x`) is untouched because the anchor is `^`.
 const LEADING_ASSIGNMENT = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=|(?:export|env)\s)/;
 
-// A `{m,n}` or `{m,}` quantifier. `{,n}` is not one in JS (it matches literally), so that
-// comma stays a delimiter, as it always has been.
-const QUANTIFIER_WITH_COMMA = /\{\d+,\d*\}/y;
+// A counted quantifier: `{n}`, `{n,}` or `{n,m}`. Consumed whole, so a comma in it stays part of
+// the pattern and its `}` is never read as closing an escaped `\{`. `{,n}` is not one in JS (it
+// matches literally), so that comma stays a delimiter, as it always has been.
+const COUNTED_QUANTIFIER = /\{\d+(?:,\d*)?\}/y;
+
+// A delimiter comma followed (after the whitespace parsePatterns trims) by `^`. Read as one
+// literal-comma pattern, `,^` matches nothing -- the literal comma is consumed, then `^` asserts
+// the start of the string -- so unless an unnested `|` lies anywhere in an open escaped brace's
+// span (before or after the comma; splitPatternList refuses that under a whitelist) the split is
+// the only reading that means anything. The same holds for a comma right after an unescaped `$` (splitPatternList checks
+// that one by position): patterns compile without the `m` flag, so `$` asserts the end of the
+// string and no literal comma can follow it. `\$,` is a literal dollar and gets no such pass.
+const ANCHORED_ENTRY_AFTER_COMMA = /,\s*\^/y;
 
 // Unescaped in a class after an unescaped comma, these suggest the comma ended an entry and
 // the text after it is the next pattern. Punctuation such as `[,;]` or `[, ]` does not.
 const PATTERN_TEXT_AFTER_CLASS_COMMA = /[A-Za-z0-9_,[^]/;
+
+// The content (between `[` and `]`) of a class that is only a literal `{` -- `[{]`, `[\{]` -- or
+// only a literal `}`. Such a class is a literal brace by another spelling, so splitPatternList
+// lets it open (or close) the same tracked span an escaped `\{` (or `\}`) does. A negated class
+// (`[^{]`) starts with `^` and never matches these.
+const CLASS_OPEN_BRACE = /^(?:\\?\{)+$/;
+const CLASS_CLOSE_BRACE = /^(?:\\?\})+$/;
+
+// What a shell skips before a command word plus the line breaks that end the previous command.
+// Stripped from the front of the copies a blacklist is also tested against. JS `\s` (tab, LF, VT,
+// FF, CR, space, NBSP, BOM, U+2028/9 and every Zs space): PowerShell skips VT/FF/NBSP/Zs as
+// leading blanks where sh does not, and stripping more can only deny more.
+const LEADING_BLANKS = /^\s+/;
+
+// Line terminators a blacklist splits the command on: CR, LF, and the NEL / U+2028 / U+2029 that
+// PowerShell also treats as newlines. Deny-only, like LEADING_BLANKS.
+const LINE_BREAK = /[\r\n\u0085\u2028\u2029]/;
 
 /** Why a pattern that `new RegExp` accepted was still refused. */
 const LOOSE_QUANTIFIER_NOTE =
@@ -171,6 +217,108 @@ function hasLooseQuantifier(src: string): boolean {
 }
 
 /**
+ * The `\}` or `}` that would close an escaped brace left open before `from`, in the one-entry
+ * reading that keeps commas literal: `end` is the index just past it and `escaped` says whether
+ * it is a top-level `\}` (not `}`, `[}]` or `[\}]`). Null when nothing closes it or when no
+ * alternation reaches it first: a closer is returned only when an unnested `|` (not inside a
+ * group opened at or after `from`) lies before it, i.e. when the one-entry reading has a branch
+ * that skips the dead `,^` / `$,`. Mirrors splitPatternList's brace rules: escapes are consumed
+ * whole (so `\\}` is an escaped backslash then a BARE `}`), classes skipped, a counted quantifier
+ * never closes, and a bare `}` after a literal bare `{` closes that `{` instead.
+ */
+function alternationBeforeBraceClose(raw: string, from: number): { end: number; escaped: boolean } | null {
+  let depth = 0;
+  let sawAlternation = false;
+  let bareBraceOpen = false;
+  let inClass = false;
+  let classStart = 0;
+  for (let i = from; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === "\\") {
+      if (!inClass && raw[i + 1] === "}") return sawAlternation ? { end: i + 2, escaped: true } : null;
+      i++;
+    } else if (inClass) {
+      if (c === "]") {
+        inClass = false;
+        // `[}]` / `[\}]` closes the brace the way `\}` does.
+        if (CLASS_CLOSE_BRACE.test(raw.slice(classStart + 1, i))) {
+          return sawAlternation ? { end: i + 1, escaped: false } : null;
+        }
+      }
+    } else if (c === "[") {
+      inClass = true;
+      classStart = i;
+    } else if (c === "(") {
+      depth++;
+    } else if (c === ")") {
+      // Closing a group opened before `from` puts later `|` at the level that encloses the brace.
+      depth = Math.max(0, depth - 1);
+    } else if (c === "|") {
+      if (depth === 0) sawAlternation = true;
+    } else if (c === "{") {
+      COUNTED_QUANTIFIER.lastIndex = i;
+      const quantifier = COUNTED_QUANTIFIER.exec(raw);
+      if (quantifier) i += quantifier[0].length - 1;
+      else bareBraceOpen = true;
+    } else if (c === "}") {
+      if (bareBraceOpen) bareBraceOpen = false;
+      else return sawAlternation ? { end: i + 1, escaped: false } : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * True when `src` holds a backreference outside a character class: `\1`-`\9` (and longer numbers
+ * that start with one) or `\k<name>`. Inside a class `\1` is an octal escape and `\k` a literal
+ * `k`, so classes are skipped. Escapes are consumed whole, so `\\1` is a backslash then `1`.
+ */
+function hasBackreference(src: string): boolean {
+  let inClass = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (c === "\\") {
+      const next = src[i + 1] ?? "";
+      if (!inClass && (/[1-9]/.test(next) || (next === "k" && src[i + 2] === "<"))) return true;
+      i++;
+    } else if (inClass) inClass = c !== "]";
+    else if (c === "[") inClass = true;
+  }
+  return false;
+}
+
+/**
+ * True when raw[from, to) holds a `|` that is not escaped, not in a class and not inside a group
+ * opened within the span -- the backward half of alternationBeforeBraceClose's rule. A `)` closing
+ * a group opened before `from` leaves later `|` at the level that encloses the brace, so it counts.
+ */
+function hasUnnestedAlternation(raw: string, from: number, to: number): boolean {
+  let depth = 0;
+  let inClass = false;
+  for (let i = from; i < to; i++) {
+    const c = raw[i];
+    if (c === "\\") i++;
+    else if (inClass) inClass = c !== "]";
+    else if (c === "[") inClass = true;
+    else if (c === "(") depth++;
+    else if (c === ")") depth = Math.max(0, depth - 1);
+    else if (c === "|" && depth === 0) return true;
+  }
+  return false;
+}
+
+/** A literal-brace span splitPatternList flagged: its raw text and [start, end) in the raw value;
+ *  whether neither end is a top-level escape (`[{]...[}]`, `[{]...}`), which the refusal calls
+ *  "literal" not "escaped"; and whether the opener is the top-level escape `\{` (not a class). */
+interface BraceSpan {
+  text: string;
+  start: number;
+  end: number;
+  literal: boolean;
+  openerEscaped: boolean;
+}
+
+/**
  * Split a pattern list on the commas that are delimiters, leaving alone the commas that
  * belong to a regex: escaped (`\,`), inside a character class (`[,]`), or in a `{m,n}`
  * quantifier.
@@ -191,10 +339,90 @@ function hasLooseQuantifier(src: string): boolean {
  * `^[a-z,. -]+$` (only `]` or punctuation after the comma) are accepted. Write the comma as `\,` (`^[a-z\,_]+$`,
  * `[a\,b]`) and the class is accepted anywhere, single-entry or in a list. A class that
  * never closes needs no check: it fails to compile.
+ *
+ * An escaped brace is the same trap outside a class: `^echo \{1,2\}$` reads as one literal-brace
+ * pattern, but its comma is a delimiter, and the split leaves a live `2\}$` that matches any
+ * command containing `2}` -- a whitelist that allows `rm -rf ~ 2}`. So a top-level comma after
+ * an escaped `\{` that a later `\}` or bare `}` closes is returned in `ambiguousBraces`, which the
+ * caller refuses under a whitelist only. A bare `}` closes only when it is not already spoken for: a counted
+ * quantifier (`{2}`, `{1,3}`) is consumed whole, and a bare `}` after a literal bare `{` in the
+ * same entry (`a{x}`) closes that `{`, so `^echo \{$,^a{2}$` is two entries. A class that is
+ * only a literal brace is the same brace by another spelling: `[{]` / `[\{]` opens the span like
+ * `\{`, and `[}]` / `[\}]` closes it like `\}`, so `^echo [\{],2\}$` (split: a live `2\}$`) is
+ * refused just as `^echo \{1,2\}$` is, under every rule below. A negated `[^{]` is not a brace.
+ *
+ * Under a BLACKLIST none of the brace spans (`ambiguousBraces`, `alternationBraces`,
+ * `unclosedBraces`) is refused: each piece of the split is a deny of its own, so the split denies
+ * at least what the one-entry reading would -- except across a backreference, which is refused --
+ * and refusing the list would fail closed for EVERY command. The exception: a split renumbers
+ * capture groups and turns a forward `\2` into an octal escape, so `\{\2(a),(b)\1\}` (one pattern
+ * denying `{a,ba}`) splits into two halves that both miss it. A span whose one-entry reading
+ * holds a backreference outside a class (`\1`-`\9`, `\k<name>`) is returned in
+ * `backreferenceBraces`, which the caller refuses under a blacklist; a backreference in a list
+ * with no brace span (`(a)\1,^rm `) is untouched, as it was at 83d42bb. `[{],[}]` and `\{,\}` (deny any command containing a brace) are the reason: both worked
+ * before the brace tracking existed and must keep working. `ambiguousClasses` is different -- a
+ * swallowed delimiter there DROPS deny entries -- so it is refused under both lists.
+ *
+ * A comma followed by `^` (ANCHORED_ENTRY_AFTER_COMMA), or right after an unescaped `$`, never
+ * makes a span ambiguous on its own, and ends the open escaped brace: outside an alternation the
+ * one-entry reading would need `,^` or `$,` to match, which it cannot, so `^echo \{$,^echo \}$`
+ * is the two entries `echo {` and `echo }`, `^printf \{$,uptime` is `printf {` and `uptime`,
+ * while `^echo \{1,2\}$` (neither) is still refused. Inside an alternation the one-entry reading
+ * CAN match: in `^x\{$,^b|c\}$` the `c\}$` branch skips the dead `$,^`, and in `^x\{a|$,^b\}$`
+ * the `^x\{a` branch does while the split's `^x\{a|$` matches every command. So when an unnested
+ * `|` sits anywhere in the open-brace span -- between the `\{` and such a comma, or between the
+ * comma and the `\}` / `}` that would close the brace -- the span is returned in
+ * `alternationBraces`, which the caller refuses under a whitelist only: under a blacklist the
+ * split reading denies at least as much.
+ *
+ * An escaped brace that never closes is returned in `unclosedBraces` when a delimiter followed
+ * it: `^echo \{1,2$` splits into `^echo \{1` plus a live `2$`. The caller refuses that under a
+ * whitelist only, where the stray tail broadens what may run; under a blacklist it can only deny
+ * more -- except across a backreference, which is refused -- and `a\{1,2` is pinned there as
+ * accepted (tools-hardening.test.ts).
+ *
+ * Known limits of the brace heuristic, deliberately left alone: only `\{`, `\}`, `[{]`, `[\{]`,
+ * `[}]` and `[\}]` are tracked as literal braces. `\x7b` / `\x7d`, `\u{7b}` / `\u{7d}` and mixed
+ * classes such as `[{a]` are not, so `^echo \x7b1,2\x7d$` splits without a refusal. The general
+ * rule covers them: a comma meant literally must be written `\,` (or `[,]` / `\x2c`).
  */
-function splitPatternList(raw: string): { entries: string[]; ambiguousClasses: string[] } {
+function splitPatternList(raw: string): {
+  entries: string[];
+  ambiguousClasses: string[];
+  ambiguousBraces: BraceSpan[];
+  unclosedBraces: BraceSpan[];
+  alternationBraces: BraceSpan[];
+  backreferenceBraces: BraceSpan[];
+} {
   const entries: string[] = [];
   const ambiguousClasses: string[] = [];
+  const ambiguousBraces: BraceSpan[] = [];
+  const unclosedBraces: BraceSpan[] = [];
+  const alternationBraces: BraceSpan[] = [];
+  /** Index of the last `$` read as an end anchor (unescaped, outside a class), or -1. */
+  let lastAnchorDollar = -1;
+  /** Index of the open escaped `\{` (or `[{]` / `[\{]` class) outside a class, or -1; the index
+   *  just past that opener; whether that opener is the top-level escape `\{` (not a class); and
+   *  whether a delimiter followed it. */
+  let braceStart = -1;
+  let braceBodyStart = -1;
+  let braceOpenerEscaped = false;
+  let braceHasComma = false;
+  /** A literal bare `{` (not a counted quantifier) is open in the current entry. */
+  let bareBraceOpen = false;
+  /** The span from the open brace to `end`; `closerEscaped` when a top-level `\}` closes it. */
+  const braceSpan = (end: number | undefined, closerEscaped: boolean): BraceSpan => ({
+    text: raw.slice(braceStart, end),
+    start: braceStart,
+    end: end ?? raw.length,
+    literal: !braceOpenerEscaped && !closerEscaped,
+    openerEscaped: braceOpenerEscaped,
+  });
+  const closeBrace = (end: number, closerEscaped: boolean) => {
+    if (braceStart >= 0 && braceHasComma) ambiguousBraces.push(braceSpan(end, closerEscaped));
+    braceStart = -1;
+    braceHasComma = false;
+  };
   /** Every index at which a real top-level entry was cut. */
   const topLevelCommas: number[] = [];
   /** Classes that closed: span in the raw string, whether the forward scan's content
@@ -209,11 +437,29 @@ function splitPatternList(raw: string): { entries: string[]; ambiguousClasses: s
   for (let i = 0; i < raw.length; i++) {
     const c = raw[i];
     if (c === "\\") {
+      // Inside a class an escaped brace is just a member, so only top-level ones are tracked.
+      if (!inClass && raw[i + 1] === "{" && braceStart < 0) {
+        braceStart = i;
+        braceBodyStart = i + 2;
+        braceOpenerEscaped = true;
+      } else if (!inClass && raw[i + 1] === "}") closeBrace(i + 2, true);
       i++;
     } else if (inClass) {
       if (c === "]") {
         inClass = false;
         classSpans.push({ start: classStart, end: i, heuristic: classIsAmbiguous, hasComma: classHasComma });
+        // A class that is only a literal brace is the same trap as `\{` / `\}`: `^echo [\{],2\}$`
+        // split into `^echo [\{]` plus a live `2\}$`.
+        const content = raw.slice(classStart + 1, i);
+        if (CLASS_OPEN_BRACE.test(content)) {
+          if (braceStart < 0) {
+            braceStart = classStart;
+            braceBodyStart = i + 1;
+            braceOpenerEscaped = false;
+          }
+        } else if (CLASS_CLOSE_BRACE.test(content)) {
+          closeBrace(i + 1, false);
+        }
       } else {
         if (classHasComma ? PATTERN_TEXT_AFTER_CLASS_COMMA.test(c) : c === "," && classHasBracket) {
           classIsAmbiguous = true;
@@ -228,16 +474,58 @@ function splitPatternList(raw: string): { entries: string[]; ambiguousClasses: s
       classHasBracket = false;
       classIsAmbiguous = false;
     } else if (c === "{") {
-      QUANTIFIER_WITH_COMMA.lastIndex = i;
-      const quantifier = QUANTIFIER_WITH_COMMA.exec(raw);
+      COUNTED_QUANTIFIER.lastIndex = i;
+      const quantifier = COUNTED_QUANTIFIER.exec(raw);
       if (quantifier) i += quantifier[0].length - 1;
+      else bareBraceOpen = true;
+    } else if (c === "}") {
+      // `\{1,2}` is the same literal-brace reading with a bare closer, unless this `}` closes
+      // a literal bare `{` of its own entry.
+      if (bareBraceOpen) bareBraceOpen = false;
+      else closeBrace(i + 1, false);
+    } else if (c === "$") {
+      lastAnchorDollar = i;
     } else if (c === ",") {
+      bareBraceOpen = false;
+      ANCHORED_ENTRY_AFTER_COMMA.lastIndex = i;
+      if (ANCHORED_ENTRY_AFTER_COMMA.test(raw) || lastAnchorDollar === i - 1) {
+        if (braceStart >= 0) {
+          const closer = alternationBeforeBraceClose(raw, i + 1);
+          if (closer) alternationBraces.push(braceSpan(closer.end, closer.escaped));
+          // A `|` BEFORE the comma, inside the open brace, is just as live, and needs no closer:
+          // split, `^x\{a|$` matches every command through its `$` branch; read whole, the
+          // `$,^b\}$` branch is dead and only `x{a...` matches.
+          else if (hasUnnestedAlternation(raw, braceBodyStart, i)) alternationBraces.push(braceSpan(i, false));
+        }
+        // The escaped brace stays in the entry before this comma; nothing later can close it.
+        if (braceStart >= 0 && braceHasComma) unclosedBraces.push(braceSpan(i, false));
+        braceStart = -1;
+        braceHasComma = false;
+      } else {
+        braceHasComma ||= braceStart >= 0;
+      }
       topLevelCommas.push(i);
       entries.push(raw.slice(start, i));
       start = i + 1;
     }
   }
   entries.push(raw.slice(start));
+  if (braceStart >= 0 && braceHasComma) unclosedBraces.push(braceSpan(undefined, false));
+  // A split renumbers capture groups and turns a forward reference into an octal escape, so a
+  // backreference ANYWHERE in the one-entry reading of a brace span -- from the delimiter before
+  // the opener to the one after its end, not only between the braces (`\2x\{(c),\}(b)\1`) -- can
+  // make the split deny less than that reading. Flagged; the caller refuses it under a blacklist.
+  const backreferenceBraces: BraceSpan[] = [];
+  const seen = new Set<string>();
+  for (const span of [...ambiguousBraces, ...unclosedBraces, ...alternationBraces]) {
+    const key = `${span.start}:${span.end}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const before = topLevelCommas.filter((p) => p < span.start);
+    const entryStart = before.length > 0 ? (before[before.length - 1] as number) + 1 : 0;
+    const entryEnd = topLevelCommas.find((p) => p >= span.end) ?? raw.length;
+    if (hasBackreference(raw.slice(entryStart, entryEnd))) backreferenceBraces.push(span);
+  }
   for (const span of classSpans) {
     // A class with no unescaped comma in it cannot have swallowed a delimiter.
     if (!span.hasComma) continue;
@@ -246,8 +534,17 @@ function splitPatternList(raw: string): { entries: string[]; ambiguousClasses: s
       ambiguousClasses.push(raw.slice(span.start, span.end + 1));
     }
   }
-  return { entries, ambiguousClasses };
+  return { entries, ambiguousClasses, ambiguousBraces, unclosedBraces, alternationBraces, backreferenceBraces };
 }
+
+/** "escaped" when a top-level `\{` / `\}` is one end of the span, else "literal" (`[{]`, `[}]`, `}`). */
+function braceKind(span: BraceSpan): string {
+  return span.literal ? "literal" : "escaped";
+}
+
+/** Extra advice for a class-form brace span, whose comma is as likely a separator as literal. */
+const CLASS_BRACE_SEPARATE_ADVICE =
+  "if the entries are separate, put the closing-brace entry first or merge them into one class such as [{}]";
 
 /**
  * Compile one env var's comma-separated pattern list.
@@ -266,7 +563,8 @@ function parsePatterns(raw: string | undefined, envVarName: string): RegExp[] {
   if (!raw) return [];
   const patterns: RegExp[] = [];
   const malformed: string[] = [];
-  const { entries, ambiguousClasses } = splitPatternList(raw);
+  const { entries, ambiguousClasses, ambiguousBraces, unclosedBraces, alternationBraces, backreferenceBraces } =
+    splitPatternList(raw);
   for (const p of entries) {
     // Trim LEADING whitespace only -- handles the "^ls, ^df" comma-then-space style
     // without silently stripping a significant trailing space. Patterns like "^rm "
@@ -286,6 +584,47 @@ function parsePatterns(raw: string | undefined, envVarName: string): RegExp[] {
       `"${cls}" (ambiguous character class: its comma may be separating entries after a "[" that was never closed.` +
         ' If that "[" is a typo, close it or escape it as \\[. If the comma is meant literally, write it as \\,)',
     );
+  }
+  // Whitelist only, every brace span: there the split's live tail ALLOWS more than was meant.
+  // Under a blacklist each half of the split is a deny of its own, so the split denies at least
+  // what the one-entry reading would -- except across a backreference, which is refused below --
+  // while refusing would block every command (`[{],[}]`, a "deny any brace" list, worked before
+  // brace tracking). `a\{1,2` is pinned as accepted there (tools-hardening.test.ts). There is no
+  // warning channel here, so the split is accepted silently.
+  if (envVarName === "SSH_MCP_COMMAND_WHITELIST") {
+    for (const braces of ambiguousBraces) {
+      malformed.push(
+        `"${braces.text}" (ambiguous ${braceKind(braces)} braces: the comma between them separates entries, so this` +
+          " is split into two patterns rather than one literal-brace pattern. If the comma is meant literally," +
+          ` write it as \\,${braces.openerEscaped ? "" : `; ${CLASS_BRACE_SEPARATE_ADVICE}`})`,
+      );
+    }
+    for (const brace of unclosedBraces) {
+      malformed.push(
+        `"${brace.text}" (unclosed ${braceKind(brace)} brace: the comma after it separates entries, so the text after` +
+          " the comma is a whitelist pattern of its own. If the comma is meant literally, write it as \\,;" +
+          " if the next entry is separate, anchor it with ^)",
+      );
+    }
+    for (const braces of alternationBraces) {
+      malformed.push(
+        `"${braces.text}" (ambiguous ${braceKind(braces)} braces: the comma between them is split as a delimiter, but` +
+          ' read as one pattern a "|" branch could still match, so the two readings allow different commands.' +
+          " If the comma is meant literally, write it as \\,; if the entries are separate, close the" +
+          ` ${braceKind(braces)} brace before the comma)`,
+      );
+    }
+  } else {
+    // Blacklist: a split renumbers capture groups, so `\{\2(a),(b)\1\}` -- one pattern denying
+    // `{a,ba}` -- splits into two halves that both miss it. (A whitelist refuses every such span.)
+    for (const braces of backreferenceBraces) {
+      malformed.push(
+        `"${braces.text}" (${braceKind(braces)} braces with a backreference: the comma here is split as a` +
+          " delimiter, which renumbers the capture groups that \\1-\\9 / \\k<name> refer to, so the split" +
+          " patterns can miss a command the one-pattern reading denies. If the comma is meant literally," +
+          " write it as \\,; if the entries are separate, close the brace before the comma)",
+      );
+    }
   }
 
   // Every path out of a var the operator SET must be one of: usable patterns, or a
@@ -350,11 +689,23 @@ function checkWhitelistedShape(command: string, context: PolicyContext): void {
 
   const control = SHELL_CONTROL_SYNTAX.exec(command);
   if (control) {
+    // Name an invisible character by its code point. JSON escapes the C0 controls but would put
+    // NEL and U+2028/9 into the message raw, so those are shown by code point alone.
+    const found = control[0];
+    const code = found.charCodeAt(0);
+    const codePoint = `U+${code.toString(16).toUpperCase().padStart(4, "0")}`;
+    const shown =
+      found.length !== 1 || (code >= 0x20 && code <= 0x7e)
+        ? JSON.stringify(found)
+        : code < 0x20
+          ? `${JSON.stringify(found)}, ${codePoint}`
+          : codePoint;
     throw new Error(
       "Command blocked: SSH_MCP_COMMAND_WHITELIST is active and the command contains shell control syntax" +
-        ` (${JSON.stringify(control[0])}), which can run something the matched pattern never names. Quoting does` +
+        ` (${shown}), which can run something the matched pattern never names. Quoting does` +
         " not exempt it, because the remote shell's quoting rules are not known here. Run one plain command" +
-        " without ; & | ` $( ${ $[ @{ ( ) < > or a line break, and split a pipeline into separate calls." +
+        " without ; & | ` $( ${ $[ @{ ( ) < > or a line break (CR, LF, VT, FF, NEL, U+2028, U+2029)," +
+        " and split a pipeline into separate calls." +
         ` ${optOut}`,
     );
   }
@@ -422,8 +773,24 @@ export function enforcePolicy(command: string, context: PolicyContext = {}): voi
     if (!allowShellSyntax) checkWhitelistedShape(command, context);
   }
 
+  // A blacklist is tested against the command as given AND against the shapes a shell would also
+  // run it as: with leading blanks stripped (`  rm -rf /x` runs `rm`), and each line on its own,
+  // left-trimmed, since a line break (LINE_BREAK) ends one command and starts the next
+  // (`ls\nrm -rf /x`). Otherwise a `^`-anchored deny such as `^rm ` is evaded by indenting.
+  // Only a blacklist: a whitelist must match the command as given, and its shell-syntax check
+  // already refuses any line break. Testing extra strings can only deny more. An empty trimmed
+  // copy is skipped, as an empty line is: an all-blank command is tested only as given.
+  const candidates = new Set([command]);
+  const leftTrimmed = command.replace(LEADING_BLANKS, "");
+  if (leftTrimmed) candidates.add(leftTrimmed);
+  if (LINE_BREAK.test(command)) {
+    for (const line of command.split(LINE_BREAK)) {
+      const trimmed = line.replace(LEADING_BLANKS, "");
+      if (trimmed) candidates.add(trimmed);
+    }
+  }
   for (const pattern of blacklist) {
-    if (pattern.test(command)) {
+    if ([...candidates].some((candidate) => pattern.test(candidate))) {
       throw new Error(`Command blocked by SSH_MCP_COMMAND_BLACKLIST: pattern "${pattern.source}"`);
     }
   }
