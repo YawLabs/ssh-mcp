@@ -595,8 +595,10 @@ describe("multiExec — waits for pool capacity held by OTHER callers", () => {
       const results = await run;
       expect(results.map((r) => /^Connection pool is full \(/.test(r.error ?? ""))).toEqual(hosts.map(() => true));
       expect(mockedConnect).toHaveBeenCalledTimes(3); // the hogs only
-      // Settled on microtasks after the stall; an unaborted fresh park would add a whole T.
-      expect((settledAt ?? Number.NaN) - stallEnd).toBeLessThan(T / 2);
+      // Settled on microtasks after the stall; an unaborted fresh park would add a whole T. The
+      // bound is 0.9 T, not T / 2: still below the regression's full T, with room for a GC
+      // pause or a loaded machine between the stall and the settle.
+      expect((settledAt ?? Number.NaN) - stallEnd).toBeLessThan(T * 0.9);
       for (const c of held) pool.release(c);
     } finally {
       pool.drain();

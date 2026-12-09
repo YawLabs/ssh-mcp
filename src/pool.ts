@@ -61,6 +61,12 @@ interface PoolEntry {
    * dead client.
    */
   dependents: Set<PoolEntry>;
+  /**
+   * Set once this entry has carried a ProxyJump target. Kept after its last target closes: an
+   * idle bastion is the entry a routed admission is most likely about to REUSE, so
+   * findEvictable() passes it over for such an admission while another idle entry is there.
+   */
+  servedAsHop: boolean;
 }
 
 export interface PoolOptions {
@@ -545,11 +551,15 @@ export class ConnectionPool {
         // factory's `entries.set` and its `finally` `pending.delete` run in one
         // synchronous segment, and a failed dial runs only the delete, freeing its slot.
         if (this.entries.size + this.pending.size >= this.maxPoolSize) {
-          const victim = this.findEvictable();
+          // The route this dial will take is not known here (connectWithProxy resolves its
+          // hops), so a routed target only steers AWAY from idle bastions: ending the one it
+          // is about to reuse made its hop acquire redial it and evict a second entry.
+          const victim = this.findEvictable(Boolean(resolved.proxyJump));
           if (!victim) {
             throw poolFullFor(this.maxPoolSize, [key]);
           }
           if (victim.idleTimer) clearTimeout(victim.idleTimer);
+          victim.idleTimer = null;
           endQuietly(victim.client);
           this.entries.delete(victim.key);
           // No notifyCapacity() on eviction: this acquire takes the freed slot in the same
@@ -637,6 +647,7 @@ export class ConnectionPool {
           return err;
         });
         via = acquired.entry;
+        acquired.entry.servedAsHop = true;
         return acquired.entry.client;
       },
       release: (client) => this.release(client),
@@ -663,6 +674,7 @@ export class ConnectionPool {
         claimed: false,
         dead: false,
         dependents: new Set(),
+        servedAsHop: false,
       };
       const markDead = () => this.markDead(entry);
       client.on("close", markDead);
@@ -735,11 +747,14 @@ export class ConnectionPool {
           // documented as always safe, so the double call must be a no-op for timers.
           if (entry.idleTimer) clearTimeout(entry.idleTimer);
           entry.idleTimer = setTimeout(() => {
-            try {
-              entry.client.end();
-            } catch {
-              // already closed
-            }
+            entry.idleTimer = null;
+            // Only while the key still maps to THIS entry. Every path that unmaps an entry
+            // clears its timer first, but should one ever miss, an unguarded delete would
+            // unmap whatever now holds the key -- a fresh connection redialed under it. The
+            // path that unmapped this entry owns its client: eviction and drain ended it,
+            // markDead saw it die, and retire() leaves it to its remaining holders.
+            if (this.entries.get(entry.key) !== entry) return;
+            endQuietly(entry.client);
             this.entries.delete(entry.key);
             // Redundant under today's admission rule -- the entry was already evictable, so
             // the notify below (and waitForCapacity's re-check) covered anyone who could be
@@ -764,11 +779,7 @@ export class ConnectionPool {
     // NOTE: The client was never pooled (or already evicted via markDead).
     // Close it directly so callers of `pool.release(client)` can treat release
     // as always safe, regardless of whether the entry is still tracked.
-    try {
-      client.end();
-    } catch {
-      // already closed
-    }
+    endQuietly(client);
   }
 
   /**
@@ -849,21 +860,12 @@ export class ConnectionPool {
     for (const entry of this.entries.values()) {
       if (entry.idleTimer) {
         clearTimeout(entry.idleTimer);
+        entry.idleTimer = null;
       }
-      try {
-        entry.client.end();
-      } catch {
-        // already closed
-      }
+      endQuietly(entry.client);
     }
     this.entries.clear();
-    for (const client of this.retired.keys()) {
-      try {
-        client.end();
-      } catch {
-        // already closed
-      }
-    }
+    for (const client of this.retired.keys()) endQuietly(client);
     this.retired.clear();
     this.pending.clear();
     // Parked callers must not sit out their timeout against a pool that will never free a
@@ -970,12 +972,22 @@ export class ConnectionPool {
 
   // The eviction rule: the first entry (insertion order) that isEvictable() accepts. Both
   // acquireEntry()'s eviction and freeSlots() use that one predicate, so a capacity wait's
-  // re-check can never disagree with what an acquire would actually evict.
-  private findEvictable(): PoolEntry | undefined {
+  // re-check can never disagree with what an acquire would actually evict -- the preference
+  // below changes WHICH evictable entry goes, never whether one can.
+  //
+  // `sparePastHops`, for an admission routed through ProxyJump: take the first evictable
+  // entry that has never carried a target, and an idle bastion only when nothing else is
+  // evictable. The route is resolved later, inside the dial, so this cannot know which
+  // bastion the target needs; an idle entry that served as a hop is the likeliest one, and
+  // evicting it is what made the hop acquire redial it and evict a second entry.
+  private findEvictable(sparePastHops = false): PoolEntry | undefined {
+    let pastHop: PoolEntry | undefined;
     for (const e of this.entries.values()) {
-      if (isEvictable(e)) return e;
+      if (!isEvictable(e)) continue;
+      if (!sparePastHops || !e.servedAsHop) return e;
+      pastHop ??= e;
     }
-    return undefined;
+    return pastHop;
   }
 
   // acquireEntry()'s admission test as a count: how many new keys fit right now, free room

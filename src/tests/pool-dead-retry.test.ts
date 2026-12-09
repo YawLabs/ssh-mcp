@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { Client, type Connection, Server, utils } from "ssh2";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { ed25519KeyPair } from "./helpers/keys.js";
 
 // Dead-connection retry in ConnectionPool.withConnection. Only connectWithProxy is mocked:
 // resolveConfig, exec(), the SFTP helpers and enhanceSshError run for real, so the
@@ -122,7 +123,7 @@ interface RealErrors {
   execRefused: Error;
 }
 
-const HOST_KEY = utils.generateKeyPairSync("ed25519").private;
+const HOST_KEY = ed25519KeyPair().private;
 
 interface RefusingServer {
   port: number;
@@ -495,6 +496,10 @@ describe("withConnection: dead pooled connection retry", () => {
     );
     expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
     expect(stale.commands.slice(1).sort()).toEqual(["c1", "c2", "c3"]);
+    // One redial, not three: the warm dial plus the shared retry dial. mockResolvedValue
+    // hands every dial the SAME client, so the statuses above would hold for three dials too.
+    expect(mockedConnect).toHaveBeenCalledTimes(2);
+    expect(pool.connectCount).toBe(2);
   });
 
   it("a concurrent caller's earlier op does not count against another caller, and vice versa", async () => {

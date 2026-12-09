@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { find, serviceStatus, shellQuote, tail } from "../ops.js";
+import { find, serviceStatus, shellQuote, shellQuoteAnyShell, tail } from "../ops.js";
 import { type FakeExecScript, fakeExecClient } from "./helpers/fake-exec-client.js";
 
 // Captures the command string passed to client.exec so tests can assert on it.
@@ -106,6 +106,29 @@ describe("find error surfacing", () => {
     const results = await find(client, { path: "/empty" });
     expect(results).toEqual([]);
   });
+
+  it("returns an empty list, not the rc noise, when find exits 0 with nothing found", async () => {
+    // A remote .bashrc running stty on a non-tty writes to stderr on every exec. With no
+    // match, that line used to be thrown as find's error: the exit code was never read.
+    const client = fakeClient({ stderr: "stty: 'standard input': Inappropriate ioctl for device", code: 0 });
+    expect(await find(client, { path: "/empty" })).toEqual([]);
+  });
+
+  it("names the exit status when find fails with no output and no stderr", async () => {
+    const client = fakeClient({ code: null, signal: "KILL" });
+    await expect(find(client, { path: "/x" })).rejects.toThrow("find was killed by signal KILL");
+  });
+
+  it("treats exec's no-exit-status sentinel (-1, no signal) as a failure, not an empty result", async () => {
+    // exec() reports a channel that closed with neither an exit status nor a signal as
+    // code -1 (src/ssh.ts). The command never reported success, so an empty stdout there is
+    // not evidence of "no matches": find and tail surface it instead of returning [] / "".
+    await expect(find(fakeClient({ code: -1 }), { path: "/x" })).rejects.toThrow("find exited with status -1");
+    await expect(tail(fakeClient({ code: -1 }), "/var/log/x")).rejects.toThrow("tail exited with status -1");
+    await expect(tail(fakeClient({ code: -1 }), "/var/log/x", 100, "err")).rejects.toThrow(
+      "tail | grep exited with status -1",
+    );
+  });
 });
 
 describe("tail error surfacing", () => {
@@ -143,6 +166,30 @@ describe("tail error surfacing", () => {
     });
     const out = await tail(client, "/var/log/app.log", 100, "line");
     expect(out).toBe("line1\nline2\n");
+  });
+
+  it("returns empty output, not the rc noise, for an empty file (tail exits 0)", async () => {
+    const client = fakeClient({ stderr: "stty: 'standard input': Inappropriate ioctl for device", code: 0 });
+    expect(await tail(client, "/var/log/empty.log")).toBe("");
+  });
+
+  it("returns empty output, not the rc noise, when grep matches nothing (grep exits 1)", async () => {
+    const client = fakeClient({ stderr: "stty: 'standard input': Inappropriate ioctl for device", code: 1 });
+    expect(await tail(client, "/var/log/app.log", 100, "nomatch")).toBe("");
+  });
+
+  it("still throws tail's own failure behind rc noise when grep is set (grep exits 1 on empty input)", async () => {
+    const client = fakeClient({
+      stderr:
+        "stty: 'standard input': Inappropriate ioctl for device\ntail: cannot open '/nope' for reading: No such file or directory",
+      code: 1,
+    });
+    await expect(tail(client, "/nope", 100, "x")).rejects.toThrow("tail: cannot open '/nope'");
+  });
+
+  it("throws grep's own error (exit 2), e.g. a bad pattern", async () => {
+    const client = fakeClient({ stderr: "grep: Unmatched [, [^, [:, [., or [=", code: 2 });
+    await expect(tail(client, "/var/log/app.log", 100, "[")).rejects.toThrow("grep: Unmatched");
   });
 
   it("still throws when stdout is only whitespace and stderr is set", async () => {
@@ -200,7 +247,7 @@ describe("serviceStatus unknown vs inactive", () => {
       code: 0,
     });
     const status = await serviceStatus(cap.client, "nginx");
-    expect(cap.lastCommand()).toBe("LC_ALL=C systemctl status -- 'nginx' 2>&1");
+    expect(cap.lastCommand()).toBe("env LC_ALL=C systemctl status -- 'nginx'");
     expect(status.active).toBe(true);
   });
 
@@ -220,11 +267,43 @@ describe("serviceStatus unknown vs inactive", () => {
       code: 0,
     });
     const status = await serviceStatus(cap.client, "nginx");
-    expect(cap.lastCommand()).toMatch(/^LC_ALL=C /);
+    expect(cap.lastCommand()).toMatch(/^env LC_ALL=C /);
     expect(status.active).toBe(false);
     expect(status.unknown).toBe(false);
     expect(status.status).toBe("actif (demarre)");
     expect(status.description).toBe("Serveur web");
+  });
+
+  it("works under a csh/tcsh login shell: `env` prefix, no `2>&1`, stderr folded in by the caller", async () => {
+    // csh rejects a bare `VAR=value cmd` ("LC_ALL=C: Command not found.") and reads `2>&1`
+    // as an argument `2` plus `>&1`, writing both streams to a file named 1. `env` works in
+    // every shell, and exec() returns stderr on its own, so no redirection is needed.
+    const cap = capturingClient({
+      stdout: "",
+      stderr: "Unit nope.service could not be found.\n",
+      code: 4,
+    });
+    const status = await serviceStatus(cap.client, "nope");
+    const cmd = cap.lastCommand() ?? "";
+    expect(cmd).not.toMatch(/2>&1|^LC_ALL=/);
+    expect(cmd.startsWith("env LC_ALL=C ")).toBe(true);
+    expect(status.unknown).toBe(true);
+    expect(status.raw).toContain("Unit nope.service could not be found.");
+  });
+
+  it("parses the status header when rc noise arrives on stderr", async () => {
+    const cap = capturingClient({
+      stdout: [
+        "* a.service - A",
+        "     Active: active (running) since Mon 2025-01-01 12:00:00 UTC; 1h ago",
+        "   Main PID: 7 (a)",
+      ].join("\n"),
+      stderr: "stty: 'standard input': Inappropriate ioctl for device\n",
+      code: 0,
+    });
+    const status = await serviceStatus(cap.client, "a");
+    expect(status).toMatchObject({ active: true, status: "active (running)", description: "A", pid: 7 });
+    expect(status.raw).toContain("stty:");
   });
 
   it("marks unknown=false for an active service", async () => {
@@ -266,6 +345,73 @@ describe("shellQuote (exported helper used by env-prefix + path injection guards
   it("handles values with newlines and tabs literally", () => {
     expect(shellQuote("line1\nline2")).toBe("'line1\nline2'");
     expect(shellQuote("a\tb")).toBe("'a\tb'");
+  });
+
+  it("leaves a backslash inside the quotes: documented policy patterns match this exact shape", () => {
+    // tools.ts builds ssh_exec's `KEY='value'` env prefix with shellQuote, and README's
+    // blacklist entry `^([A-Za-z_][A-Za-z0-9_]*='(?:[^']|'\\'')*' )*rm( |$)` skips such
+    // prefixes to find the verb. Escaping `\` here as well would make `X='a'\\'b' rm -rf /`
+    // slip past that entry, so the env-prefix quoter keeps its POSIX-only form.
+    expect(shellQuote("a\\b")).toBe("'a\\b'");
+    const readmeBlacklist = /^([A-Za-z_][A-Za-z0-9_]*='(?:[^']|'\\'')*' )*rm( |$)/;
+    expect(readmeBlacklist.test(`X=${shellQuote("a\\b'c")} rm -rf /`)).toBe(true);
+  });
+});
+
+describe("shellQuoteAnyShell (find / tail / service-status operands)", () => {
+  // The remote login shell need not be POSIX. fish reads `\'` and `\\` as escapes INSIDE
+  // single quotes, so a backslash inside the quotes let a value end the string early: grep
+  // `x\' ; echo INJECTED #` became `'x\'\'' ; echo INJECTED #'`, one literal to sh but
+  // `x''` and then a second command to fish. A backslash now leaves the quotes too
+  // (`'\\'`), and an unquoted `\\` is one backslash in sh, fish and csh alike.
+  //
+  // Reads ONE shell word from `s` the way the named shell does (single quotes, and a
+  // backslash outside them: shellQuote emits nothing else), returning the word and whatever
+  // followed it.
+  function readWord(s: string, shell: "posix" | "fish"): { word: string; rest: string } {
+    let word = "";
+    let inQuote = false;
+    let i = 0;
+    for (; i < s.length; i++) {
+      const c = s[i];
+      if (inQuote) {
+        if (c === "'") inQuote = false;
+        else if (shell === "fish" && c === "\\" && (s[i + 1] === "'" || s[i + 1] === "\\")) word += s[++i];
+        else word += c;
+      } else if (c === "'") inQuote = true;
+      else if (c === "\\") word += s[++i] ?? "";
+      else if (c === " " || c === ";" || c === "\t" || c === "\n") break;
+      else word += c;
+    }
+    if (inQuote) throw new Error(`unterminated quote in ${s}`);
+    return { word, rest: s.slice(i) };
+  }
+
+  it.each(["x\\' ; echo INJECTED #", "foo\\", "a\\b'c\\", "\\\\'\\\\", "'", "''", "\\", "it's", "plain", ""])(
+    "%j reaches sh AND fish as one word, unchanged",
+    (value) => {
+      const quoted = shellQuoteAnyShell(value);
+      expect(readWord(quoted, "posix")).toEqual({ word: value, rest: "" });
+      expect(readWord(quoted, "fish")).toEqual({ word: value, rest: "" });
+    },
+  );
+
+  it("turns a backslash into close-quote, escaped backslash, reopen; otherwise matches shellQuote", () => {
+    expect(shellQuoteAnyShell("a\\b")).toBe("'a'\\\\'b'");
+    for (const v of ["plain", "it's", "; rm -rf /", "$(id)", "a\nb", ""])
+      expect(shellQuoteAnyShell(v)).toBe(shellQuote(v));
+  });
+
+  it("is what ssh_tail's grep value, ssh_find's name and ssh_service_status's unit go through", async () => {
+    const payload = "x\\' ; echo INJECTED #";
+    const cap = capturingClient({ stdout: "hit\n", code: 0 });
+    await tail(cap.client, "/var/log/app.log", 10, payload);
+    expect(cap.lastCommand()).toBe(`tail -n 10 -- '/var/log/app.log' | grep -i -e ${shellQuoteAnyShell(payload)}`);
+    await find(cap.client, { path: "/srv\\", name: payload });
+    expect(cap.lastCommand()).toBe(`find ${shellQuoteAnyShell("/srv\\")} -name ${shellQuoteAnyShell(payload)}`);
+    await serviceStatus(cap.client, payload);
+    expect(cap.lastCommand()).toBe(`env LC_ALL=C systemctl status -- ${shellQuoteAnyShell(payload)}`);
+    for (const cmd of cap.commands) expect(cmd).not.toContain("\\'\\''");
   });
 });
 
@@ -347,21 +493,25 @@ describe("argument flag-injection hardening", () => {
 // ---------------------------------------------------------------------------
 
 describe("find — size predicates reach the command string", () => {
-  it("emits `-size +N` for minsize (files BIGGER than N)", async () => {
+  // Both bounds are INCLUSIVE and compared in exact bytes (`c`). The raw `-size -10M` form
+  // let find round each file up to whole MiB first, so `maxsize: "1M"` matched only empty
+  // files and `-10M` stopped at 9 MiB (measured, GNU findutils 4.11.0). `c` is the one unit
+  // GNU and BSD find read identically, so w and b now work on a BSD remote too.
+  it("emits `-size +<bytes-1>c` for minsize (files of AT LEAST N)", async () => {
     // The disk-pressure call operators actually make. `+` and `-` are opposite
     // predicates to find, and swapping them returns the exact complement of the
     // intended set with no error anywhere -- nothing downstream can notice.
     const cap = capturingClient({ stdout: "/var/log/huge.log\n/var/log/old.gz\n", code: 0 });
     const results = await find(cap.client, { path: "/var/log", minsize: "100M" });
 
-    expect(cap.lastCommand()).toBe("find '/var/log' -size '+100M'");
+    expect(cap.lastCommand()).toBe("find '/var/log' -size '+104857599c'");
     expect(results).toEqual(["/var/log/huge.log", "/var/log/old.gz"]);
   });
 
-  it("emits `-size -N` for maxsize (files SMALLER than N)", async () => {
+  it("emits `-size -<bytes+1>c` for maxsize (files of AT MOST N)", async () => {
     const cap = capturingClient({ stdout: "", code: 0 });
     await find(cap.client, { path: "/tmp", maxsize: "10M" });
-    expect(cap.lastCommand()).toBe("find '/tmp' -size '-10M'");
+    expect(cap.lastCommand()).toBe("find '/tmp' -size '-10485761c'");
   });
 
   it("emits both bounds, minsize first, in fixed order with the other predicates", async () => {
@@ -376,20 +526,32 @@ describe("find — size predicates reach the command string", () => {
       newer: "/etc/passwd",
     });
     expect(cap.lastCommand()).toBe(
-      "find '/srv' -maxdepth '3' -type 'f' -name '*.log' -size '+1M' -size '-500M' -newer '/etc/passwd'",
+      "find '/srv' -maxdepth '3' -type 'f' -name '*.log' -size '+1048575c' -size '-524288001c' -newer '/etc/passwd'",
     );
   });
 
-  it("passes the unit-suffixed and bare-number forms through unchanged", async () => {
-    for (const [size, expected] of [
-      ["512c", "find '/data' -size '+512c'"],
-      ["1024", "find '/data' -size '+1024'"],
-      ["5G", "find '/data' -size '+5G'"],
-    ] as const) {
-      const cap = capturingClient({ stdout: "", code: 0 });
-      await find(cap.client, { path: "/data", minsize: size });
-      expect(cap.lastCommand()).toBe(expected);
-    }
+  it.each([
+    ["512c", "+511c"],
+    ["1024", "+524287c"], // no unit = 512-byte blocks
+    ["2b", "+1023c"],
+    ["4w", "+7c"], // 2-byte words
+    ["3k", "+3071c"],
+    ["5G", "+5368709119c"],
+    ["1c", "+0c"],
+    // Past 2^53: exact, not a float rounded to the nearest representable byte count.
+    ["9007199254740993c", "+9007199254740992c"],
+  ])("converts minsize %s to exact bytes (%s)", async (size, predicate) => {
+    const cap = capturingClient({ stdout: "", code: 0 });
+    await find(cap.client, { path: "/data", minsize: size });
+    expect(cap.lastCommand()).toBe(`find '/data' -size '${predicate}'`);
+  });
+
+  it("a zero minsize is no bound at all; a zero maxsize matches empty files only", async () => {
+    const cap = capturingClient({ stdout: "", code: 0 });
+    await find(cap.client, { path: "/data", minsize: "0M" });
+    expect(cap.lastCommand()).toBe("find '/data'");
+    await find(cap.client, { path: "/data", maxsize: "0" });
+    expect(cap.lastCommand()).toBe("find '/data' -size '-1c'");
   });
 });
 
@@ -418,7 +580,7 @@ describe("serviceStatus — crashed and masked units", () => {
 
     const status = await serviceStatus(cap.client, "myapp");
 
-    expect(cap.lastCommand()).toBe("LC_ALL=C systemctl status -- 'myapp' 2>&1");
+    expect(cap.lastCommand()).toBe("env LC_ALL=C systemctl status -- 'myapp'");
     expect(status.unknown).toBe(false); // systemctl DID answer
     expect(status.active).toBe(false);
     expect(status.status).toBe("failed (Result: exit-code)");
@@ -639,8 +801,9 @@ describe("serviceStatus — parsing edge cases", () => {
   });
 
   it("finds the header past login-shell rc noise and its blank line", async () => {
-    // A login shell's .bashrc (stty on a non-tty) writes before systemctl, and 2>&1 folds it
-    // into stdout. Taking the first blank-line block from offset 0 made the noise the header.
+    // A login shell's .bashrc (stty on a non-tty, or an echo) writes before systemctl, and
+    // serviceStatus puts stderr ahead of stdout in `raw`. Taking the first blank-line block
+    // from offset 0 made the noise the header.
     const cap = capturingClient({
       stdout: [
         "stty: 'standard input': Inappropriate ioctl for device",
