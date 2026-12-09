@@ -33,8 +33,9 @@ import { expandSshTokens, PROXY_COMMAND_TOKENS } from "../ssh-config.js";
 const SSH_G = vi.hoisted(() => ({}) as Record<string, string[]>);
 
 vi.mock("../diagnose.js", async (importOriginal) => {
+  const { withRunArgsAsync } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("../diagnose.js")>();
-  return {
+  return withRunArgsAsync({
     ...actual,
     runArgs: (cmd: string, args: string[]) => {
       if (cmd === "ssh" && args[0] === "-G") {
@@ -44,7 +45,7 @@ vi.mock("../diagnose.js", async (importOriginal) => {
       }
       return { stdout: "", ok: false };
     },
-  };
+  });
 });
 
 const HOST_KEY = utils.generateKeyPairSync("ed25519").private;
@@ -356,13 +357,13 @@ describe("ProxyCommand resolution", () => {
 });
 
 describe("ProxyCommand failure diagnostics", () => {
-  it("classifies a ProxyCommand failure as network and names the command, with no agent/key checks", () => {
+  it("classifies a ProxyCommand failure as network and names the command, with no agent/key checks", async () => {
     SSH_G.diag = ["hostname h.example", "user bob", "port 22", "proxycommand nc %h %p"];
     const resolved = resolveConfig({ host: "diag" });
     const err = new ProxyCommandError("ProxyCommand exited", { command: "nc h.example 22" });
     expect(err.code).toBe(PROXY_COMMAND_ERROR_CODE);
     expect(classifySshFailure(err, resolved)).toBe("network");
-    const text = formatDiagnostics("diag", undefined, { kind: "network", resolved });
+    const text = await formatDiagnostics("diag", undefined, { kind: "network", resolved });
     expect(text).toContain("ProxyCommand");
     expect(text).toContain("nc h.example 22");
     expect(text).not.toContain("SSH Agent");

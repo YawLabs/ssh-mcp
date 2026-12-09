@@ -20,13 +20,28 @@ import {
   checkSshConfig,
   checkSshKeys,
   type DiagnosticResult,
+  defaultKnownHostsFiles,
+  hostKeyAliasPinCommand,
   INVALID_SSH_HOST_SUGGESTION,
+  interpretKnownHostsLookup,
   isInternationalHostname,
   isStrictHostKeyMode,
   isValidHostname,
   isValidSshHost,
+  type KnownHostsFile,
+  type KnownHostsFiles,
   keyscanCommand,
+  knownHostsFileFlag,
+  knownHostsFileList,
+  knownHostsFileMayExist,
+  knownHostsFilesFromSshG,
+  knownHostsFilesFromSshGAsync,
+  knownHostsLookupArgs,
+  knownHostsSpellings,
   runArgs,
+  runArgsAsync,
+  type SshGTarget,
+  sshGArgs,
   WINDOWS_AGENT_PIPE,
 } from "./diagnose.js";
 import {
@@ -77,8 +92,10 @@ interface SshConfigResult {
   proxyUseFdpass?: boolean;
   /** The `identityagent` line, verbatim; absent when ssh_config has no IdentityAgent. */
   identityAgent?: string;
-  /** The `hostkeyalias` line, for the %k token. */
+  /** The `hostkeyalias` line, for the %k token and as THE known_hosts lookup name. */
   hostKeyAlias?: string;
+  /** The `userknownhostsfile` / `globalknownhostsfile` files the known_hosts lookups read. */
+  knownHostsFiles: KnownHostsFiles;
 }
 
 /** Why the hostVerifier turned a server's host key down. */
@@ -88,7 +105,13 @@ export type HostKeyRejectionReason =
   /** known_hosts has entries for this host, but none of the algorithm the server offered. */
   | "algorithm-not-in-known-hosts"
   /** known_hosts has an entry of the offered algorithm and the bytes differ. */
-  | "key-mismatch";
+  | "key-mismatch"
+  /**
+   * ssh_config sets a HostKeyAlias that cannot be looked up (knownHostsAliasName,
+   * diagnose.ts). Refused whatever the mode: OpenSSH would look the host up under it,
+   * and treating it as unknown would accept any key for a host that may be pinned.
+   */
+  | "host-key-alias-unusable";
 
 export interface HostKeyRejection {
   reason: HostKeyRejectionReason;
@@ -112,13 +135,14 @@ export interface ResolvedConfig {
    */
   hostKeyRejection?: { current: HostKeyRejection | null };
   /**
-   * Materializes `connectConfig.algorithms` (the host-key preference order).
-   * DELIBERATELY LAZY -- see the comment at its definition in `resolveConfig`.
-   * `connectWithProxy` calls it immediately before dialing; nothing else should,
-   * because nothing else can use the answer. Idempotent, and absent on a
-   * hand-built ResolvedConfig, so callers use `?.()`.
+   * Materializes `connectConfig.algorithms` (the host-key preference order); settles
+   * once it is set. DELIBERATELY LAZY -- see the comment at its definition in
+   * `resolveConfig`. `connectWithProxy` starts it at the top of a dial and awaits it
+   * right before the dial itself; nothing else should, because nothing else can use the
+   * answer. Idempotent (every call returns the same promise), and absent on a hand-built
+   * ResolvedConfig, so callers use `?.()`.
    */
-  applyHostKeyAlgorithms?: () => void;
+  applyHostKeyAlgorithms?: () => Promise<void>;
   /**
    * Which credentials `resolveConfig` chose, for the failure diagnostics only (the
    * dial reads `connectConfig`). `source` is the branch taken: an explicit
@@ -146,10 +170,17 @@ export interface ResolvedConfig {
    * the start of every dial; absent when the failure was the target's own.
    */
   failedJumpHop?: { host: string; label: string; resolved: ResolvedConfig };
+  /**
+   * Where the hostVerifier looks this host up: the known_hosts files and the HostKeyAlias
+   * (when set, the only name). The failure diagnostics' Known Hosts check reads it, so
+   * the check and the verifier consult the same files under the same name. Absent on a
+   * hand-built ResolvedConfig (the check then uses OpenSSH's default files).
+   */
+  knownHosts?: { files: KnownHostsFiles; hostKeyAlias?: string };
 }
 
-// `ssh -G <host>` is a synchronous subprocess spawn costing ~0.3-0.9s (worst on
-// Windows). resolveConfig() runs on EVERY pool acquire, including hits on an
+// `ssh -G <host>` is a subprocess spawn costing ~0.3-0.9s (worst on Windows; run
+// asynchronously by warmSshConfig, see below). resolveConfig() runs on EVERY pool acquire, including hits on an
 // already-warm pooled connection, so without this memo N concurrent acquires of
 // one host pay N spawns for an answer that cannot differ between them. A
 // SUCCESSFUL answer is cached for process lifetime: ssh_config is read at
@@ -159,7 +190,12 @@ export interface ResolvedConfig {
 // 10s timeout, a slow `Match exec`) drop that host's HostName / User / Port /
 // IdentityFile / ProxyJump until restart, while not caching it at all made a
 // DETERMINISTIC failure (e.g. a macOS-only `UseKeychain` line -> "Bad configuration
-// option", exit 255) pay a blocking spawn on every single acquire.
+// option", exit 255) pay a spawn on every single acquire.
+//
+// Keyed on host + the caller's user + port, not the host alone: the lookup passes those
+// as -l / -p (sshGArgs), and the answer depends on them -- `Match user deploy` hands
+// deploy its own IdentityFile / ProxyJump, and IdentityAgent's %r / %p expand with them.
+// A host-only key gave every user the answer computed for whoever asked first.
 const SSH_CONFIG_FAILURE_TTL_MS = 30_000;
 const sshConfigCache = new Map<string, SshConfigResult>();
 const sshConfigFailures = new Map<string, number>();
@@ -170,33 +206,167 @@ export function clearSshConfigCache(): void {
   sshConfigFailures.clear();
 }
 
-function resolveFromSshConfig(host: string): SshConfigResult | null {
-  const cached = sshConfigCache.get(host);
+// The argv is the key: it is exactly what the answer depends on, and sshGArgs drops a
+// login or port it would not pass, so such a call shares the plain lookup's entry.
+function sshConfigKey(host: string, target: SshGTarget): string {
+  return sshGArgs(host, target).join("\0");
+}
+
+/** The memoized answer for `key`: a result, null for a failure still inside its TTL, or undefined (ask). */
+function sshConfigMemo(key: string): SshConfigResult | null | undefined {
+  const cached = sshConfigCache.get(key);
   if (cached) return cached;
-  const failedAt = sshConfigFailures.get(host);
+  const failedAt = sshConfigFailures.get(key);
   if (failedAt !== undefined && Date.now() - failedAt < SSH_CONFIG_FAILURE_TTL_MS) return null;
-  const result = resolveFromSshConfigUncached(host);
+  return undefined;
+}
+
+function rememberSshConfig(key: string, result: SshConfigResult | null): void {
   if (result) {
-    sshConfigCache.set(host, result);
-    sshConfigFailures.delete(host);
+    sshConfigCache.set(key, result);
+    sshConfigFailures.delete(key);
   } else {
-    sshConfigFailures.set(host, Date.now());
+    sshConfigFailures.set(key, Date.now());
   }
+}
+
+// SYNC, and deliberately left so: resolveConfig() is synchronous and called from a dozen
+// places (the pool's admission path relies on resolving and admitting in one turn, and the
+// library exports it), so making it await would ripple through all of them. The spawn is
+// kept off the event loop instead by warmSshConfig(), which every dialing entry point --
+// connect() and the pool's acquires -- awaits first: by the time resolveConfig() runs, the
+// answer is in the memo and nothing is spawned here. This sync spawn remains only for a
+// direct library call to resolveConfig(), or a failure memo that expired in between.
+function resolveFromSshConfig(host: string, target: SshGTarget = {}): SshConfigResult | null {
+  const key = sshConfigKey(host, target);
+  const memo = sshConfigMemo(key);
+  if (memo !== undefined) return memo;
+  const result = resolveFromSshConfigUncached(host, target);
+  rememberSshConfig(key, result);
   return result;
 }
 
-function resolveFromSshConfigUncached(host: string): SshConfigResult | null {
-  // Validate before spawning, and put `--` before the host as well: a host such as
-  // `-E/path` or `-oProxyCommand=x` must never reach ssh as an option. IPv6 is
-  // checked in its bracketed form, the only shape isValidHostname recognizes.
+// Validate before spawning, and put `--` before the host as well: a host such as
+// `-E/path` or `-oProxyCommand=x` must never reach ssh as an option. IPv6 is
+// checked in its bracketed form, the only shape isValidHostname recognizes.
+function sshGHostIsArgvSafe(host: string): boolean {
   const bare = unbracketHost(host);
-  if (!isValidHostname(bare.includes(":") ? `[${bare}]` : bare)) return null;
+  return isValidHostname(bare.includes(":") ? `[${bare}]` : bare);
+}
+
+function resolveFromSshConfigUncached(host: string, target: SshGTarget): SshConfigResult | null {
+  if (!sshGHostIsArgvSafe(host)) return null;
   // runArgs never throws (it folds every spawn failure into ok:false) and the
   // parser is pure string work, so there is nothing here to catch.
-  const { stdout, ok } = runArgs("ssh", ["-G", "--", host]);
+  const { stdout, ok } = runArgs("ssh", sshGArgs(host, target));
   if (!ok) return null;
-
   const { all, identityFiles } = parseSshConfigOutput(stdout);
+  return sshConfigResult(host, all, identityFiles, knownHostsFilesFromSshG(all));
+}
+
+// resolveFromSshConfigUncached without blocking: the same validation, argv and answer.
+async function resolveFromSshConfigAsync(host: string, target: SshGTarget): Promise<SshConfigResult | null> {
+  if (!sshGHostIsArgvSafe(host)) return null;
+  const { stdout, ok } = await runArgsAsync("ssh", sshGArgs(host, target));
+  if (!ok) return null;
+  const { all, identityFiles } = parseSshConfigOutput(stdout);
+  return sshConfigResult(host, all, identityFiles, await knownHostsFilesFromSshGAsync(all));
+}
+
+// One `ssh -G` lookup in flight per argv, so a burst of acquires of one host shares a spawn.
+const sshConfigInFlight = new Map<string, Promise<SshConfigResult | null>>();
+
+function warmSshConfigEntry(host: string, target: SshGTarget): Promise<SshConfigResult | null> {
+  const key = sshConfigKey(host, target);
+  const memo = sshConfigMemo(key);
+  if (memo !== undefined) return Promise.resolve(memo);
+  let inFlight = sshConfigInFlight.get(key);
+  if (!inFlight) {
+    inFlight = resolveFromSshConfigAsync(host, target).then((result) => {
+      rememberSshConfig(key, result);
+      sshConfigInFlight.delete(key);
+      return result;
+    });
+    sshConfigInFlight.set(key, inFlight);
+  }
+  return inFlight;
+}
+
+/**
+ * Runs, without blocking the event loop, every `ssh -G` lookup that `resolveConfig(config)`
+ * and the dial after it will make -- the target's, and each ProxyJump hop's that
+ * connectWithProxy resolves -- into the memo those synchronous calls read, so they find
+ * the answer there instead of spawning. Best effort and never throws: whatever it does not
+ * cover (an input resolveConfig will refuse, an exotic jump spec) is resolved exactly as
+ * before, synchronously. The answers are the ones the sync path would have computed.
+ */
+export async function warmSshConfig(config: SSHConfig): Promise<void> {
+  try {
+    // resolveConfig refuses these before any lookup; nothing to warm.
+    if (!isValidSshHost(config.host) || config.username?.startsWith("-")) return;
+    const target = await warmSshConfigEntry(config.host, {
+      user: config.username || undefined,
+      port: config.port,
+    });
+    await warmJumpChain(target?.proxyJump, 1);
+  } catch {
+    // Best effort: resolveConfig() runs any lookup this missed itself.
+  }
+}
+
+/**
+ * True when warmSshConfig(config) has nothing left to do: every lookup it would run is
+ * already answered by the memo. Lets a caller skip the await -- and so keep resolving and
+ * admitting in one synchronous turn -- in the steady state where the host was seen before.
+ */
+export function sshConfigIsWarm(config: SSHConfig): boolean {
+  try {
+    if (!isValidSshHost(config.host) || config.username?.startsWith("-")) return true;
+    const target = sshConfigMemo(sshConfigKey(config.host, { user: config.username || undefined, port: config.port }));
+    if (target === undefined) return false;
+    let proxyJump = target?.proxyJump;
+    for (let depth = 1; proxyJump && depth <= MAX_PROXY_JUMP_DEPTH; depth++) {
+      const hops = parseJumpSpec(proxyJump);
+      if (!jumpHopsResolvable(hops)) return true; // refused before any hop is resolved
+      const answers = hops.map((hop) =>
+        sshConfigMemo(sshConfigKey(hop.host, { user: hop.username || undefined, port: hop.port })),
+      );
+      if (answers.some((a) => a === undefined)) return false;
+      proxyJump = answers[0]?.proxyJump;
+    }
+    return true;
+  } catch {
+    // An unparseable jump spec: warmSshConfig would give up on it the same way.
+    return true;
+  }
+}
+
+function jumpHopsResolvable(hops: JumpHop[]): boolean {
+  return hops.every((hop) => isValidSshHost(hop.host) && !hop.username?.startsWith("-"));
+}
+
+// The hops connectWithProxy resolves for a ProxyJump value: every hop in it, each with the
+// username / port the spec gives (as connectWithProxy passes them to resolveConfig), and
+// then the FIRST hop's own ssh_config ProxyJump -- the later hops' are never read, because
+// connectWithProxy replaces them with the explicit chain to their left. Bounded by the same
+// depth connectWithProxy enforces, which also ends a configured cycle.
+async function warmJumpChain(proxyJump: string | undefined, depth: number): Promise<void> {
+  if (!proxyJump || depth > MAX_PROXY_JUMP_DEPTH) return;
+  const hops = parseJumpSpec(proxyJump);
+  // connectWithProxy refuses the WHOLE chain, before resolving any hop, when one is bad.
+  if (!jumpHopsResolvable(hops)) return;
+  const answers = await Promise.all(
+    hops.map((hop) => warmSshConfigEntry(hop.host, { user: hop.username || undefined, port: hop.port })),
+  );
+  await warmJumpChain(answers[0]?.proxyJump, depth + 1);
+}
+
+function sshConfigResult(
+  host: string,
+  all: Record<string, string>,
+  identityFiles: string[],
+  knownHostsFiles: KnownHostsFiles,
+): SshConfigResult {
   const proxyJump = all.proxyjump && all.proxyjump !== "none" ? all.proxyjump : undefined;
 
   return {
@@ -213,6 +383,7 @@ function resolveFromSshConfigUncached(host: string): SshConfigResult | null {
     // (measured, OpenSSH 10.6p2 and Windows 9.5p2), so undefined means "unset".
     identityAgent: all.identityagent || undefined,
     hostKeyAlias: all.hostkeyalias || undefined,
+    knownHostsFiles,
   };
 }
 
@@ -307,19 +478,18 @@ export function unbracketHost(host: string): string {
  * stored (and looked up) BARE -- `-F '::1'` hits a `::1` line while `-F '[::1]'`
  * misses it -- and for a non-default port it is `[::1]:2222`, never the
  * double-bracketed `[[::1]]:2222` the old `[${host}]:${port}` template produced
- * when handed an already-bracketed host.
+ * when handed an already-bracketed host. An internationalized host is looked up by
+ * its punycode (`bücher.de` -> `xn--bcher-kva.de`), so no Unicode reaches the argv.
  *
  * Returns [] when the host fails injection validation. IPv6 is validated in its
  * bracketed form because that is the only shape `isValidHostname` recognizes
  * (its plain-host regex has no ':'), which is why a bare `::1` -- the exact
  * string `ssh -G` hands back -- used to fail validation and silently yield no
- * known_hosts keys at all.
+ * known_hosts keys at all. One implementation (knownHostsSpellings, diagnose.ts)
+ * serves this and checkKnownHosts.
  */
 export function knownHostsTargets(host: string, port?: number): string[] {
-  const bare = unbracketHost(host);
-  const isIpv6 = bare.includes(":");
-  if (!isValidHostname(isIpv6 ? `[${bare}]` : bare)) return [];
-  return port && port !== 22 ? [`[${bare}]:${port}`, bare] : [bare];
+  return knownHostsSpellings(host, port);
 }
 
 export interface KnownHostEntry {
@@ -327,27 +497,124 @@ export interface KnownHostEntry {
   type: string;
   /** Raw public key blob (base64-decoded). */
   key: Buffer;
+  /** The known_hosts file the entry was read from. */
+  file?: KnownHostsFile;
+}
+
+/** Where a lookup reads: the files (default: OpenSSH's defaults) and the HostKeyAlias. */
+export interface KnownHostsLookupOptions {
+  files?: KnownHostsFiles;
+  /** When set, the ONE name looked up, bare whatever the port (knownHostsSpellings). */
+  hostKeyAlias?: string;
 }
 
 // Looks up entries via `ssh-keygen -F` so hashed known_hosts lines (|1|...) resolve
-// transparently without us reimplementing HMAC.
+// transparently without us reimplementing HMAC -- once per file OpenSSH reads (every
+// UserKnownHostsFile, then every GlobalKnownHostsFile), not just ~/.ssh/known_hosts.
 //
 // Returns the entries for EVERY spelling knownHostsTargets yields (for a non-22
 // port: `[host]:port` and the bare host). Neither the accept/reject decision nor
 // the algorithm ordering may use that union -- see buildHostVerifier and
 // cachedKnownHostTypes, which both prefer the port-qualified entries.
-export function readKnownHostsEntries(host: string, port?: number): KnownHostEntry[] {
-  return knownHostsTargets(host, port).flatMap(readKnownHostsTarget);
+export function readKnownHostsEntries(
+  host: string,
+  port?: number,
+  options: KnownHostsLookupOptions = {},
+): KnownHostEntry[] {
+  const files = options.files ?? defaultKnownHostsFiles();
+  return knownHostsSpellings(host, port, options.hostKeyAlias).flatMap((t) => readKnownHostsTarget(t, files));
 }
 
 /**
- * Entries for ONE known_hosts target spelling (one `ssh-keygen -F` lookup). The
- * target must come from knownHostsTargets, which is what validates it.
+ * Entries for ONE known_hosts target spelling: one `ssh-keygen -F <target> -f <file>`
+ * per file that may exist. The target must come from knownHostsSpellings, which is
+ * what validates it. A file ssh-keygen cannot read is noted in `problems` and skipped:
+ * it pins nothing, and it must never crash a verifier.
  */
-function readKnownHostsTarget(target: string): KnownHostEntry[] {
+//
+// SYNC, and reached only from readKnownHostsEntries / readKnownHostsKeys: exported library
+// API with a synchronous signature, called by no tool. The connection path reads through
+// readKnownHostsTargetAsync below.
+function readKnownHostsTarget(target: string, files: KnownHostsFiles, problems?: string[]): KnownHostEntry[] {
   const entries: KnownHostEntry[] = [];
-  const { stdout, ok } = runArgs("ssh-keygen", ["-F", target]);
-  if (!ok || !stdout.trim()) return entries;
+  for (const file of knownHostsFileList(files)) {
+    if (!knownHostsFileMayExist(file)) continue;
+    collectKnownHostsLookup(file, runArgs("ssh-keygen", knownHostsLookupArgs(target, file)), entries, problems);
+  }
+  return entries;
+}
+
+function collectKnownHostsLookup(
+  file: KnownHostsFile,
+  result: { stdout: string; ok: boolean },
+  entries: KnownHostEntry[],
+  problems?: string[],
+): void {
+  const { output, problem } = interpretKnownHostsLookup(file, result);
+  if (problem && problems && !problems.includes(problem)) problems.push(problem);
+  for (const entry of parseKeygenFindOutput(output)) entries.push({ ...entry, file });
+}
+
+/**
+ * The `ssh-keygen -F` answers of one lookup round, by target and file. Scoped to ONE
+ * handshake (one hostVerifier call) or one algorithm-order computation and then dropped,
+ * so a spelling that comes up twice in that round (two verifier hosts with the same lookup
+ * name) costs one spawn, while every new handshake still reads known_hosts fresh.
+ */
+type KnownHostsLookupCache = Map<string, Promise<{ stdout: string; ok: boolean }>>;
+
+/**
+ * readKnownHostsTarget without blocking the event loop: one `ssh-keygen -F` per file, all
+ * started at once (each bounded by runArgsAsync's timeout), then folded IN FILE ORDER --
+ * the same entries and the same `problems`, in the same order, as the sequential read.
+ * runArgsAsync never rejects, so a lookup that fails is the same ok:false it always was.
+ */
+async function readKnownHostsTargetAsync(
+  target: string,
+  files: KnownHostsFiles,
+  cache: KnownHostsLookupCache,
+  problems?: string[],
+): Promise<KnownHostEntry[]> {
+  const lookups = knownHostsFileList(files)
+    .filter(knownHostsFileMayExist)
+    .map((file) => {
+      const key = `${target}\0${file.implicit ? "\0implicit" : file.path}`;
+      let result = cache.get(key);
+      if (!result) {
+        result = runArgsAsync("ssh-keygen", knownHostsLookupArgs(target, file));
+        cache.set(key, result);
+      }
+      return { file, result };
+    });
+  const entries: KnownHostEntry[] = [];
+  for (const { file, result } of lookups) collectKnownHostsLookup(file, await result, entries, problems);
+  return entries;
+}
+
+/** readKnownHostsTargetAsync for several targets at once, concatenated in target order. */
+async function readKnownHostsTargetsAsync(
+  targets: readonly string[],
+  files: KnownHostsFiles,
+  cache: KnownHostsLookupCache,
+  problems?: string[],
+): Promise<Array<{ target: string; entries: KnownHostEntry[] }>> {
+  // Each target gets its own problems list, merged in target order afterwards, so the
+  // parallel reads report "Could not read" exactly as the sequential ones did.
+  const reads = await Promise.all(
+    targets.map(async (target) => {
+      const own: string[] = [];
+      return { target, entries: await readKnownHostsTargetAsync(target, files, cache, own), problems: own };
+    }),
+  );
+  if (problems) {
+    for (const read of reads) for (const p of read.problems) if (!problems.includes(p)) problems.push(p);
+  }
+  return reads.map(({ target, entries }) => ({ target, entries }));
+}
+
+function parseKeygenFindOutput(stdout: string): KnownHostEntry[] {
+  const entries: KnownHostEntry[] = [];
+  if (!stdout.trim()) return entries;
   for (const line of stdout.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
@@ -377,8 +644,8 @@ function readKnownHostsTarget(target: string): KnownHostEntry[] {
   return entries;
 }
 
-export function readKnownHostsKeys(host: string, port?: number): Buffer[] {
-  return readKnownHostsEntries(host, port).map((e) => e.key);
+export function readKnownHostsKeys(host: string, port?: number, options?: KnownHostsLookupOptions): Buffer[] {
+  return readKnownHostsEntries(host, port, options).map((e) => e.key);
 }
 
 /**
@@ -524,20 +791,46 @@ export function clearKnownHostTypeCache(): void {
 // rejected that key as algorithm-not-in-known-hosts because the bare entry cannot
 // accept once a port-qualified one exists. OpenSSH orders from the port-qualified
 // entries the same way.
-function cachedKnownHostTypes(hosts: ReadonlyArray<string>, port: number | undefined): string[] {
-  const cacheKey = `${hosts.join(" ")}:${port ?? ""}`;
+async function cachedKnownHostTypes(
+  hosts: ReadonlyArray<string>,
+  port: number | undefined,
+  sources: { files: KnownHostsFiles; hostKeyAlias?: string },
+): Promise<string[]> {
+  // The files and alias are part of the answer, so part of the key: two aliases of one
+  // HostName may name different UserKnownHostsFile / HostKeyAlias.
+  const fileKey = knownHostsFileList(sources.files)
+    .map((f) => f.path)
+    .join("\0");
+  const cacheKey = `${hosts.join(" ")}:${port ?? ""}:${sources.hostKeyAlias ?? ""}:${fileKey}`;
   const now = Date.now();
   const hit = knownHostTypeCache.get(cacheKey);
   if (hit && now - hit.at < KNOWN_HOST_TYPE_TTL_MS) return hit.types;
-  const targets = hosts.map((h) => knownHostsTargets(h, port)).filter((t) => t.length > 0);
-  let entries = targets.flatMap((t) => readKnownHostsTarget(t[0]));
-  if (entries.length === 0) entries = targets.flatMap((t) => t.slice(1).flatMap(readKnownHostsTarget));
+  const targets = verifierTargets(hosts, port, sources.hostKeyAlias);
+  const lookups: KnownHostsLookupCache = new Map();
+  let entries = (
+    await readKnownHostsTargetsAsync(
+      targets.map((t) => t[0]),
+      sources.files,
+      lookups,
+    )
+  ).flatMap((r) => r.entries);
+  if (entries.length === 0) {
+    entries = (
+      await readKnownHostsTargetsAsync(
+        targets.flatMap((t) => t.slice(1)),
+        sources.files,
+        lookups,
+      )
+    ).flatMap((r) => r.entries);
+  }
   const types = [...new Set(entries.map((e) => e.type))];
   knownHostTypeCache.set(cacheKey, { at: now, types });
   return types;
 }
 
-// Build a hostVerifier that compares the server's key against ~/.ssh/known_hosts.
+// Build a hostVerifier that compares the server's key against known_hosts: every
+// UserKnownHostsFile and GlobalKnownHostsFile `ssh -G` names (by default
+// ~/.ssh/known_hosts{,2} and the system ssh_known_hosts{,2}), as OpenSSH reads them.
 // - Known host, key matches: accept.
 // - Known host, key mismatch: reject (MITM protection).
 // - Unknown host: ACCEPT unless strict mode is on (isStrictHostKeyMode), then reject.
@@ -551,7 +844,8 @@ function cachedKnownHostTypes(hosts: ReadonlyArray<string>, port: number | undef
 // protection. Set SSH_MCP_STRICT_HOSTKEYS=1 to require an entry.
 //
 // Checks known_hosts under both the user-supplied host (e.g. a ssh_config alias) and
-// the resolved hostname, matching OpenSSH's CheckHostIP behavior. For a non-22 port
+// the resolved hostname, matching OpenSSH's CheckHostIP behavior -- unless ssh_config
+// sets HostKeyAlias, which OpenSSH looks up INSTEAD of every name. For a non-22 port
 // only the `[host]:port` entries can reject; a bare-host entry can only accept (see
 // the comment inside buildHostVerifier).
 // isStrictHostKeyMode lives in diagnose.ts so the ssh_test / ssh_diagnose probe
@@ -560,22 +854,53 @@ function cachedKnownHostTypes(hosts: ReadonlyArray<string>, port: number | undef
 // is re-exported here for callers that import it from ssh.js.
 export { isStrictHostKeyMode, keyscanCommand };
 
+/**
+ * Per verifier host: [authoritative spelling, ...fallback spellings]. For port 22 that
+ * is just the bare host; otherwise `[host]:port`, then the bare host. With a
+ * HostKeyAlias, OpenSSH looks up the alias INSTEAD of every host name (sshconnect.c
+ * get_hostfile_hostname_ipaddr), bare whatever the port: one authoritative spelling.
+ */
+function verifierTargets(hosts: ReadonlyArray<string>, port: number | undefined, hostKeyAlias?: string): string[][] {
+  if (hostKeyAlias !== undefined) {
+    const alias = knownHostsSpellings(hosts[0] ?? "", port, hostKeyAlias);
+    return alias.length > 0 ? [alias] : [];
+  }
+  return hosts.map((h) => knownHostsSpellings(h, port)).filter((t) => t.length > 0);
+}
+
 function buildHostVerifier(
   hosts: ReadonlyArray<string>,
   port: number | undefined,
   rejection: { current: HostKeyRejection | null },
   remediation: { host: string; port: number | undefined },
-): (key: Buffer) => boolean {
+  sources: { files: KnownHostsFiles; hostKeyAlias?: string } = { files: defaultKnownHostsFiles() },
+): (key: Buffer, verify: (valid: boolean) => void) => void {
   const strict = isStrictHostKeyMode();
-  const label = port && port !== 22 ? `${hosts.join(" / ")} (port ${port})` : hosts.join(" / ");
+  const alias = sources.hostKeyAlias;
+  const files = sources.files;
+  const hostsLabel = port && port !== 22 ? `${hosts.join(" / ")} (port ${port})` : hosts.join(" / ");
+  const label = alias !== undefined ? `"${alias}" (the HostKeyAlias of ${hostsLabel})` : hostsLabel;
   // Built from the RESOLVED hostname and port, not hosts[0] (the caller's alias,
-  // port-less): see keyscanCommand.
-  const keyscan = keyscanCommand(remediation.host, remediation.port);
-  // Per verifier host: [authoritative spelling, ...fallback spellings]. For port 22
-  // that is just the bare host; otherwise `[host]:port`, then the bare host.
-  const targets = hosts.map((h) => knownHostsTargets(h, port)).filter((t) => t.length > 0);
-  return (key: Buffer) => {
+  // port-less): see keyscanCommand. Under a HostKeyAlias, ssh-keyscan of the alias
+  // cannot work (it is no DNS name): scan the HostName, record under the alias.
+  const keyscan =
+    alias !== undefined
+      ? hostKeyAliasPinCommand(alias, remediation.host, remediation.port, hosts[0], undefined, files.user[0])
+      : keyscanCommand(remediation.host, remediation.port);
+  const targets = verifierTargets(hosts, port, alias);
+  // An alias that yields no lookup spelling fails CLOSED. Falling through to the
+  // unknown-host branch below would accept any key (trust-always) for a host OpenSSH
+  // looks up under that alias and may well find pinned.
+  const aliasUnusable = alias !== undefined && targets.length === 0;
+  const decide = async (key: Buffer): Promise<boolean> => {
     rejection.current = null;
+    if (aliasUnusable) {
+      rejection.current = {
+        reason: "host-key-alias-unusable",
+        message: `ssh_config sets HostKeyAlias "${alias}" for ${hostsLabel}, which cannot be looked up in known_hosts (it must be one word of printable ASCII, not starting with - # @ | or !, with no comma), so the host key cannot be checked and the connection is refused. Fix the HostKeyAlias in ssh_config.`,
+      };
+      return false;
+    }
     // OpenSSH semantics for a non-default port. The port-qualified `[host]:port`
     // entries are AUTHORITATIVE: if any exist, they alone decide accept vs reject.
     // A bare-host entry describes whatever answers on port 22 -- often a different
@@ -584,16 +909,39 @@ function buildHostVerifier(
     // used to turn an unknown second sshd into a hard "key-mismatch". With no
     // authoritative entry and no fallback match, the host is UNKNOWN, exactly like
     // a host absent from known_hosts (accepted, or rejected under strict mode).
-    const known: Array<KnownHostEntry & { target: string }> = targets.flatMap((t) =>
-      readKnownHostsTarget(t[0]).map((e) => ({ ...e, target: t[0] })),
-    );
+    //
+    // The same holds across files: every UserKnownHostsFile and GlobalKnownHostsFile is
+    // read, and a `[host]:port` line in ANY of them is authoritative, as in OpenSSH,
+    // which loads them all into one host-key set before deciding.
+    //
+    // Every lookup of a round runs at once (readKnownHostsTargetsAsync); the fallback
+    // round runs only when the authoritative one found nothing, as before, so a pinned
+    // host costs no extra spawns. `lookups` lives for this one handshake.
+    const problems: string[] = [];
+    const lookups: KnownHostsLookupCache = new Map();
+    const known: Array<KnownHostEntry & { target: string }> = (
+      await readKnownHostsTargetsAsync(
+        targets.map((t) => t[0]),
+        files,
+        lookups,
+        problems,
+      )
+    ).flatMap(({ target, entries }) => entries.map((e) => ({ ...e, target })));
     if (known.length === 0) {
-      const fallback = targets.flatMap((t) => t.slice(1).flatMap(readKnownHostsTarget));
+      const fallback = (
+        await readKnownHostsTargetsAsync(
+          targets.flatMap((t) => t.slice(1)),
+          files,
+          lookups,
+          problems,
+        )
+      ).flatMap((r) => r.entries);
       if (fallback.some((e) => e.key.equals(key))) return true;
       if (strict) {
+        const unread = problems.length > 0 ? ` (Could not read: ${problems.join("; ")}.)` : "";
         rejection.current = {
           reason: "unknown-host-strict",
-          message: `no known_hosts entry for ${label}, and strict mode (SSH_MCP_STRICT_HOSTKEYS=1) requires one. Add it: ${keyscan}`,
+          message: `no known_hosts entry for ${label}, and strict mode (SSH_MCP_STRICT_HOSTKEYS=1) requires one.${unread} Add it: ${keyscan}`,
         };
       }
       return !strict;
@@ -616,15 +964,48 @@ function buildHostVerifier(
     // The `-R` target is the exact spelling the conflicting entry was found under
     // (`[host]:port` for a non-22 port; bare otherwise, IPv6 included). The caller's
     // port-less spelling would remove the port-22 line and leave the stale one.
+    //
+    // And the exact FILE: `ssh-keygen -R` edits ~/.ssh/known_hosts unless told otherwise,
+    // so an entry in known_hosts2 or the global file needs its `-f`.
     const sameType = known.filter((e) => e.type === offered);
-    const removeTargets = [...new Set((sameType.length > 0 ? sameType : known).map((e) => e.target))];
-    const removal = removeTargets.map((t) => `ssh-keygen -R "${t}"`).join(" and ");
+    const removal = [
+      ...new Set(
+        (sameType.length > 0 ? sameType : known).map((e) => `ssh-keygen -R "${e.target}"${knownHostsFileFlag(e.file)}`),
+      ),
+    ].join(" and ");
     rejection.current = {
       reason: "key-mismatch",
       message: `the server's ${offered ?? "offered"} host key does NOT match the known_hosts entry of the same type for ${label}. This can mean a man-in-the-middle attack, or that the host was legitimately rekeyed. Verify the fingerprint out of band before removing the old entry with: ${removal}`,
     };
     return false;
   };
+  // ssh2's ASYNC verifier form (ssh2 1.17 lib/client.js): return undefined and answer
+  // through `verify` later; the handshake waits. The known_hosts reads are subprocesses,
+  // and the sync form ran them inside the handshake with the whole event loop stopped.
+  //
+  // Never `async (key, verify) =>`: ssh2 treats ANY return value other than undefined as
+  // the synchronous answer (`if (ret !== undefined) verify(ret)`), and a Promise is
+  // truthy -- that would accept every key. And only a literal `false` denies there
+  // (kex.js `permitted === false`), so the answer is always a real boolean.
+  return (key: Buffer, verify: (valid: boolean) => void) => {
+    decide(key).then(
+      (valid) => answerVerify(verify, valid === true),
+      // decide() has no throwing step today (runArgsAsync never rejects); if one appears,
+      // the host is refused, never let through.
+      () => answerVerify(verify, false),
+    );
+  };
+}
+
+// The handshake can be torn down while a lookup runs (ssh2's readyTimeout, the caller
+// ending the client), and answering a dead protocol may throw from inside ssh2. Nothing is
+// waiting on the answer then, so there is nothing to report.
+function answerVerify(verify: (valid: boolean) => void, valid: boolean): void {
+  try {
+    verify(valid);
+  } catch {
+    // The connection is already gone.
+  }
 }
 
 // Does this file even CLAIM to be a private key? Only the armor is inspected. An
@@ -728,7 +1109,10 @@ export class InvalidHostError extends Error {
   readonly code = INVALID_HOST_ERROR_CODE;
   /** The rejected value, verbatim. */
   readonly host: string;
-  constructor(host: string, options?: { role?: string; context?: string; refusedBefore?: string }) {
+  constructor(
+    host: string,
+    options?: { role?: string; context?: string; refusedBefore?: string; suggestion?: string },
+  ) {
     const text = String(host);
     const shown =
       text.length > REJECTED_HOST_ECHO_MAX
@@ -737,7 +1121,11 @@ export class InvalidHostError extends Error {
     const role = options?.role ?? "SSH host";
     const context = options?.context ? ` ${options.context}` : "";
     const refusedBefore = options?.refusedBefore ?? "any ssh_config lookup or connection";
-    super(`Invalid ${role} ${shown}${context}: refused before ${refusedBefore}. ${INVALID_SSH_HOST_SUGGESTION}`);
+    // `suggestion` replaces the host advice when the refused value is not a host (a
+    // username starting with `-`, see resolveConfig); it shares this class so that
+    // enhanceSshError passes it through as the same kind of input error.
+    const suggestion = options?.suggestion ?? INVALID_SSH_HOST_SUGGESTION;
+    super(`Invalid ${role} ${shown}${context}: refused before ${refusedBefore}. ${suggestion}`);
     this.name = "InvalidHostError";
     this.host = text;
   }
@@ -765,14 +1153,32 @@ export function resolveConfig(
   // host is checked: the HostName `ssh -G` resolves it to is the operator's own config
   // and is dialed as given.
   if (!isValidSshHost(config.host)) throw new InvalidHostError(config.host);
+  // A login starting with `-` is no login: ssh refuses it, and in any argv it would be
+  // an option. Refused here, before `ssh -G -l` is spawned, rather than dropped from the
+  // lookup and dialed anyway.
+  if (config.username?.startsWith("-")) {
+    throw new InvalidHostError(config.username, {
+      role: "SSH username",
+      refusedBefore: "any ssh_config lookup or connection",
+      suggestion: "A username cannot start with a hyphen.",
+    });
+  }
 
   // Resolve SSH config for the host (hostname aliases, user, port, identity files, proxy)
-  const sshConfig = resolveFromSshConfig(config.host);
+  // with the caller's own username and port, as `ssh -l user -p port host` would: a
+  // `Match user` block and the %r / %p in IdentityAgent depend on them.
+  const sshConfig = resolveFromSshConfig(config.host, { user: config.username || undefined, port: config.port });
 
   const port = config.port || (sshConfig ? Number.parseInt(sshConfig.port, 10) : 22);
   // Dedupe on the unbracketed form, not the raw string: `ssh -G '[::1]'` answers
   // `hostname ::1`, so the two spellings of one IPv6 literal would otherwise both
   // land here and every known_hosts lookup would run (and report) twice.
+  // The known_hosts files and HostKeyAlias come from the same `ssh -G` answer; without
+  // one, OpenSSH's default files (the first looked up exactly as before files were read).
+  const knownHosts = {
+    files: sshConfig?.knownHostsFiles ?? defaultKnownHostsFiles(),
+    ...(sshConfig?.hostKeyAlias !== undefined ? { hostKeyAlias: sshConfig.hostKeyAlias } : {}),
+  };
   const verifierHosts: string[] = [];
   const seenHosts = new Set<string>();
   for (const candidate of [config.host, sshConfig?.hostname]) {
@@ -799,7 +1205,7 @@ export function resolveConfig(
     username: config.username || sshConfig?.user || process.env.USER || process.env.USERNAME || "root",
     keepaliveInterval: 15_000,
     keepaliveCountMax: 3,
-    hostVerifier: buildHostVerifier(verifierHosts, port, hostKeyRejection, { host: dialHost, port }),
+    hostVerifier: buildHostVerifier(verifierHosts, port, hostKeyRejection, { host: dialHost, port }, knownHosts),
   };
 
   // ProxyCommand, expanded now (not at dial time) so the pool key can fold in the exact
@@ -834,15 +1240,24 @@ export function resolveConfig(
   // cadence slower than a few seconds). This is exactly the cost sshConfigCache above
   // exists to keep off that path. `connectWithProxy` invokes this thunk immediately
   // before dialing, so the work lands on the connection it can actually influence.
-  let algorithmsApplied = false;
-  const applyHostKeyAlgorithms = () => {
-    if (algorithmsApplied) return; // one dial, one lookup (the pool may retry on `resolved`)
-    algorithmsApplied = true;
-    const algorithmOrder = hostKeyAlgorithmOrder(cachedKnownHostTypes(verifierHosts, port));
-    if (algorithmOrder) {
-      // Safe by construction: every element came out of ssh2's own default list.
-      connectConfig.algorithms = { serverHostKey: algorithmOrder as ServerHostKeyAlgorithm[] };
-    }
+  //
+  // The lookups are awaited, not run synchronously, and the thunk hands back the SAME
+  // promise on every call: one dial, one lookup (the pool may retry on `resolved`), and a
+  // retry still waits for the order before it dials.
+  let algorithmsApplied: Promise<void> | undefined;
+  const applyHostKeyAlgorithms = (): Promise<void> => {
+    algorithmsApplied ??= cachedKnownHostTypes(verifierHosts, port, knownHosts)
+      .then((types) => {
+        const algorithmOrder = hostKeyAlgorithmOrder(types);
+        if (algorithmOrder) {
+          // Safe by construction: every element came out of ssh2's own default list.
+          connectConfig.algorithms = { serverHostKey: algorithmOrder as ServerHostKeyAlgorithm[] };
+        }
+      })
+      // A failed ordering must not stay cached as a rejection and fail every later dial
+      // on this config: fall back to ssh2's default order, as the old sync path did.
+      .catch(() => {});
+    return algorithmsApplied;
   };
 
   // Auth resolution. An EXPLICIT credential short-circuits everything else, in
@@ -921,12 +1336,12 @@ export function resolveConfig(
     // entry the expander refuses (unknown token, unset variable) maps to null and is
     // skipped like an unreadable file -- ssh itself errors on it, we keep walking.
     //
-    // Known gap: %r / %p here use the CALLER's username / port (connectConfig), but the
-    // IdentityAgent value was expanded by `ssh -G <host>` with ssh_config's User / Port,
-    // because resolveFromSshConfig passes no -l / -p (and caches per host). With a caller
-    // override, `IdentityAgent ~/a-%r.sock` and `IdentityFile ~/.ssh/%r_key` can disagree.
-    // Likewise %i: localUid() says "1" on win32 (Win32-OpenSSH), while an MSYS ssh first on
-    // PATH expands IdentityAgent's %i with its own uid. Both are rare enough to leave.
+    // %r / %p here use the caller's username / port (connectConfig), and so did the
+    // IdentityAgent value `ssh -G` already expanded, since the lookup passed them as -l /
+    // -p. The exception is a login ssh refuses on a command line (sshGArgs leaves it out),
+    // whose IdentityAgent %r is the config User's. Known gap: %i -- localUid() says "1" on
+    // win32 (Win32-OpenSSH), while an MSYS ssh first on PATH expands IdentityAgent's %i
+    // with its own uid. Rare enough to leave.
     let keyPaths: Array<string | null>;
     if (sshConfig && sshConfig.identityFiles.length > 0) {
       const tokenContext = {
@@ -950,9 +1365,14 @@ export function resolveConfig(
       // expandProxyCommand treats it); %n is always the caller's host, and %h / %k
       // default to it. No real host carries a separator or `..`, so vetting those three
       // costs nothing. A refused value skips the candidate, like an unknown token.
+      // On Windows a `:` is refused too: `C:x` is a drive-relative path and `key:s` /
+      // `key::$DATA` name an NTFS stream of `key`, so it escapes the one component as
+      // surely as a separator. (No host carries one there but an IPv6 literal, which
+      // Windows cannot use as a file name anyway.)
+      const onWindows = process.platform === "win32";
       const confinedValue = (token: string, value: string): boolean =>
         !(["h", "n", "k"].includes(token) || (token === "r" && config.username)) ||
-        !(value.includes("/") || value.includes("\\") || value.includes(".."));
+        !(value.includes("/") || value.includes("\\") || value.includes("..") || (onWindows && value.includes(":")));
       keyPaths = sshConfig.identityFiles.map((p) =>
         expandSshTokens(expandTilde(p, home), tokenContext, { checkValue: confinedValue }),
       );
@@ -983,6 +1403,7 @@ export function resolveConfig(
     hostKeyRejection,
     applyHostKeyAlgorithms,
     auth,
+    knownHosts,
   };
 }
 
@@ -1093,17 +1514,26 @@ export function expandProxyCommand(
 // the answer hasn't changed. Host-specific checks (`checkSshConfig`, `checkKnownHosts`)
 // still run every time because they can legitimately differ per host.
 const DIAG_CACHE_TTL_MS = 2000;
-let diagAgentCache: { at: number; result: DiagnosticResult } | null = null;
+// The agent check is cached as its PROMISE: with the probe awaited, a burst of concurrent
+// failures would otherwise all miss the cache together and each spawn its own `ssh-add -l`.
+let diagAgentCache: { at: number; result: Promise<DiagnosticResult> } | null = null;
 let diagKeysCache: { at: number; result: DiagnosticResult } | null = null;
 
-function cachedAgentCheck(): DiagnosticResult {
+function cachedAgentCheck(): Promise<DiagnosticResult> {
   const now = Date.now();
   if (diagAgentCache && now - diagAgentCache.at < DIAG_CACHE_TTL_MS) {
     return diagAgentCache.result;
   }
-  const result = checkSshAgent();
-  diagAgentCache = { at: now, result };
-  return result;
+  // A pending probe counts as fresh (at = +Infinity) and the TTL starts when it settles:
+  // `ssh-add -l` can run up to its timeout, far past the TTL, and stamping at the start
+  // would let a burst during that wait each spawn their own.
+  const entry = { at: Number.POSITIVE_INFINITY, result: Promise.resolve(checkSshAgent()) };
+  diagAgentCache = entry;
+  const stamp = () => {
+    entry.at = Date.now();
+  };
+  entry.result.then(stamp, stamp);
+  return entry.result;
 }
 
 function cachedKeysCheck(): DiagnosticResult {
@@ -1305,11 +1735,11 @@ function describeDialTarget(host: string, resolved: ResolvedConfig): string | nu
  * `context.resolved`'s, and is ignored for a failed jump hop, whose own resolved
  * config is the one that was dialed.
  */
-export function formatDiagnostics(
+export async function formatDiagnostics(
   host: string,
   dial?: { host: string; port?: number },
   context: DiagnosticsContext = {},
-): string {
+): Promise<string> {
   const kind = context.kind ?? "unknown";
   const jump = context.resolved?.failedJumpHop;
   // The connection the failure happened on, and the name it was asked for by.
@@ -1336,8 +1766,8 @@ export function formatDiagnostics(
       return true;
     };
 
-    const agentSection = (forAuth: boolean) => {
-      const agent = cachedAgentCheck();
+    const agentSection = async (forAuth: boolean) => {
+      const agent = await cachedAgentCheck();
       const offered = resolved?.connectConfig.agent;
       // Why it matters HERE: the agent that failed the check is the one this
       // connection's authentication went to, so it got no agent key.
@@ -1363,11 +1793,33 @@ export function formatDiagnostics(
     const configSection = () => {
       report("SSH Config", checkSshConfig(subjectHost));
     };
-    const knownHostsSection = () => {
-      // known_hosts records the RESOLVED name and port, not the ssh_config alias.
-      const known = checkKnownHosts(target?.host ?? subjectHost, target?.port ?? 22);
+    const knownHostsSection = async () => {
+      // known_hosts records the RESOLVED name and port, and the verifier also accepts an
+      // entry under the caller's ssh_config alias -- so the check gets the alias too, as
+      // diagnose() passes it -- and the same files and HostKeyAlias the verifier read.
+      const checkHost = target?.host ?? subjectHost;
+      const checkPort = target?.port ?? 22;
+      const sources = resolved?.knownHosts;
+      const known = await checkKnownHosts(checkHost, checkPort, subjectHost !== checkHost ? [subjectHost] : [], {
+        files: sources?.files,
+        hostKeyAlias: sources?.hostKeyAlias,
+        callerHost: subjectHost,
+      });
       if (report("Known Hosts", known) && known.status === "warning") {
-        suggestions.push(`Add host key: ${keyscanCommand(target?.host ?? subjectHost, target?.port)}`);
+        suggestions.push(
+          `Add host key: ${
+            sources?.hostKeyAlias !== undefined
+              ? hostKeyAliasPinCommand(
+                  sources.hostKeyAlias,
+                  checkHost,
+                  checkPort,
+                  subjectHost,
+                  undefined,
+                  sources.files.user[0],
+                )
+              : keyscanCommand(checkHost, target?.port)
+          }`,
+        );
       }
     };
 
@@ -1379,20 +1831,20 @@ export function formatDiagnostics(
         break;
       }
       case "host-key":
-        if (!resolved?.hostKeyRejection?.current) knownHostsSection();
+        if (!resolved?.hostKeyRejection?.current) await knownHostsSection();
         break;
       case "auth": {
-        if (offeredAgentIsProbed(resolved)) agentSection(true);
+        if (offeredAgentIsProbed(resolved)) await agentSection(true);
         if (!resolved?.auth || resolved.auth.source === "default") keysSection();
         const line = resolved ? describeAuthOffer(resolved) : null;
         if (line) parts.push(line);
         break;
       }
       default:
-        agentSection(false);
+        await agentSection(false);
         keysSection();
         configSection();
-        knownHostsSection();
+        await knownHostsSection();
     }
 
     if (suggestions.length > 0) {
@@ -1559,14 +2011,20 @@ export async function connectWithProxy(
   hopSource?: JumpHopSource,
 ): Promise<Client> {
   // This is the dial path -- the only place `connectConfig.algorithms` is ever read --
-  // so materialize the host-key preference order now. Deliberately not done in
-  // resolveConfig: see the comment on the thunk there.
-  resolved.applyHostKeyAlgorithms?.();
+  // so start materializing the host-key preference order now. Deliberately not done in
+  // resolveConfig: see the comment on the thunk there. STARTED here but awaited only right
+  // before each dial below: nothing may be awaited before a ProxyJump hop's acquire (see
+  // the note at that call), and the known_hosts lookups overlap the hop's dial this way.
+  // The no-op catch only keeps a throw on the way there (a refused hop) from leaving the
+  // promise unhandled; the awaits below still see a rejection.
+  const algorithmsReady = resolved.applyHostKeyAlgorithms?.();
+  algorithmsReady?.catch(() => {});
   // Describes THIS dial only; the pool can dial again on the same `resolved`.
   resolved.failedJumpHop = undefined;
 
   const hops = resolved.proxyJump ? parseJumpSpec(resolved.proxyJump) : [];
   if (hops.length === 0) {
+    await algorithmsReady;
     return resolved.proxyCommand
       ? connectViaProxyCommand(resolved.connectConfig, resolved.proxyCommand)
       : connectRaw(resolved.connectConfig);
@@ -1577,12 +2035,24 @@ export async function connectWithProxy(
   // this target. Checking only the last hop pushed the others one recursion level
   // down, where the context was the re-bracketed spelling synthesized for that level
   // and the intermediate hop instead of the target.
+  const hopContext = `in ProxyJump ${JSON.stringify(resolved.proxyJump)} for ${JSON.stringify(String(resolved.connectConfig.host))} (from ssh_config)`;
   const badHop = hops.find((hop) => !isValidSshHost(hop.host));
   if (badHop) {
     throw new InvalidHostError(badHop.host, {
       role: "ProxyJump hop",
-      context: `in ProxyJump ${JSON.stringify(resolved.proxyJump)} for ${JSON.stringify(String(resolved.connectConfig.host))} (from ssh_config)`,
+      context: hopContext,
       refusedBefore: "any connection was made",
+    });
+  }
+  // Same for a hop login starting with `-`: resolveConfig refuses it too, but as a bare
+  // "SSH username" with nothing naming the ProxyJump it came from.
+  const badHopUser = hops.find((hop) => hop.username?.startsWith("-"));
+  if (badHopUser?.username !== undefined) {
+    throw new InvalidHostError(badHopUser.username, {
+      role: "ProxyJump hop username",
+      context: hopContext,
+      refusedBefore: "any connection was made",
+      suggestion: "A username cannot start with a hyphen.",
     });
   }
   const chain = new Set(visited);
@@ -1681,6 +2151,15 @@ export async function connectWithProxy(
     }
   };
 
+  // The target's host-key order (started at the top) must be in place before its
+  // handshake, and the hop reference must not leak if computing it failed.
+  try {
+    await algorithmsReady;
+  } catch (err) {
+    endJump();
+    throw err;
+  }
+
   const stream = await new Promise<any>((resolve, reject) => {
     // A pooled hop can be one that died a moment ago, and ssh2 throws synchronously
     // ("Not connected") on a channel open over a closed transport -- which would skip
@@ -1742,7 +2221,7 @@ export async function connectWithProxy(
  * agent. Returns the original error untouched when there is nothing to add, so
  * `cause` chains stay short.
  */
-export function enhanceSshError(err: unknown, host: string, resolved?: ResolvedConfig): unknown {
+export async function enhanceSshError(err: unknown, host: string, resolved?: ResolvedConfig): Promise<unknown> {
   // An input error, not an SSH failure: see InvalidHostError. Diagnostics here would
   // spawn `ssh -G` / `ssh-keygen` for the very value that was just refused, and bury
   // the one-line reason under warnings about this machine's agent and keys.
@@ -1752,7 +2231,7 @@ export function enhanceSshError(err: unknown, host: string, resolved?: ResolvedC
   const rejection = resolved?.hostKeyRejection?.current;
   if (rejection) extra.push(`Host key check failed -- ${rejection.message}`);
 
-  const diag = formatDiagnostics(host, undefined, { kind: classifySshFailure(err, resolved), resolved });
+  const diag = await formatDiagnostics(host, undefined, { kind: classifySshFailure(err, resolved), resolved });
   if (diag) extra.push(`SSH Diagnostics:\n${diag}`);
 
   if (extra.length === 0) return err;
@@ -1768,10 +2247,12 @@ export async function connect(config: SSHConfig): Promise<Client> {
   // with none of the diagnostics this server promises.
   let resolved: ResolvedConfig | undefined;
   try {
+    // The `ssh -G` lookups resolveConfig() and the dial make, run without blocking first.
+    await warmSshConfig(config);
     resolved = resolveConfig(config);
     return await connectWithProxy(resolved);
   } catch (err: unknown) {
-    throw enhanceSshError(err, config.host, resolved);
+    throw await enhanceSshError(err, config.host, resolved);
   }
 }
 

@@ -30,8 +30,9 @@ let calls: { cmd: string; args: string[] }[] = [];
 let onExec: (cmd: string, args: string[]) => string = () => "SSH_OK";
 
 vi.mock("node:child_process", async (importOriginal) => {
+  const { withAsyncExecFile } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("node:child_process")>();
-  return {
+  return withAsyncExecFile({
     ...actual,
     execFileSync: (cmd: string, args: string[], opts?: unknown) => {
       // The live test below needs the real client; everything else is faked.
@@ -39,7 +40,7 @@ vi.mock("node:child_process", async (importOriginal) => {
       calls.push({ cmd, args });
       return onExec(cmd, args);
     },
-  };
+  });
 });
 let useRealExec = false;
 
@@ -139,14 +140,14 @@ describe("probeSshArgs / probeSshConnection carry the -F file", () => {
     expect(args).toContain("UpdateHostKeys=no");
   });
 
-  it("writes the file before the run, passes it with -F, and removes it afterwards", () => {
+  it("writes the file before the run, passes it with -F, and removes it afterwards", async () => {
     let seen: { path: string; text: string } | null = null;
     onExec = (_cmd, args) => {
       const path = args[args.indexOf("-F") + 1];
       seen = { path, text: readFileSync(path, "utf8") };
       return "SSH_OK";
     };
-    expect(probeSshConnection("box.test").outcome).toBe("ok");
+    expect((await probeSshConnection("box.test")).outcome).toBe("ok");
     expect(seen).not.toBeNull();
     const { path, text } = seen as unknown as { path: string; text: string };
     expect(path).not.toMatch(/\\/); // a backslash would be eaten by the hop's `sh -c`
@@ -257,31 +258,31 @@ describe("probe config dir fallbacks", () => {
     expect(readdirSync(join(home, ".ssh"))).toEqual([]);
   });
 
-  it("says the hop could not be isolated when no -F was possible and the host has a ProxyJump", () => {
+  it("says the hop could not be isolated when no -F was possible and the host has a ProxyJump", async () => {
     const unsafe = join(root, "has space");
     mkdirSync(unsafe);
     onExec = (_cmd, args) => (args[0] === "-G" ? "hostname 10.0.0.5\nproxyjump admin@bastion\n" : "SSH_OK");
-    const r = probeSshConnection("box.test", undefined, [unsafe]);
+    const r = await probeSshConnection("box.test", undefined, [unsafe]);
     expect(r.outcome).toBe("ok");
     expect(r.note).toMatch(/ProxyJump hop \(admin@bastion\) could not be isolated/);
     // The probe ran without -F.
     expect(calls.find((c) => c.args[0] !== "-G")?.args).not.toContain("-F");
   });
 
-  it("adds no note for a host without ProxyJump, nor when -F was made", () => {
+  it("adds no note for a host without ProxyJump, nor when -F was made", async () => {
     const unsafe = join(root, "has space");
     mkdirSync(unsafe);
     onExec = (_cmd, args) => (args[0] === "-G" ? "hostname 10.0.0.5\nproxyjump none\n" : "SSH_OK");
-    expect(probeSshConnection("box.test", undefined, [unsafe]).note).toBeUndefined();
+    expect((await probeSshConnection("box.test", undefined, [unsafe])).note).toBeUndefined();
 
     calls = [];
     onExec = (_cmd, args) => (args[0] === "-G" ? "proxyjump admin@bastion\n" : "SSH_OK");
-    expect(probeSshConnection("box.test", undefined, [root]).note).toBeUndefined();
+    expect((await probeSshConnection("box.test", undefined, [root])).note).toBeUndefined();
     // With -F in hand, no `ssh -G` is spent asking.
     expect(calls.some((c) => c.args[0] === "-G")).toBe(false);
   });
 
-  it("checkConnectivity surfaces the isolation note in its message", () => {
+  it("checkConnectivity surfaces the isolation note in its message", async () => {
     const unsafe = join(root, "has space");
     mkdirSync(unsafe);
     vi.stubEnv("TMPDIR", unsafe);
@@ -291,7 +292,7 @@ describe("probe config dir fallbacks", () => {
     vi.stubEnv("HOME", unsafe);
     vi.stubEnv("USERPROFILE", unsafe);
     onExec = (_cmd, args) => (args[0] === "-G" ? "proxyjump admin@bastion\n" : "SSH_OK");
-    const r = checkConnectivity("box.test");
+    const r = await checkConnectivity("box.test");
     expect(r.message).toMatch(/^SSH connection to box\.test:22 succeeded\. Note: .*could not be isolated/);
   });
 });

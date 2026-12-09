@@ -12,7 +12,8 @@ import { connectWithProxy, exec, type ResolvedConfig } from "../ssh.js";
 // "unavailable", the home dir is an empty temp dir, and the env is cleared per test.
 vi.mock("../diagnose.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../diagnose.js")>();
-  return { ...actual, runArgs: () => ({ stdout: "", ok: false }) };
+  const { withRunArgsAsync } = await import("./helpers/exec-file-from-sync.js");
+  return withRunArgsAsync({ ...actual, runArgs: () => ({ stdout: "", ok: false }) });
 });
 // The fake home is created inside the mock factory (it must exist before ssh.ts imports
 // node:os) and recorded here so afterAll can remove it instead of leaking one dir per run.

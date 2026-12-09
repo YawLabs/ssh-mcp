@@ -28,8 +28,9 @@ let sshSays: (args: string[]) => { ok: boolean; text: string } = () => ({ ok: fa
 let useRealExec = false;
 
 vi.mock("node:child_process", async (importOriginal) => {
+  const { withAsyncExecFile } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("node:child_process")>();
-  return {
+  return withAsyncExecFile({
     ...actual,
     execFileSync: (cmd: string, args: string[], opts?: unknown) => {
       if (useRealExec) return actual.execFileSync(cmd, args, opts as never);
@@ -45,7 +46,7 @@ vi.mock("node:child_process", async (importOriginal) => {
       // `ssh -T` exits 1 even on success and talks on stderr.
       throw Object.assign(new Error("Command failed"), { stdout: Buffer.from(""), stderr: Buffer.from(r.text) });
     },
-  };
+  });
 });
 
 import {
@@ -85,9 +86,9 @@ function oFlags(args: string[]): string[] {
 
 describe("checkGitSsh runs with the probe's known_hosts isolation", () => {
   for (const strict of [false, true]) {
-    it(`passes exactly the probe's -o options and a -F file (strict=${strict})`, () => {
+    it(`passes exactly the probe's -o options and a -F file (strict=${strict})`, async () => {
       vi.stubEnv("SSH_MCP_STRICT_HOSTKEYS", strict ? "1" : "");
-      expect(checkGitSsh("github.com").status).toBe("ok");
+      expect((await checkGitSsh("github.com")).status).toBe("ok");
       const { args, configText } = gitCall();
       expect(args[0]).toBe("-T");
       expect(oFlags(args)).toEqual(probeOptions(PROBE_PIN_FILES, strict).map(([k, v]) => `${k}=${v}`));
@@ -105,8 +106,8 @@ describe("checkGitSsh runs with the probe's known_hosts isolation", () => {
     });
   }
 
-  it("removes the generated -F file afterwards", () => {
-    checkGitSsh("github.com");
+  it("removes the generated -F file afterwards", async () => {
+    await checkGitSsh("github.com");
     const { args, configText } = gitCall();
     expect(args).toContain("-F");
     expect(configText).toBeTruthy();
@@ -114,61 +115,61 @@ describe("checkGitSsh runs with the probe's known_hosts isolation", () => {
     expect(existsSync(cfg)).toBe(false);
   });
 
-  it("removes it even when ssh fails", () => {
+  it("removes it even when ssh fails", async () => {
     sshSays = () => ({ ok: false, text: "git@github.com: Permission denied (publickey)." });
-    expect(checkGitSsh("github.com").status).toBe("error");
+    expect((await checkGitSsh("github.com")).status).toBe("error");
     const { args, configText } = gitCall();
     expect(configText).toBeTruthy();
     expect(existsSync(args[args.indexOf("-F") + 1])).toBe(false);
   });
 
-  it("keeps the -o isolation when no shell-safe -F path is available", () => {
-    expect(checkGitSsh("github.com", "git", []).status).toBe("ok");
+  it("keeps the -o isolation when no shell-safe -F path is available", async () => {
+    expect((await checkGitSsh("github.com", "git", [])).status).toBe("ok");
     const { args } = gitCall();
     expect(args).not.toContain("-F");
     expect(oFlags(args)).toEqual(probeOptions(PROBE_PIN_FILES, false).map(([k, v]) => `${k}=${v}`));
   });
 
-  it("still rejects a bad user or host before spawning anything", () => {
-    expect(checkGitSsh("github.com", "-oProxyCommand=x").status).toBe("error");
-    expect(checkGitSsh("github.com; id").status).toBe("error");
+  it("still rejects a bad user or host before spawning anything", async () => {
+    expect((await checkGitSsh("github.com", "-oProxyCommand=x")).status).toBe("error");
+    expect((await checkGitSsh("github.com; id")).status).toBe("error");
     expect(calls).toHaveLength(0);
   });
 });
 
 describe("checkGitSsh host-key outcomes", () => {
-  it("a changed key names the cause and gives the platform-aware replace command", () => {
+  it("a changed key names the cause and gives the platform-aware replace command", async () => {
     sshSays = () => ({
       ok: false,
       text: "Host key for github.com has changed and you have requested strict checking.\nHost key verification failed.",
     });
-    const r = checkGitSsh("github.com");
+    const r = await checkGitSsh("github.com");
     expect(r.status).toBe("error");
     expect(r.message).toContain("Host key verification failed for github.com");
     expect(r.message).toMatch(/changed/);
     expect(r.message).toContain(replaceHostKeyCommand("github.com", 22));
   });
 
-  it("a strict-mode refusal of an unpinned host says so and gives the keyscan command", () => {
+  it("a strict-mode refusal of an unpinned host says so and gives the keyscan command", async () => {
     vi.stubEnv("SSH_MCP_STRICT_HOSTKEYS", "1");
     sshSays = () => ({
       ok: false,
       text: "No ED25519 host key is known for github.com and you have requested strict checking.\nHost key verification failed.",
     });
-    const r = checkGitSsh("github.com");
+    const r = await checkGitSsh("github.com");
     expect(r.status).toBe("error");
     expect(r.message).toContain("github.com");
     expect(r.message).toContain("SSH_MCP_STRICT_HOSTKEYS");
     expect(r.message).toContain(keyscanCommand("github.com", 22));
   });
 
-  it("a strict refusal of a different name (a ProxyJump hop) is attributed to that name", () => {
+  it("a strict refusal of a different name (a ProxyJump hop) is attributed to that name", async () => {
     vi.stubEnv("SSH_MCP_STRICT_HOSTKEYS", "1");
     sshSays = () => ({
       ok: false,
       text: "No ED25519 host key is known for bastion.test and you have requested strict checking.\nHost key verification failed.",
     });
-    expect(checkGitSsh("github.com").message).toContain('"bastion.test"');
+    expect((await checkGitSsh("github.com")).message).toContain('"bastion.test"');
   });
 });
 
@@ -177,9 +178,9 @@ describe("checkGitSsh success parsing is unchanged", () => {
     [GITHUB, "jeffy"],
     ["Welcome to GitLab, @jeff-yaw!", "jeff-yaw"],
     ["logged in as jeffy.", "jeffy"],
-  ])("%s", (text, who) => {
+  ])("%s", async (text, who) => {
     sshSays = () => ({ ok: false, text });
-    const r = checkGitSsh("git.example.test");
+    const r = await checkGitSsh("git.example.test");
     expect(r.status).toBe("ok");
     expect(r.authenticatedAs).toBe(who);
   });
@@ -195,8 +196,8 @@ describe("checkGitSsh success parsing is unchanged", () => {
 const hasSsh = spawnSync("ssh", ["-V"], { stdio: "ignore", windowsHide: true }).status === 0;
 
 describe.skipIf(!hasSsh)("checkGitSsh's -F file against a real ssh -G", () => {
-  it("overrides the user's StrictHostKeyChecking / UserKnownHostsFile / UpdateHostKeys", (ctx) => {
-    checkGitSsh("github.com");
+  it("overrides the user's StrictHostKeyChecking / UserKnownHostsFile / UpdateHostKeys", async (ctx) => {
+    await checkGitSsh("github.com");
     const generated = gitCall().configText;
     if (!generated) return ctx.skip();
     const dir = mkdtempSync(join(tmpdir(), "ssh-mcp-gitcheck-"));

@@ -14,17 +14,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../ssh.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../ssh.js")>();
-  return { ...actual, connectWithProxy: vi.fn(), resolveConfig: vi.fn(actual.resolveConfig) };
+  return {
+    ...actual,
+    connectWithProxy: vi.fn(),
+    resolveConfig: vi.fn(actual.resolveConfig),
+    // Pins the pool's own admission timing (resolve and admit in one turn once a host's
+    // `ssh -G` answer is memoized); the async warm-up itself is async-spawns.test.ts's.
+    sshConfigIsWarm: () => true,
+  };
 });
 // `ssh -G` reported unavailable: resolveConfig's no-ssh-client fallback, no subprocess per host.
 vi.mock("../diagnose.js", async (importOriginal) => {
+  const { withRunArgsAsync } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("../diagnose.js")>();
-  return {
+  return withRunArgsAsync({
     ...actual,
     runArgs: vi.fn((cmd: string, args: string[], opts?: Parameters<typeof actual.runArgs>[2]) =>
       cmd === "ssh" && args[0] === "-G" ? { ok: false, stdout: "" } : actual.runArgs(cmd, args, opts),
     ),
-  };
+  });
 });
 // A pass-through spy on the KDF the password fingerprint runs.
 vi.mock("node:crypto", async (importOriginal) => {

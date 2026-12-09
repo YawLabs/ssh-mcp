@@ -32,10 +32,11 @@ vi.mock("node:os", async (importOriginal) => {
 });
 
 vi.mock("node:child_process", async (importOriginal) => {
+  const { withAsyncExecFile } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("node:child_process")>();
   const fail = (stderr: string) =>
     Object.assign(new Error(`Command failed: ${stderr}`), { stdout: Buffer.from(""), stderr: Buffer.from(stderr) });
-  return {
+  return withAsyncExecFile({
     ...actual,
     execFileSync: (cmd: string, args: string[], opts?: { env?: Record<string, string> }) => {
       edges.spawns.push({ cmd, args });
@@ -53,15 +54,20 @@ vi.mock("node:child_process", async (importOriginal) => {
       }
       throw fail(`${cmd}: not found`); // ssh-keygen -F: no known_hosts entry
     },
-  };
+  });
 });
 
 vi.mock("ssh2", async () => {
   const { EventEmitter } = await import("node:events");
+  const { asyncVerifier } = await import("./helpers/exec-file-from-sync.js");
   class FakeClient extends EventEmitter {
     connect(cfg: Record<string, any>) {
-      queueMicrotask(() => {
-        if (edges.dial.hostKey && typeof cfg.hostVerifier === "function" && !cfg.hostVerifier(edges.dial.hostKey)) {
+      queueMicrotask(async () => {
+        if (
+          edges.dial.hostKey &&
+          typeof cfg.hostVerifier === "function" &&
+          !(await asyncVerifier(cfg.hostVerifier)(edges.dial.hostKey))
+        ) {
           return void this.emit("error", new Error("Host denied (verification failed)"));
         }
         const error = edges.dial.errorByHost.get(cfg.host) ?? edges.dial.error;
@@ -259,10 +265,14 @@ describe("a network failure reports the dial target, not the agent", () => {
     expect(err.message).not.toContain("ssh-keyscan");
   });
 
-  it("spawns no ssh-add and no ssh-keygen while diagnosing", () => {
+  it("spawns no ssh-add and no ssh-keygen while diagnosing", async () => {
     const resolved = resolveConfig({ host: "web.test" });
     edges.spawns = []; // the `ssh -G` resolve is not a diagnostic
-    const enhanced = enhanceSshError(netErr("ECONNREFUSED", "connect ECONNREFUSED 10.0.0.5:22"), "web.test", resolved);
+    const enhanced = await enhanceSshError(
+      netErr("ECONNREFUSED", "connect ECONNREFUSED 10.0.0.5:22"),
+      "web.test",
+      resolved,
+    );
     expect((enhanced as Error).message).toContain("[INFO] Target");
     expect(edges.spawns).toEqual([]);
   });
@@ -329,10 +339,10 @@ describe("a host-key failure reports the host key, not the agent", () => {
     expect(spawned("ssh-add")).toEqual([]);
   });
 
-  it("with no recorded reason, falls back to the Known Hosts check alone", () => {
+  it("with no recorded reason, falls back to the Known Hosts check alone", async () => {
     const resolved = resolveConfig({ host: "old.test" });
     edges.spawns = [];
-    const err = enhanceSshError(new Error("Host denied (verification failed)"), "old.test", resolved) as Error;
+    const err = (await enhanceSshError(new Error("Host denied (verification failed)"), "old.test", resolved)) as Error;
     expect(sections(err.message)).toEqual(["Known Hosts", "Suggested fixes"]);
     // Platform-neutral: win32 leads with ssh_known_hosts_fix and pipes to Out-File (keyscanCommand).
     expect(err.message).toContain("Add host key: ");
@@ -465,7 +475,7 @@ describe("an auth failure keeps the agent warning, and says why it applies", () 
       edges.dial.errorByHost.set("10.0.0.5", AUTH());
       const err = await connectWithProxy(resolved).catch((e: unknown) => e);
       expect(resolved.failedJumpHop).toBeUndefined();
-      const enhanced = enhanceSshError(err, "prod", resolved) as Error;
+      const enhanced = (await enhanceSshError(err, "prod", resolved)) as Error;
       expect(sections(enhanced.message)).toEqual(["Authentication"]);
       expect(enhanced.message).toContain('user "deploy" at 10.0.0.5 port 22 offered the password given');
     });
@@ -492,9 +502,9 @@ describe("an auth failure keeps the agent warning, and says why it applies", () 
 // ---------------------------------------------------------------- unknown
 
 describe("an unclassified failure keeps the full set", () => {
-  it("runs every check, in the original order", () => {
+  it("runs every check, in the original order", async () => {
     edges.home = HOME_NO_KEYS;
-    const text = formatDiagnostics("web.test");
+    const text = await formatDiagnostics("web.test");
     expect(text.split("\n").map((l) => l.match(/^\[\w+\] ([^:]+):/)?.[1] ?? l.split(":")[0])).toEqual([
       "SSH Agent",
       "SSH Keys",
@@ -503,17 +513,17 @@ describe("an unclassified failure keeps the full set", () => {
     ]);
   });
 
-  it("does not suggest loading a key for the stale-SSH_AUTH_SOCK warning", () => {
-    const text = formatDiagnostics("web.test");
+  it("does not suggest loading a key for the stale-SSH_AUTH_SOCK warning", async () => {
+    const text = await formatDiagnostics("web.test");
     expect(text).toContain("[WARNING] SSH Agent: Windows OpenSSH agent is running, but SSH_AUTH_SOCK");
     expect(text).not.toContain("Load a key");
     expect(text).not.toContain("This connection offered");
   });
 
-  it("still suggests loading a key when the agent really has none", () => {
+  it("still suggests loading a key when the agent really has none", async () => {
     setPlatform("linux");
     edges.inheritedAgent = "empty";
-    const text = formatDiagnostics("web.test");
+    const text = await formatDiagnostics("web.test");
     expect(text).toContain("[WARNING] SSH Agent: ssh-agent is running but has no keys loaded");
     expect(text).toContain("Load a key: ssh-add ~/.ssh/id_ed25519");
   });

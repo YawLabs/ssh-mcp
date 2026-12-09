@@ -500,7 +500,7 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
     },
     READ_ONLY_REMOTE,
     async ({ host, port }) => {
-      const report = diagnose(host, port);
+      const report = await diagnose(host, port);
 
       const lines: string[] = [];
       const t = report.target;
@@ -534,7 +534,7 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
     "Ensure ssh-agent is running and reachable. Starts a new agent if needed and sets environment variables so subsequent SSH operations work. Use this FIRST when SSH operations fail with agent-related errors.",
     {},
     async () => {
-      const result = ensureAgent();
+      const result = await ensureAgent();
       const lines: string[] = [];
       lines.push(result.message);
       if (result.socket) lines.push(`Socket: ${result.socket}`);
@@ -560,7 +560,7 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
       // Three different situations all produce zero keys and only one of them is fixed by
       // running ssh-keygen, so each gets its own message and its own isError. Telling an
       // operator whose ~/.ssh is unreadable to "generate a key" sends them the wrong way.
-      const listing = listSshKeysDetailed();
+      const listing = await listSshKeysDetailed();
 
       if (listing.status === "unreadable") {
         return {
@@ -618,7 +618,7 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
       keyPath: z.string().describe("Path to the SSH private key to load (e.g. ~/.ssh/id_ed25519)"),
     },
     async ({ keyPath }) => {
-      const result = loadKey(keyPath);
+      const result = await loadKey(keyPath);
       return { content: [{ type: "text", text: result.message }], isError: result.status === "error" };
     },
   );
@@ -631,7 +631,7 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
     },
     READ_ONLY_LOCAL,
     async ({ host }) => {
-      const result = configLookup(host);
+      const result = await configLookup(host);
       if ("error" in result) {
         return { content: [{ type: "text", text: result.error }], isError: true };
       }
@@ -673,7 +673,7 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
       port: ConfigPortSchema,
     },
     async ({ host, port }) => {
-      const result = fixKnownHosts(host, port);
+      const result = await fixKnownHosts(host, port);
       const lines: string[] = [result.message];
       if (result.actions.length > 0) {
         lines.push("");
@@ -693,7 +693,7 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
     },
     READ_ONLY_REMOTE,
     async ({ host, port }) => {
-      const result = testConnection(host, port);
+      const result = await testConnection(host, port);
       return { content: [{ type: "text", text: result.message }], isError: result.status === "error" };
     },
   );
@@ -720,7 +720,7 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
     },
     READ_ONLY_REMOTE,
     async ({ host, user }) => {
-      const result = checkGitSsh(host || "github.com", user || "git");
+      const result = await checkGitSsh(host || "github.com", user || "git");
       const lines: string[] = [result.message];
       if (result.authenticatedAs) {
         lines.push(`Authenticated as: ${result.authenticatedAs}`);

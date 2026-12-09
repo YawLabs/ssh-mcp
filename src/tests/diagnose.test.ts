@@ -167,16 +167,16 @@ describe("isValidSshHost", () => {
 // env-diagnose-coverage.test.ts.
 
 describe("checkKnownHosts", () => {
-  it("returns error for invalid hostname", () => {
-    const result = checkKnownHosts("host; rm -rf /");
+  it("returns error for invalid hostname", async () => {
+    const result = await checkKnownHosts("host; rm -rf /");
     expect(result.status).toBe("error");
     expect(result.message).toMatch(/Invalid hostname/);
   });
 });
 
 describe("diagnose", () => {
-  it("rejects invalid hostname early", () => {
-    const report = diagnose("host; rm -rf /");
+  it("rejects invalid hostname early", async () => {
+    const report = await diagnose("host; rm -rf /");
     expect(report.overall).toBe("error");
     expect(report.checks[0].name).toBe("Input Validation");
   });

@@ -23,8 +23,9 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 
 const sshG = vi.hoisted(() => ({ table: new Map<string, string>() }));
 vi.mock("../diagnose.js", async (importOriginal) => {
+  const { withRunArgsAsync } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("../diagnose.js")>();
-  return {
+  return withRunArgsAsync({
     ...actual,
     runArgs: (cmd: string, args: string[]) => {
       if (cmd === "ssh" && args[0] === "-G") {
@@ -33,7 +34,7 @@ vi.mock("../diagnose.js", async (importOriginal) => {
       }
       return { stdout: "", ok: false };
     },
-  };
+  });
 });
 const fakeHome = vi.hoisted(() => ({ path: "" }));
 vi.mock("node:os", async (importOriginal) => {

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { asyncVerifier } from "./helpers/exec-file-from-sync.js";
 
 // ---------------------------------------------------------------------------
 // What this suite pins
@@ -123,8 +124,9 @@ vi.mock("node:os", async (importOriginal) => {
 // `ssh -G` is the only impure edge resolveConfig touches here (known_hosts is read
 // lazily on the dial path via ssh-keygen, which answers "miss" below).
 vi.mock("../diagnose.js", async (importOriginal) => {
+  const { withRunArgsAsync } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("../diagnose.js")>();
-  return {
+  return withRunArgsAsync({
     ...actual,
     runArgs: (cmd: string, args: string[]) => {
       stubs.runArgsCalls.push({ cmd, args });
@@ -139,7 +141,7 @@ vi.mock("../diagnose.js", async (importOriginal) => {
       }
       return { stdout: "", ok: false };
     },
-  };
+  });
 });
 
 const {
@@ -946,16 +948,16 @@ describe("G8 -- the host verifier checks BOTH the alias and the resolved hostnam
     clearSshConfigCache();
   });
 
-  it("accepts when known_hosts answers for the RESOLVED hostname, not the alias", () => {
+  it("accepts when known_hosts answers for the RESOLVED hostname, not the alias", async () => {
     // The real shape: `Host prod` in ssh_config maps to 10.0.0.5, and ssh-keyscan
     // wrote the entry under the address. Looking up only the alias would reject a
     // host the operator has legitimately trusted.
     stubs.sshConfigLines = ["hostname 10.0.0.5", "user deploy", "port 22"];
     stubs.knownHosts = { "10.0.0.5": line("10.0.0.5") };
 
-    const verify = resolveConfig({ host: "prod" }).connectConfig.hostVerifier as (k: Buffer) => boolean;
+    const verify = asyncVerifier(resolveConfig({ host: "prod" }).connectConfig.hostVerifier);
 
-    expect(verify(KEY)).toBe(true);
+    expect(await verify(KEY)).toBe(true);
     // Both spellings were tried -- the alias first, then what `ssh -G` resolved.
     const targets = stubs.runArgsCalls
       .filter((c) => c.cmd === "ssh-keygen" && c.args[0] === "-F")
@@ -964,35 +966,35 @@ describe("G8 -- the host verifier checks BOTH the alias and the resolved hostnam
     expect(targets).toContain("10.0.0.5");
   });
 
-  it("accepts when known_hosts answers for the ALIAS instead", () => {
+  it("accepts when known_hosts answers for the ALIAS instead", async () => {
     stubs.sshConfigLines = ["hostname 10.0.0.5", "user deploy", "port 22"];
     stubs.knownHosts = { prod: line("prod") };
 
-    const verify = resolveConfig({ host: "prod" }).connectConfig.hostVerifier as (k: Buffer) => boolean;
+    const verify = asyncVerifier(resolveConfig({ host: "prod" }).connectConfig.hostVerifier);
 
-    expect(verify(KEY)).toBe(true);
+    expect(await verify(KEY)).toBe(true);
   });
 
-  it("rejects a key that matches NEITHER name, and says which names it looked under", () => {
+  it("rejects a key that matches NEITHER name, and says which names it looked under", async () => {
     stubs.sshConfigLines = ["hostname 10.0.0.5", "user deploy", "port 22"];
     stubs.knownHosts = { "10.0.0.5": line("10.0.0.5") };
 
     const resolved = resolveConfig({ host: "prod" });
-    const verify = resolved.connectConfig.hostVerifier as (k: Buffer) => boolean;
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
 
-    expect(verify(Buffer.from("a-completely-different-key"))).toBe(false);
+    expect(await verify(Buffer.from("a-completely-different-key"))).toBe(false);
     // The rejection names both spellings, so an operator can see where we looked.
     expect(resolved.hostKeyRejection?.current?.message).toContain("for prod / 10.0.0.5");
   });
 
-  it("does not look up the same name twice when the alias IS the hostname", () => {
+  it("does not look up the same name twice when the alias IS the hostname", async () => {
     // `ssh -G` echoes the host back as hostname for an unconfigured host, so the two
     // verifier names collapse to one and the second lookup would be pure waste.
     stubs.sshConfigLines = ["hostname web1.test", "user deploy", "port 22"];
     stubs.knownHosts = {};
 
-    const verify = resolveConfig({ host: "web1.test" }).connectConfig.hostVerifier as (k: Buffer) => boolean;
-    verify(KEY);
+    const verify = asyncVerifier(resolveConfig({ host: "web1.test" }).connectConfig.hostVerifier);
+    await verify(KEY);
 
     const targets = stubs.runArgsCalls
       .filter((c) => c.cmd === "ssh-keygen" && c.args[0] === "-F")
@@ -1012,41 +1014,41 @@ describe("G13 -- the known-host type memo feeding algorithm ordering", () => {
 
   const keygenSpawns = () => stubs.runArgsCalls.filter((c) => c.cmd === "ssh-keygen" && c.args[0] === "-F").length;
 
-  it("reuses one `ssh-keygen -F` across repeated resolves inside the TTL", () => {
+  it("reuses one `ssh-keygen -F` across repeated resolves inside the TTL", async () => {
     // resolveConfig runs on every pool acquire, so without the memo a bastion
     // fronting several targets pays a spawn per call for an answer that cannot differ.
     const a = resolveConfig({ host: "memo.test" });
-    a.applyHostKeyAlgorithms?.();
+    await a.applyHostKeyAlgorithms?.();
     const afterFirst = keygenSpawns();
     expect(afterFirst).toBeGreaterThan(0);
 
     const b = resolveConfig({ host: "memo.test" });
-    b.applyHostKeyAlgorithms?.();
+    await b.applyHostKeyAlgorithms?.();
 
     expect(keygenSpawns()).toBe(afterFirst);
   });
 
-  it("re-reads once the memo is cleared, so a mid-session ssh-keyscan is picked up", () => {
+  it("re-reads once the memo is cleared, so a mid-session ssh-keyscan is picked up", async () => {
     const a = resolveConfig({ host: "memo.test" });
-    a.applyHostKeyAlgorithms?.();
+    await a.applyHostKeyAlgorithms?.();
     const afterFirst = keygenSpawns();
 
     clearKnownHostTypeCache(); // stands in for the 5s TTL lapsing
     const b = resolveConfig({ host: "memo.test" });
-    b.applyHostKeyAlgorithms?.();
+    await b.applyHostKeyAlgorithms?.();
 
     expect(keygenSpawns()).toBeGreaterThan(afterFirst);
   });
 
-  it("feeds ORDERING only -- the verifier always re-reads known_hosts itself", () => {
+  it("feeds ORDERING only -- the verifier always re-reads known_hosts itself", async () => {
     // The memo can only ever produce a suboptimal negotiation order, never a wrong
     // accept/reject, because buildHostVerifier does its own lookup on every call.
     const resolved = resolveConfig({ host: "memo.test" });
-    const verify = resolved.connectConfig.hostVerifier as (k: Buffer) => boolean;
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
     const before = keygenSpawns();
 
-    verify(Buffer.from("x"));
-    verify(Buffer.from("y"));
+    await verify(Buffer.from("x"));
+    await verify(Buffer.from("y"));
 
     expect(keygenSpawns()).toBeGreaterThan(before);
   });
@@ -1416,20 +1418,20 @@ describe("G11 -- formatDiagnostics maps each failing check to its remedy", () =>
     clearSshConfigCache();
   });
 
-  it("returns a non-empty report naming the checks that are not ok", () => {
+  it("returns a non-empty report naming the checks that are not ok", async () => {
     // Every runArgs call fails under this harness (no agent, no keys, no known_hosts),
     // which is exactly the broken machine formatDiagnostics exists to describe.
-    const text = formatDiagnostics("web1.test");
+    const text = await formatDiagnostics("web1.test");
     expect(text).toBeTruthy();
     expect(text).toContain("Suggested fixes:");
   });
 
-  it("suggests adding the host key when known_hosts has no entry", () => {
-    const text = formatDiagnostics("web1.test");
+  it("suggests adding the host key when known_hosts has no entry", async () => {
+    const text = await formatDiagnostics("web1.test");
     expect(text).toContain('ssh-keyscan -H "web1.test"');
   });
 
-  it("names the host it was asked about, not a fixed string", () => {
-    expect(formatDiagnostics("other.test")).toContain("other.test");
+  it("names the host it was asked about, not a fixed string", async () => {
+    expect(await formatDiagnostics("other.test")).toContain("other.test");
   });
 });

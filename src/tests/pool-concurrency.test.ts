@@ -11,6 +11,10 @@ vi.mock("../ssh.js", async (importOriginal) => {
     ...actual,
     connectWithProxy: vi.fn(),
     resolveConfig: vi.fn(actual.resolveConfig),
+    // These suites pin the pool's own admission timing, which resolves and admits in one
+    // synchronous turn once a host's `ssh -G` answer is memoized. Report every host as
+    // memoized so they keep doing that; the async warm-up itself is async-spawns.test.ts's.
+    sshConfigIsWarm: () => true,
   };
 });
 
@@ -19,13 +23,14 @@ vi.mock("../ssh.js", async (importOriginal) => {
 // timeout on a loaded machine. Reporting it as unavailable takes resolveConfig's
 // documented no-ssh-client fallback, which is all the pool logic here needs.
 vi.mock("../diagnose.js", async (importOriginal) => {
+  const { withRunArgsAsync } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("../diagnose.js")>();
-  return {
+  return withRunArgsAsync({
     ...actual,
     runArgs: vi.fn((cmd: string, args: string[], opts?: Parameters<typeof actual.runArgs>[2]) =>
       cmd === "ssh" && args[0] === "-G" ? { ok: false, stdout: "" } : actual.runArgs(cmd, args, opts),
     ),
-  };
+  });
 });
 
 import { ConnectionPool, isPoolFullError, POOL_FULL_ERROR_CODE, PoolFullError } from "../pool.js";

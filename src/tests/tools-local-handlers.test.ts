@@ -640,7 +640,7 @@ describe("listSshKeysDetailed tells the three empty results apart", () => {
 
   it("no ~/.ssh at all -> status 'no-dir', with the path it looked for", async () => {
     const { listSshKeysDetailed } = await realEnv();
-    const listing = listSshKeysDetailed();
+    const listing = await listSshKeysDetailed();
     expect(listing.status).toBe("no-dir");
     expect(listing.keys).toEqual([]);
     expect(listing.dir).toBe(join(tmpHome, ".ssh"));
@@ -649,7 +649,7 @@ describe("listSshKeysDetailed tells the three empty results apart", () => {
   it("a readable ~/.ssh holding no private keys -> status 'ok' with zero keys", async () => {
     mkdirSync(join(tmpHome, ".ssh"));
     const { listSshKeysDetailed } = await realEnv();
-    const listing = listSshKeysDetailed();
+    const listing = await listSshKeysDetailed();
     expect(listing.status).toBe("ok");
     expect(listing.keys).toEqual([]);
   });
@@ -659,7 +659,7 @@ describe("listSshKeysDetailed tells the three empty results apart", () => {
     // ENOTDIR. Portable stand-in for the EACCES case, which chmod cannot produce on Windows.
     writeFileSync(join(tmpHome, ".ssh"), "not a directory");
     const { listSshKeysDetailed } = await realEnv();
-    const listing = listSshKeysDetailed();
+    const listing = await listSshKeysDetailed();
     expect(listing.status).toBe("unreadable");
     expect(listing.keys).toEqual([]);
     // The reason is what the handler shows the operator, so it has to be the real errno text.
@@ -670,12 +670,12 @@ describe("listSshKeysDetailed tells the three empty results apart", () => {
     // The wrapper is what env.test.ts / env-hardening.test.ts and server.ts still use; it
     // must keep returning the array, empty, for all three statuses.
     const { listSshKeys } = await realEnv();
-    expect(listSshKeys()).toEqual([]);
+    expect(await listSshKeys()).toEqual([]);
     mkdirSync(join(tmpHome, ".ssh"));
-    expect(listSshKeys()).toEqual([]);
+    expect(await listSshKeys()).toEqual([]);
     rmSync(join(tmpHome, ".ssh"), { recursive: true });
     writeFileSync(join(tmpHome, ".ssh"), "not a directory");
-    expect(listSshKeys()).toEqual([]);
+    expect(await listSshKeys()).toEqual([]);
   });
 
   it("finds a real private key in a readable ~/.ssh and reports status 'ok'", async () => {
@@ -687,7 +687,7 @@ describe("listSshKeysDetailed tells the three empty results apart", () => {
       "-----BEGIN OPENSSH PRIVATE KEY-----\nnotarealkey\n-----END OPENSSH PRIVATE KEY-----\n",
     );
     const { listSshKeysDetailed } = await realEnv();
-    const listing = listSshKeysDetailed();
+    const listing = await listSshKeysDetailed();
     expect(listing.status).toBe("ok");
     expect(listing.keys.map((k) => k.name)).toEqual(["id_test"]);
   });

@@ -19,8 +19,9 @@ type FakeRun = { stdout?: string; stderr?: string; fail?: boolean };
 let execHandler: ((cmd: string, args: string[]) => FakeRun) | null = null;
 
 vi.mock("node:child_process", async (importOriginal) => {
+  const { withAsyncExecFile } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("node:child_process")>();
-  return {
+  return withAsyncExecFile({
     ...actual,
     execFileSync: (cmd: string, args: string[], ...rest: unknown[]) => {
       if (!execHandler) return (actual.execFileSync as (...a: unknown[]) => unknown)(cmd, args, ...rest);
@@ -36,7 +37,7 @@ vi.mock("node:child_process", async (importOriginal) => {
       }
       return r.stdout ?? "";
     },
-  };
+  });
 });
 
 // ~/.ssh fakes. Both stay null unless a test opts in, so untouched tests keep
@@ -165,39 +166,39 @@ function keygenOnly(keygen: (target: string) => FakeRun) {
 }
 
 describe("fixKnownHosts reports the removal that actually happened", () => {
-  it("says 'nothing to remove' when the host was not in known_hosts (exit 0, miss line on stderr)", () => {
+  it("says 'nothing to remove' when the host was not in known_hosts (exit 0, miss line on stderr)", async () => {
     keygenOnly(keygenMiss);
 
-    const result = fixKnownHosts("brand-new-host.example.com");
+    const result = await fixKnownHosts("brand-new-host.example.com");
 
     expect(result.actions).toContain("No existing host key for brand-new-host.example.com (nothing to remove)");
     // The regression: a first-time host used to be told its key was removed.
     expect(result.actions.join("\n")).not.toContain("Removed old host key");
   });
 
-  it("still says 'nothing to remove' if a build prints the miss line to stdout instead", () => {
+  it("still says 'nothing to remove' if a build prints the miss line to stdout instead", async () => {
     // Classification must not depend on which stream carries the miss line.
     keygenOnly((t) => ({ stdout: KEYGEN_MISS_OUT(t) }));
 
-    const result = fixKnownHosts("brand-new-host.example.com");
+    const result = await fixKnownHosts("brand-new-host.example.com");
 
     expect(result.actions).toContain("No existing host key for brand-new-host.example.com (nothing to remove)");
     expect(result.actions.join("\n")).not.toContain("Removed old host key");
   });
 
-  it("fails CLOSED: an unrecognised zero-exit output is 'absent', never 'removed'", () => {
+  it("fails CLOSED: an unrecognised zero-exit output is 'absent', never 'removed'", async () => {
     // The classifier must key off the HIT markers. Testing for the ABSENCE of
     // the miss marker reports "removed" for any output lacking it -- including
     // the empty stdout of a real miss, which is the original bug.
     keygenOnly(() => ({ stdout: "some future ssh-keygen wording nobody has seen" }));
 
-    const result = fixKnownHosts("mystery-host.example.com");
+    const result = await fixKnownHosts("mystery-host.example.com");
 
     expect(result.actions).toContain("No existing host key for mystery-host.example.com (nothing to remove)");
     expect(result.actions.join("\n")).not.toContain("Removed old host key");
   });
 
-  it("treats a completely absent known_hosts file as 'nothing to remove', not a failure", () => {
+  it("treats a completely absent known_hosts file as 'nothing to remove', not a failure", async () => {
     // Probed on OpenSSH_10.2p1: `ssh-keygen -R host -f <missing>` exits 255 with
     // "Cannot stat <path>: No such file or directory". That is the normal state on
     // a fresh machine, and it used to surface as "Could not remove existing host
@@ -207,62 +208,62 @@ describe("fixKnownHosts reports the removal that actually happened", () => {
       stderr: "Cannot stat /home/someone/.ssh/known_hosts: No such file or directory",
     }));
 
-    const result = fixKnownHosts("first-ever-host.example.com");
+    const result = await fixKnownHosts("first-ever-host.example.com");
 
     expect(result.actions).toContain("No existing host key for first-ever-host.example.com (nothing to remove)");
     expect(result.actions.join("\n")).not.toContain("Could not remove");
   });
 
-  it("still reports a genuine ssh-keygen failure as a failure", () => {
+  it("still reports a genuine ssh-keygen failure as a failure", async () => {
     // The absent-file carve-out must not swallow real errors (permissions, a
     // corrupt file). Anything that is not the missing-file shape stays "failed".
     keygenOnly(() => ({ fail: true, stderr: "Permission denied" }));
 
-    const result = fixKnownHosts("locked-down.example.com");
+    const result = await fixKnownHosts("locked-down.example.com");
 
     expect(result.actions.join("\n")).toContain("Could not remove existing host key for locked-down.example.com");
   });
 
-  it("says 'Removed' only when ssh-keygen actually rewrote known_hosts", () => {
+  it("says 'Removed' only when ssh-keygen actually rewrote known_hosts", async () => {
     keygenOnly(keygenHit);
 
-    const result = fixKnownHosts("stale-host.example.com");
+    const result = await fixKnownHosts("stale-host.example.com");
 
     expect(result.actions).toContain("Removed old host key for stale-host.example.com");
   });
 
-  it("recognises a hit for a host whose name itself contains 'updated.'", () => {
+  it("recognises a hit for a host whose name itself contains 'updated.'", async () => {
     // The " updated." marker is end-of-line anchored so a hostname cannot forge
     // it; the "found: line" marker carries this case regardless.
     keygenOnly(keygenHit);
 
-    const result = fixKnownHosts("updated.example.com");
+    const result = await fixKnownHosts("updated.example.com");
 
     expect(result.actions).toContain("Removed old host key for updated.example.com");
   });
 
-  it("does not let a hostname containing 'updated.' forge a removal on a miss", () => {
+  it("does not let a hostname containing 'updated.' forge a removal on a miss", async () => {
     keygenOnly((t) => ({ stdout: KEYGEN_MISS_OUT(t) }));
 
-    const result = fixKnownHosts("updated.example.com");
+    const result = await fixKnownHosts("updated.example.com");
 
     expect(result.actions).toContain("No existing host key for updated.example.com (nothing to remove)");
   });
 
-  it("surfaces a real ssh-keygen failure instead of silently reporting nothing", () => {
+  it("surfaces a real ssh-keygen failure instead of silently reporting nothing", async () => {
     // Fixture deliberately NOT "Cannot stat ... No such file or directory": that
     // is a MISSING known_hosts, which is the normal fresh-machine state and is
     // classified "absent" (covered below), not a failure. A permissions error is
     // a genuine failure -- the file is there and ssh-keygen could not rewrite it.
     keygenOnly(() => ({ fail: true, stderr: "/home/u/.ssh/known_hosts: Permission denied" }));
 
-    const result = fixKnownHosts("some-host.example.com");
+    const result = await fixKnownHosts("some-host.example.com");
 
     expect(result.actions.join("\n")).toMatch(/Could not remove existing host key for some-host\.example\.com/);
     expect(result.actions.join("\n")).toContain("Permission denied");
   });
 
-  it("on a non-default port removes ONLY [host]:port, never port 22's bare entry", () => {
+  it("on a non-default port removes ONLY [host]:port, never port 22's bare entry", async () => {
     // The scan covered :2222 only, so deleting the bare (port-22) pin would drop it
     // with no replacement.
     const targets: string[] = [];
@@ -271,14 +272,14 @@ describe("fixKnownHosts reports the removal that actually happened", () => {
       return keygenHit(t);
     });
 
-    const result = fixKnownHosts("db.example.com", 2222);
+    const result = await fixKnownHosts("db.example.com", 2222);
 
     expect(targets).toEqual(["[db.example.com]:2222"]);
     expect(result.actions).toContain("Removed old host key for [db.example.com]:2222");
     expect(result.actions).not.toContain("Removed old host key for db.example.com");
   });
 
-  it("SCANS FIRST: a failed scan leaves known_hosts untouched -- no removal, no append", () => {
+  it("SCANS FIRST: a failed scan leaves known_hosts untouched -- no removal, no append", async () => {
     // Removing first meant a DNS blip deleted the pin and returned an error, turning a
     // verified host into a trust-always one.
     const order: string[] = [];
@@ -288,7 +289,7 @@ describe("fixKnownHosts reports the removal that actually happened", () => {
       return { fail: true, stderr: "getaddrinfo: Name or service not known" };
     });
 
-    const result = fixKnownHosts("pinned.example.com");
+    const result = await fixKnownHosts("pinned.example.com");
 
     expect(result.status).toBe("error");
     expect(result.message).toContain("known_hosts was left unchanged");
@@ -299,14 +300,14 @@ describe("fixKnownHosts reports the removal that actually happened", () => {
     expect(appendSpy).not.toHaveBeenCalled();
   });
 
-  it("treats an EMPTY scan as a failure too, and removes nothing", () => {
+  it("treats an EMPTY scan as a failure too, and removes nothing", async () => {
     const order: string[] = [];
     fakeExec((cmd, args) => {
       order.push(cmd);
       return cmd === "ssh-keygen" ? keygenHit(args[1]) : { stdout: "  \n" };
     });
 
-    expect(fixKnownHosts("pinned.example.com").status).toBe("error");
+    expect((await fixKnownHosts("pinned.example.com")).status).toBe("error");
     expect(order).toEqual(["ssh", "ssh-keyscan"]); // ssh = the read-only `ssh -G`
   });
 
@@ -332,24 +333,24 @@ describe("fixKnownHosts reports the removal that actually happened", () => {
       return targets;
     }
 
-    it("removes the BARE address at the default port, never the bracketed form", () => {
+    it("removes the BARE address at the default port, never the bracketed form", async () => {
       const targets = recordRemovalTargets();
-      fixKnownHosts("[::1]");
+      await fixKnownHosts("[::1]");
 
       expect(targets).toEqual(["::1"]);
       expect(targets).not.toContain("[::1]");
     });
 
-    it("uses [addr]:port on a non-default port, never the double-bracketed form", () => {
+    it("uses [addr]:port on a non-default port, never the double-bracketed form", async () => {
       const targets = recordRemovalTargets();
-      fixKnownHosts("[::1]", 2222);
+      await fixKnownHosts("[::1]", 2222);
 
       // The regression: `[${host}]:${port}` on an already-bracketed host. And only the
       // :2222 entry -- the bare `::1` entry is port 22's.
       expect(targets).toEqual(["[::1]:2222"]);
     });
 
-    it("hands ssh-keyscan the bare address so its output matches the -R targets", () => {
+    it("hands ssh-keyscan the bare address so its output matches the -R targets", async () => {
       let scanArgs: string[] = [];
       fakeExec((cmd, args) => {
         if (cmd === "ssh-keygen" && args[0] === "-R") return keygenHit(args[1]);
@@ -357,26 +358,26 @@ describe("fixKnownHosts reports the removal that actually happened", () => {
         return { stdout: "::1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" };
       });
 
-      fixKnownHosts("[::1]");
+      await fixKnownHosts("[::1]");
 
       expect(scanArgs).toEqual(["-H", "::1"]);
     });
 
-    it("leaves ordinary hostnames exactly as before", () => {
+    it("leaves ordinary hostnames exactly as before", async () => {
       const targets = recordRemovalTargets();
-      fixKnownHosts("db.example.com", 2222);
+      await fixKnownHosts("db.example.com", 2222);
 
       expect(targets).toEqual(["[db.example.com]:2222"]);
     });
   });
 
-  it("keeps the truthful removal line on the success path", () => {
+  it("keeps the truthful removal line on the success path", async () => {
     fakeExec((cmd, args) => {
       if (cmd === "ssh-keygen" && args[0] === "-R") return keygenMiss(args[1]);
       return { stdout: "new-host.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" };
     });
 
-    const result = fixKnownHosts("new-host.example.com");
+    const result = await fixKnownHosts("new-host.example.com");
 
     expect(result.status).toBe("ok");
     expect(appendSpy).toHaveBeenCalledTimes(1);
@@ -489,11 +490,11 @@ describe("checkConnectivity and testConnection share one classification", () => 
   ];
 
   for (const c of cases) {
-    it(`agrees on "${c.name}" while keeping each caller's own wording`, () => {
+    it(`agrees on "${c.name}" while keeping each caller's own wording`, async () => {
       fakeExec(() => c.run);
 
-      const diag = checkConnectivity("h.example.com");
-      const tool = testConnection("h.example.com");
+      const diag = await checkConnectivity("h.example.com");
+      const tool = await testConnection("h.example.com");
 
       // Same outcome from the shared classifier...
       expect(diag.status).toBe(c.status);
@@ -504,20 +505,20 @@ describe("checkConnectivity and testConnection share one classification", () => 
     });
   }
 
-  it("still rejects an invalid hostname before probing, in both callers", () => {
+  it("still rejects an invalid hostname before probing, in both callers", async () => {
     fakeExec(() => {
       throw new Error("ssh must not be spawned for an invalid hostname");
     });
 
-    expect(checkConnectivity("host; rm -rf /").message).toMatch(/Invalid hostname/);
-    expect(testConnection("host; rm -rf /").message).toMatch(/Invalid hostname/);
+    expect((await checkConnectivity("host; rm -rf /")).message).toMatch(/Invalid hostname/);
+    expect((await testConnection("host; rm -rf /")).message).toMatch(/Invalid hostname/);
   });
 
-  it("passes the port through to both callers' messages", () => {
+  it("passes the port through to both callers' messages", async () => {
     fakeExec(() => ({ stdout: "SSH_OK" }));
 
-    expect(checkConnectivity("h.example.com", 2222).message).toContain("h.example.com:2222");
-    expect(testConnection("h.example.com", 2222).message).toContain("h.example.com:2222");
+    expect((await checkConnectivity("h.example.com", 2222)).message).toContain("h.example.com:2222");
+    expect((await testConnection("h.example.com", 2222)).message).toContain("h.example.com:2222");
   });
 });
 
@@ -552,7 +553,7 @@ describe("SSH_NON_KEY_FILES is the single skip-list", () => {
     expect(result.message).not.toContain("environment");
   });
 
-  it("makes listSshKeys ignore the same files", () => {
+  it("makes listSshKeys ignore the same files", async () => {
     mockSshFiles = {
       id_ed25519: "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----",
       environment: "NOTE=this file mentions PRIVATE KEY but is not one",
@@ -560,7 +561,7 @@ describe("SSH_NON_KEY_FILES is the single skip-list", () => {
     };
     fakeExec(() => ({ stdout: "" }));
 
-    const names = listSshKeys().map((k) => k.name);
+    const names = (await listSshKeys()).map((k) => k.name);
 
     expect(names).toContain("id_ed25519");
     expect(names).not.toContain("environment");
@@ -588,44 +589,44 @@ describe("checkSshAgent does not report an unreachable agent as healthy", () => 
     if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
   });
 
-  it("reports an unrecognised ssh-add failure as an error, not ok", () => {
+  it("reports an unrecognised ssh-add failure as an error, not ok", async () => {
     vi.stubEnv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock");
     fakeExec(() => ({ fail: true, stderr: "error fetching identities: communication with agent failed" }));
 
-    const result = checkSshAgent();
+    const result = await checkSshAgent();
 
     expect(result.status).toBe("error");
     expect(result.message).not.toMatch(/ssh-agent running with keys/);
     vi.unstubAllEnvs();
   });
 
-  it("keeps the classic wording for the known unreachable phrasing", () => {
+  it("keeps the classic wording for the known unreachable phrasing", async () => {
     vi.stubEnv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock");
     fakeExec(() => ({ fail: true, stderr: "Could not open a connection to your authentication agent." }));
 
-    const result = checkSshAgent();
+    const result = await checkSshAgent();
 
     expect(result.status).toBe("error");
     expect(result.message).toMatch(/agent is not reachable/);
     vi.unstubAllEnvs();
   });
 
-  it("still treats 'no identities' as a running agent, even on a non-zero exit", () => {
+  it("still treats 'no identities' as a running agent, even on a non-zero exit", async () => {
     // A reachable agent holding nothing is a warning, never an error.
     vi.stubEnv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock");
     fakeExec(() => ({ fail: true, stderr: "The agent has no identities." }));
 
-    const result = checkSshAgent();
+    const result = await checkSshAgent();
 
     expect(result.status).toBe("warning");
     vi.unstubAllEnvs();
   });
 
-  it("still reports a healthy agent as ok", () => {
+  it("still reports a healthy agent as ok", async () => {
     vi.stubEnv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock");
     fakeExec(() => ({ stdout: "256 SHA256:abc123 user@host (ED25519)" }));
 
-    const result = checkSshAgent();
+    const result = await checkSshAgent();
 
     expect(result.status).toBe("ok");
     expect(result.message).toContain("SHA256:abc123");
@@ -883,25 +884,25 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
   // -- the agent-unreachable early return ------------------------------------
 
   describe("agent unreachable", () => {
-    it("returns ensureAgent's own message and never runs ssh-add against the key", () => {
+    it("returns ensureAgent's own message and never runs ssh-add against the key", async () => {
       agentDown();
 
-      const result = loadKey(KEY_ARG);
+      const result = await loadKey(KEY_ARG);
 
       expect(result.status).toBe("error");
       // The message is the AGENT's, verbatim -- not a load failure dressed up as
       // one. Compared against a live ensureAgent() under the same fake because
       // the wording is platform-specific (Windows names the service; Unix says
       // to eval ssh-agent -s).
-      expect(result.message).toBe(ensureAgent().message);
+      expect(result.message).toBe((await ensureAgent()).message);
       expect(result.message).not.toContain("Failed to load key");
       expect(result.message).not.toContain("chmod");
     });
 
-    it("does not spawn ssh-add against a dead agent", () => {
+    it("does not spawn ssh-add against a dead agent", async () => {
       agentDown();
 
-      loadKey(KEY_ARG);
+      await loadKey(KEY_ARG);
 
       // Only the `-l` probes ensureAgent itself makes. Loading a key into an
       // agent that is not there produces a confusing generic failure, which is
@@ -910,14 +911,14 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
       expect(calls.every((c) => c.cmd !== "ssh-add" || c.args[0] === "-l")).toBe(true);
     });
 
-    it("reports the dead agent even for a key that does not exist (agent check comes first)", () => {
+    it("reports the dead agent even for a key that does not exist (agent check comes first)", async () => {
       agentDown();
 
-      const result = loadKey("~/.ssh/definitely-absent");
+      const result = await loadKey("~/.ssh/definitely-absent");
 
       // Ordering pin: a missing agent is the operator's real problem, so it must
       // not be masked by "Key not found".
-      expect(result.message).toBe(ensureAgent().message);
+      expect(result.message).toBe((await ensureAgent()).message);
       expect(result.message).not.toContain("Key not found");
     });
   });
@@ -925,10 +926,10 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
   // -- `~` expansion ---------------------------------------------------------
 
   describe("~ expansion", () => {
-    it("expands a leading ~ to the home directory before handing the path to ssh-add", () => {
+    it("expands a leading ~ to the home directory before handing the path to ssh-add", async () => {
       agentUp({ stdout: "Identity added" });
 
-      const result = loadKey(KEY_ARG);
+      const result = await loadKey(KEY_ARG);
 
       const loadCall = calls.find((c) => c.cmd === "ssh-add" && c.args[0] !== "-l");
       // ssh-add gets the EXPANDED path: no shell is involved (execFileSync
@@ -939,31 +940,31 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
       expect(result.message).toBe(`Key loaded: ${KEY_RESOLVED}`);
     });
 
-    it("leaves an already-absolute path untouched", () => {
+    it("leaves an already-absolute path untouched", async () => {
       agentUp({ stdout: "Identity added" });
 
-      const result = loadKey(KEY_RESOLVED);
+      const result = await loadKey(KEY_RESOLVED);
 
       expect(result).toEqual({ status: "ok", message: `Key loaded: ${KEY_RESOLVED}` });
     });
 
-    it("reports the EXPANDED path in error messages, not the ~ form", () => {
+    it("reports the EXPANDED path in error messages, not the ~ form", async () => {
       agentUp({ fail: true, stderr: "Permissions 0644 for 'k' are too open." });
 
-      const result = loadKey(KEY_ARG);
+      const result = await loadKey(KEY_ARG);
 
       expect(result.message).toContain(KEY_RESOLVED);
       expect(result.message).not.toContain("~/.ssh");
     });
 
-    it("leaves the ~user form untouched instead of grafting it onto the CURRENT user's home", () => {
+    it("leaves the ~user form untouched instead of grafting it onto the CURRENT user's home", async () => {
       // loadKey shares expandTilde (ssh.ts), which expands only "~" and "~/". The old
       // inline expansion turned "~root/.ssh/id_rsa" into <home>/root/.ssh/id_rsa -- a
       // path the operator never named -- so the "Key not found" line pointed at the
       // wrong file. Now the path is reported exactly as given.
       agentUp({ stdout: "Identity added" });
 
-      const result = loadKey("~root/.ssh/id_rsa");
+      const result = await loadKey("~root/.ssh/id_rsa");
 
       expect(result.message).toBe("Key not found: ~root/.ssh/id_rsa");
     });
@@ -972,10 +973,10 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
   // -- key not found ---------------------------------------------------------
 
   describe("key not found", () => {
-    it("says so by resolved path and never spawns ssh-add for the key", () => {
+    it("says so by resolved path and never spawns ssh-add for the key", async () => {
       agentUp({ stdout: "Identity added" });
 
-      const result = loadKey("~/.ssh/absent-key");
+      const result = await loadKey("~/.ssh/absent-key");
 
       expect(result).toEqual({
         status: "error",
@@ -994,7 +995,7 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
   describe("too-open permissions -> chmod", () => {
     const chmodMessage = `Key ${KEY_RESOLVED} has too-open permissions. Fix: chmod 600 ${KEY_RESOLVED}`;
 
-    it("classifies on UNPROTECTED PRIVATE KEY alone", () => {
+    it("classifies on UNPROTECTED PRIVATE KEY alone", async () => {
       agentUp({
         fail: true,
         stderr: [
@@ -1006,24 +1007,24 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
         ].join("\n"),
       });
 
-      expect(loadKey(KEY_ARG)).toEqual({ status: "error", message: chmodMessage });
+      expect(await loadKey(KEY_ARG)).toEqual({ status: "error", message: chmodMessage });
     });
 
-    it("classifies on 'too open' alone", () => {
+    it("classifies on 'too open' alone", async () => {
       agentUp({ fail: true, stderr: `Permissions 0644 for '${KEY_RESOLVED}' are too open.` });
 
-      expect(loadKey(KEY_ARG)).toEqual({ status: "error", message: chmodMessage });
+      expect(await loadKey(KEY_ARG)).toEqual({ status: "error", message: chmodMessage });
     });
 
-    it("classifies on 'bad permissions' alone", () => {
+    it("classifies on 'bad permissions' alone", async () => {
       // Recent OpenSSH ends the too-open block with this line; on some builds it
       // is the only marker that survives into ssh-add's output.
       agentUp({ fail: true, stderr: `Error loading key "${KEY_RESOLVED}": bad permissions` });
 
-      expect(loadKey(KEY_ARG)).toEqual({ status: "error", message: chmodMessage });
+      expect(await loadKey(KEY_ARG)).toEqual({ status: "error", message: chmodMessage });
     });
 
-    it("handles the full real-world block (all three markers at once)", () => {
+    it("handles the full real-world block (all three markers at once)", async () => {
       agentUp({
         fail: true,
         stderr: [
@@ -1037,7 +1038,7 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
         ].join("\n"),
       });
 
-      const result = loadKey(KEY_ARG);
+      const result = await loadKey(KEY_ARG);
 
       expect(result.message).toBe(chmodMessage);
       // The operator gets a runnable fix, not a wall of ssh-add output.
@@ -1050,35 +1051,35 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
   describe("passphrase-protected key -> ssh-add manually", () => {
     const passphraseMessage = `Key ${KEY_RESOLVED} requires a passphrase, and ssh_key_load cannot enter a passphrase (it never prompts). Run this yourself in a terminal: ssh-add ${/\s/.test(KEY_RESOLVED) ? `"${KEY_RESOLVED}"` : KEY_RESOLVED}`;
 
-    it("classifies on 'passphrase' alone", () => {
+    it("classifies on 'passphrase' alone", async () => {
       agentUp({ fail: true, stderr: `Enter passphrase for ${KEY_RESOLVED}:` });
 
-      expect(loadKey(KEY_ARG)).toEqual({ status: "error", message: passphraseMessage });
+      expect(await loadKey(KEY_ARG)).toEqual({ status: "error", message: passphraseMessage });
     });
 
-    it("classifies on 'incorrect' alone", () => {
+    it("classifies on 'incorrect' alone", async () => {
       // Trimmed deliberately: the real line ("incorrect passphrase supplied to
       // decrypt private key") carries BOTH markers, so it cannot show that the
       // "incorrect" test is load-bearing on its own.
       agentUp({ fail: true, stderr: `Error loading key "${KEY_RESOLVED}": incorrect` });
 
-      expect(loadKey(KEY_ARG)).toEqual({ status: "error", message: passphraseMessage });
+      expect(await loadKey(KEY_ARG)).toEqual({ status: "error", message: passphraseMessage });
     });
 
-    it("handles the real non-interactive wording (both markers)", () => {
+    it("handles the real non-interactive wording (both markers)", async () => {
       agentUp({
         fail: true,
         stderr: `Error loading key "${KEY_RESOLVED}": incorrect passphrase supplied to decrypt private key`,
       });
 
-      expect(loadKey(KEY_ARG).message).toBe(passphraseMessage);
+      expect((await loadKey(KEY_ARG)).message).toBe(passphraseMessage);
     });
   });
 
   // -- ordering: permissions BEFORE passphrase -------------------------------
 
   describe("check order is load-bearing", () => {
-    it("prefers the permissions fix when an output carries BOTH sets of markers", () => {
+    it("prefers the permissions fix when an output carries BOTH sets of markers", async () => {
       // The permissions check runs FIRST in the source, and this is why: a
       // too-open key needs `chmod 600`, and telling the operator to re-run
       // `ssh-add` by hand sends them to a command that fails exactly the same
@@ -1091,18 +1092,18 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
         ),
       });
 
-      const result = loadKey(KEY_ARG);
+      const result = await loadKey(KEY_ARG);
 
       expect(result.message).toBe(`Key ${KEY_RESOLVED} has too-open permissions. Fix: chmod 600 ${KEY_RESOLVED}`);
       expect(result.message).not.toContain("requires a passphrase");
     });
 
-    it("still reaches the passphrase branch when no permissions marker is present", () => {
+    it("still reaches the passphrase branch when no permissions marker is present", async () => {
       // The other half of the ordering pin: permissions-first must not swallow
       // an ordinary passphrase failure.
       agentUp({ fail: true, stderr: `Enter passphrase for ${KEY_RESOLVED}:` });
 
-      const result = loadKey(KEY_ARG);
+      const result = await loadKey(KEY_ARG);
 
       expect(result.message).toContain("requires a passphrase");
       expect(result.message).not.toContain("chmod");
@@ -1112,10 +1113,10 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
   // -- generic fall-through --------------------------------------------------
 
   describe("unrecognised failure", () => {
-    it("carries the raw ssh-add output through instead of guessing a fix", () => {
+    it("carries the raw ssh-add output through instead of guessing a fix", async () => {
       agentUp({ fail: true, stderr: "Error connecting to agent: Connection refused" });
 
-      const result = loadKey(KEY_ARG);
+      const result = await loadKey(KEY_ARG);
 
       expect(result).toEqual({
         status: "error",
@@ -1126,23 +1127,23 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
       expect(result.message).not.toContain("requires a passphrase");
     });
 
-    it("includes BOTH streams of the failed ssh-add, since ssh-add talks on stderr", () => {
+    it("includes BOTH streams of the failed ssh-add, since ssh-add talks on stderr", async () => {
       agentUp({ fail: true, stdout: "some stdout noise", stderr: "the actual reason" });
 
       // runArgs joins stdout and stderr on its failure path, and this branch is
       // the only one that shows the operator that text -- losing a stream here
       // loses the only diagnostic they get.
-      expect(loadKey(KEY_ARG).message).toBe("Failed to load key: some stdout noise\nthe actual reason");
+      expect((await loadKey(KEY_ARG)).message).toBe("Failed to load key: some stdout noise\nthe actual reason");
     });
   });
 
   // -- success ---------------------------------------------------------------
 
   describe("success", () => {
-    it("reports ok with the resolved path and runs ssh-add with exactly that one argument", () => {
+    it("reports ok with the resolved path and runs ssh-add with exactly that one argument", async () => {
       agentUp({ stdout: `Identity added: ${KEY_RESOLVED} (u@h)` });
 
-      const result = loadKey(KEY_ARG);
+      const result = await loadKey(KEY_ARG);
 
       expect(result).toEqual({ status: "ok", message: `Key loaded: ${KEY_RESOLVED}` });
       // No extra flags: a stray `-q`, `-t`, or `-l` here changes what the agent
@@ -1152,12 +1153,12 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
       ]);
     });
 
-    it("does not report success merely because ssh-add printed something reassuring", () => {
+    it("does not report success merely because ssh-add printed something reassuring", async () => {
       // Classification is on the EXIT STATUS, not on the text. A non-zero exit
       // whose output happens to say "Identity added" is still a failure.
       agentUp({ fail: true, stderr: "Identity added: but the process exited non-zero" });
 
-      expect(loadKey(KEY_ARG).status).toBe("error");
+      expect((await loadKey(KEY_ARG)).status).toBe("error");
     });
   });
 });

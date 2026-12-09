@@ -40,14 +40,15 @@ vi.mock("node:os", async (importOriginal) => {
 });
 
 vi.mock("../diagnose.js", async (importOriginal) => {
+  const { withRunArgsAsync } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("../diagnose.js")>();
-  return {
+  return withRunArgsAsync({
     ...actual,
     runArgs: (cmd: string, args: string[]) => {
       if (cmd === "ssh" && args[0] === "-G") return { stdout: stubs.sshConfigLines.join("\n"), ok: true };
       return { stdout: "", ok: false };
     },
-  };
+  });
 });
 
 // ---------------------------------------------------------------- wire-format helpers

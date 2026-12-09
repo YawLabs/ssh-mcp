@@ -200,7 +200,7 @@ registry_token_accepted() {
   # The whole value, not just the prefix: a bare "ghp_", or a token carrying a
   # trailing CR from a CRLF line in ~/.bash_profile, would pass a ghp_* glob here
   # and fail only at the step-7 login, after npm and the GitHub release shipped.
-  [[ $1 =~ ^ghp_[A-Za-z0-9]+$ ]]
+  [[ $1 =~ ^ghp_[A-Za-z0-9_]+$ ]]
 }
 
 # registry_token_problem <token>: one line saying what is wrong with a token
@@ -243,6 +243,144 @@ mcp_publisher_reads_token_env() {
   v=$(printf '%s\n' "$1" | sed -n 's/.*mcp-publisher \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1)
   [ -n "$v" ] || return 1
   version_gt "$v" 1.3.5 2>/dev/null
+}
+
+# mcp-publisher is PINNED, never "latest": on 2026-12-06 a registry-side
+# change reached every repo's release at once through the unpinned
+# releases/latest download, with nothing in this repo changing. A pinned
+# version is what the registry-error matching in step 7 was checked against,
+# and the pinned SHA-256s make the download verifiable: they are embedded
+# here, not fetched beside the tarball, so a tampered or swapped release asset
+# fails the check instead of being trusted because it came from the same place
+# as its checksum. (The release has no GitHub artifact attestations; upstream
+# signs the checksums file with cosign, registry_<v>_checksums.txt.sigstore.json.)
+# Mirrors tailscale-mcp's release.sh, pinned at 1.8.23 there on 2026-12-08
+# (1.8.9's interactive device-flow login hung; 1.8.23's completed). 1.8.23
+# reads MCP_GITHUB_TOKEN (cmd/publisher/auth/github-at.go), so
+# mcp_publisher_reads_token_env holds for the pinned binary.
+#
+# To bump: set MCP_PUBLISHER_VERSION, then replace EVERY hash in
+# mcp_publisher_pinned_sha256 with the mcp-publisher_<os>_<arch>.tar.gz lines
+# of that release's registry_<v>_checksums.txt, e.g.
+#   gh release download v<v> --repo modelcontextprotocol/registry \
+#     -p 'registry_<v>_checksums.txt' -O - | grep mcp-publisher_
+# and update the table in src/tests/release-publisher-pin.test.ts to match.
+# A version bumped without its hashes fails closed on every OS/arch.
+MCP_PUBLISHER_VERSION=1.8.23
+
+# mcp_publisher_arch <os> <uname -m> <PROCESSOR_ARCHITEW6432> <PROCESSOR_ARCHITECTURE> <PROCESSOR_IDENTIFIER>:
+# the release asset arch, amd64 or arm64. On Windows it comes from the
+# PROCESSOR_* variables, not uname: Git Bash is an x64 build, so on an ARM64
+# machine it runs under emulation and uname -m says x86_64.
+mcp_publisher_arch() {
+  if [ "$1" = "windows" ]; then
+    case "${3:-}|${4:-}|${5:-}" in
+      ARM64\|* | *\|ARM64\|* | *\|ARMv8* | *\|ARM64*) echo arm64; return ;;
+    esac
+  fi
+  echo "$2" | sed 's/x86_64/amd64/;s/aarch64/arm64/'
+}
+
+# mcp_publisher_pinned_sha256 <os>_<arch>: the pinned tarball SHA-256 for
+# MCP_PUBLISHER_VERSION, or status 1 for an OS/arch with none -- the caller
+# refuses that rather than installing something unverified.
+mcp_publisher_pinned_sha256() {
+  case "$1" in
+    darwin_amd64)  echo 6f322f40c026617fa52d12fc759a180cb39a1b5faa4f6952d214985cb5dbb734 ;;
+    darwin_arm64)  echo 8de65360d7f6334132f71418459eed525932f57f664bfaf1b9923b9df35c3a00 ;;
+    linux_amd64)   echo d338561760933e87af6dfce4673b0b9e76d2bb7b954f8d090a9285a77a2d449c ;;
+    linux_arm64)   echo e51a5525015dafba9ec38a5a2efc624b9a224c0a5f6263332656b6e7ed53edf8 ;;
+    windows_amd64) echo 69addf31645af2fb8f2ca488efb5176237441f4b18e36f4fd55f9520a8980bcc ;;
+    windows_arm64) echo fb9ca557dcdcf13936b50f1ad06049c728d26c0682d99ce1ffc186bdcb2bbdd6 ;;
+    *) return 1 ;;
+  esac
+}
+
+# mcp_publisher_sha256 <file>: its SHA-256 in hex. sha256sum (GNU, Git Bash)
+# or shasum -a 256 (macOS); status 1 with neither, or on an unreadable file.
+mcp_publisher_sha256() {
+  local out
+  if command -v sha256sum >/dev/null 2>&1; then
+    out=$(sha256sum "$1") || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    out=$(shasum -a 256 "$1") || return 1
+  else
+    return 1
+  fi
+  printf '%s\n' "${out%% *}"
+}
+
+# mcp_publisher_version_ok <--version output>: true when it names exactly
+# MCP_PUBLISHER_VERSION (1.8.23 prints "<date> mcp-publisher 1.8.23 (commit: ...)").
+mcp_publisher_version_ok() {
+  case "$1" in
+    *"mcp-publisher ${MCP_PUBLISHER_VERSION} "* | *"mcp-publisher ${MCP_PUBLISHER_VERSION}") return 0 ;;
+  esac
+  return 1
+}
+
+# mcp_publisher_fetch <url> <out>: one bounded download. --fail so an HTTP
+# error fails here instead of saving the error page as a "tarball";
+# --connect-timeout and --max-time so a stalled GitHub cannot hang the release
+# (the tarballs are ~5 MB). MCP_PUBLISHER_DOWNLOAD_TIMEOUT_S overrides the
+# per-attempt limit; with --retry 2 the worst case is about three times that.
+mcp_publisher_fetch() {
+  curl -fsSL --retry 2 --connect-timeout 20 --max-time "${MCP_PUBLISHER_DOWNLOAD_TIMEOUT_S:-120}" -o "$2" "$1"
+}
+
+# mcp_publisher_install <os> <arch> <dest>: make <dest> the verified pinned
+# mcp-publisher, or fail. <dest> names the version and os/arch, so a bumped
+# pin or a corrected arch downloads the right build instead of reusing an old
+# one. Beside it, <dest>.sha256 records the tarball hash it was verified
+# against and the binary's own hash. A cached binary is reused only when that
+# sidecar names the pinned tarball hash, the binary still hashes the same, AND
+# its --version reports MCP_PUBLISHER_VERSION; anything else (no sidecar,
+# another version, a hand-replaced file) is replaced by a fresh, verified
+# download.
+mcp_publisher_install() {
+  local os="$1" arch="$2" mp="$3" want got sidecar tmp
+  want=$(mcp_publisher_pinned_sha256 "${os}_${arch}") \
+    || fail "No pinned mcp-publisher ${MCP_PUBLISHER_VERSION} checksum for ${os}/${arch} -- refusing to install an unverified binary. Set MCP_PUBLISHER to a binary you trust, or pin this platform's hash from the release's checksums file."
+  command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 \
+    || fail "Neither sha256sum nor shasum is on PATH -- cannot verify the mcp-publisher download. Install coreutils (sha256sum) or perl's shasum."
+  sidecar="${mp}.sha256"
+  if [ -x "$mp" ]; then
+    if [ -f "$sidecar" ] \
+      && [ "$(sed -n 's/^tarball=//p' "$sidecar")" = "$want" ] \
+      && [ "$(sed -n 's/^binary=//p' "$sidecar")" = "$(mcp_publisher_sha256 "$mp" || true)" ] \
+      && mcp_publisher_version_ok "$("$mp" --version 2>&1 || true)"; then
+      info "mcp-publisher ${MCP_PUBLISHER_VERSION} (${os}/${arch}) cached at $mp, hash-verified"
+      return 0
+    fi
+    warn "cached $mp is not a verified mcp-publisher ${MCP_PUBLISHER_VERSION} -- replacing it with a fresh, verified download"
+    rm -f "$mp" "$sidecar"
+  fi
+  info "mcp-publisher ${MCP_PUBLISHER_VERSION} (${os}/${arch}) not cached at $mp -- downloading"
+  mkdir -p "$(dirname "$mp")"
+  tmp=$(mktemp -d)
+  mcp_publisher_fetch \
+    "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/mcp-publisher_${os}_${arch}.tar.gz" \
+    "$tmp/mp.tar.gz" \
+    || { rm -rf "$tmp"; fail "Failed to download mcp-publisher ${MCP_PUBLISHER_VERSION} (${os}/${arch})"; }
+  got=$(mcp_publisher_sha256 "$tmp/mp.tar.gz" || true)
+  if [ "$got" != "$want" ]; then
+    rm -rf "$tmp"
+    fail "mcp-publisher ${MCP_PUBLISHER_VERSION} tarball SHA-256 is ${got:-unreadable}, expected ${want} -- refusing to install it"
+  fi
+  tar xzf "$tmp/mp.tar.gz" -C "$tmp" || { rm -rf "$tmp"; fail "Failed to extract mcp-publisher tarball"; }
+  if [ -f "$tmp/mcp-publisher.exe" ]; then
+    mv "$tmp/mcp-publisher.exe" "$mp"
+  elif [ -f "$tmp/mcp-publisher" ]; then
+    mv "$tmp/mcp-publisher" "$mp"
+  else
+    rm -rf "$tmp"
+    fail "The verified mcp-publisher tarball holds no mcp-publisher binary"
+  fi
+  rm -rf "$tmp"
+  chmod +x "$mp" 2>/dev/null || true
+  # Written only after the tarball hash matched, and last, so a run that dies
+  # mid-install leaves no sidecar and the next run re-downloads.
+  printf 'tarball=%s\nbinary=%s\n' "$want" "$(mcp_publisher_sha256 "$mp")" > "$sidecar"
 }
 
 # mcp_registry_login: one bounded `mcp-publisher login github` with the vetted
@@ -1037,29 +1175,32 @@ assert_release_state "the MCP Registry publish"
 if [ ! -f server.json ]; then
   info "No server.json -- not an MCP server, skipping registry publish"
 else
-  # mcp-publisher binary cached at ~/.local/bin. Pinned to "latest" upstream;
-  # if the registry's CLI introduces a breaking change, the next release will
-  # surface it. The OS/arch detection handles Linux, macOS, and Git Bash on
-  # Windows (MINGW/MSYS uname -s starts with "mingw" / "msys").
-  MP="${MCP_PUBLISHER:-$HOME/.local/bin/mcp-publisher}"
-  if ! [ -x "$MP" ]; then
-    info "mcp-publisher not found at $MP -- downloading"
-    mkdir -p "$(dirname "$MP")"
-    OS_RAW=$(uname -s | tr '[:upper:]' '[:lower:]')
-    case "$OS_RAW" in mingw*|msys*|cygwin*) OS=windows ;; *) OS="$OS_RAW" ;; esac
-    ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-    TMP=$(mktemp -d)
-    curl -sL -o "$TMP/mp.tar.gz" \
-      "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_${OS}_${ARCH}.tar.gz" \
-      || fail "Failed to download mcp-publisher (${OS}/${ARCH})"
-    tar xzf "$TMP/mp.tar.gz" -C "$TMP" || fail "Failed to extract mcp-publisher tarball"
-    if [ -f "$TMP/mcp-publisher.exe" ]; then
-      mv "$TMP/mcp-publisher.exe" "$MP"
+  # mcp-publisher MCP_PUBLISHER_VERSION, hash-verified and cached at
+  # ~/.local/bin (see the pin's comment above mcp_publisher_arch). The OS/arch
+  # detection handles Linux, macOS, and Git Bash on Windows (MINGW/MSYS
+  # uname -s starts with "mingw" / "msys"). MCP_PUBLISHER overrides the path
+  # entirely: the operator's own binary, no download and no hash check, but
+  # the version check below still runs and warns.
+  OS_RAW=$(uname -s | tr '[:upper:]' '[:lower:]')
+  case "$OS_RAW" in mingw*|msys*|cygwin*) OS=windows ;; *) OS="$OS_RAW" ;; esac
+  ARCH=$(mcp_publisher_arch "$OS" "$(uname -m)" "${PROCESSOR_ARCHITEW6432:-}" "${PROCESSOR_ARCHITECTURE:-}" "${PROCESSOR_IDENTIFIER:-}")
+  if [ -n "${MCP_PUBLISHER:-}" ]; then
+    MP="$MCP_PUBLISHER"
+    [ -x "$MP" ] || fail "MCP_PUBLISHER=$MP is not an executable file"
+  else
+    MP="$HOME/.local/bin/mcp-publisher-v${MCP_PUBLISHER_VERSION}-${OS}_${ARCH}"
+    mcp_publisher_install "$OS" "$ARCH" "$MP"
+  fi
+  # Cached or fresh, the binary must run and report the pinned version: a
+  # client the registry-error matching below was not checked against fails
+  # here, not halfway through a publish.
+  MP_VERSION_OUT=$("$MP" --version 2>&1) || fail "mcp-publisher at $MP does not execute (--version failed) -- remove it and retry"
+  if ! mcp_publisher_version_ok "$MP_VERSION_OUT"; then
+    if [ -n "${MCP_PUBLISHER:-}" ]; then
+      warn "MCP_PUBLISHER=$MP reports '${MP_VERSION_OUT}', not the pinned ${MCP_PUBLISHER_VERSION} -- using it as asked"
     else
-      mv "$TMP/mcp-publisher" "$MP"
+      fail "mcp-publisher at $MP reports '${MP_VERSION_OUT}', not ${MCP_PUBLISHER_VERSION} -- remove it and retry"
     fi
-    rm -rf "$TMP"
-    chmod +x "$MP" 2>/dev/null || true
   fi
 
   # Log in with a classic GitHub PAT. At login the registry reads the org roles
@@ -1072,10 +1213,12 @@ else
   # resolve_registry_auth the pre-flight ran: a classic PAT (ghp_) or a stop.
   resolve_registry_auth
   MCP_TOKEN_VIA_ENV=false
-  if mcp_publisher_reads_token_env "$("$MP" --version 2>&1 || true)"; then
+  # The pinned binary always passes this; only an MCP_PUBLISHER override can
+  # be older than 1.3.6.
+  if mcp_publisher_reads_token_env "$MP_VERSION_OUT"; then
     MCP_TOKEN_VIA_ENV=true
   else
-    warn "mcp-publisher at $MP is older than 1.3.6 (or its --version is unreadable), so it cannot read MCP_GITHUB_TOKEN -- the token goes on its command line, visible in the process list while the login runs. Delete $MP to fetch the latest."
+    warn "mcp-publisher at $MP is older than 1.3.6 (or its --version is unreadable), so it cannot read MCP_GITHUB_TOKEN -- the token goes on its command line, visible in the process list while the login runs. Unset MCP_PUBLISHER to use the pinned ${MCP_PUBLISHER_VERSION}."
   fi
   mcp_registry_login >/dev/null \
     || mcp_login_fail "mcp-publisher login failed -- its output is above. A 401 there is the registry refusing the token exchange: MCP_REGISTRY_TOKEN is invalid, expired or revoked, though the registry answers 401 when GitHub's own API fails too. A 429, a 5xx or a connection error is the registry or the network. npm + GitHub release succeeded: retry the step (re-run the script) once the cause is fixed."

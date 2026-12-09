@@ -35,8 +35,9 @@ vi.mock("node:os", async (importOriginal) => {
 });
 
 vi.mock("../diagnose.js", async (importOriginal) => {
+  const { withRunArgsAsync } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("../diagnose.js")>();
-  return {
+  return withRunArgsAsync({
     ...actual,
     runArgs: (cmd: string, args: string[]) => {
       if (cmd === "ssh" && args[0] === "-G") {
@@ -45,7 +46,7 @@ vi.mock("../diagnose.js", async (importOriginal) => {
       }
       return { stdout: "", ok: false };
     },
-  };
+  });
 });
 
 // Only the dial is faked, so the pool's real key derivation runs on resolveConfig's output.
@@ -208,6 +209,28 @@ describe("resolveConfig: IdentityFile tokens", () => {
     expect(cfgKey && resolve(cfgKey)).toBe(resolve(nested, "b_key"));
   });
 
+  it("on Windows also skips a CALLER-supplied value carrying ':' (drive-relative path / NTFS stream)", () => {
+    // `IdentityFile ~/.ssh/%r` with a username of `C:x` names a drive-relative path, and
+    // `deploy_key:s` names an alternate data stream of deploy_key: neither is one path
+    // component there. On a real Windows host `deploy_key::$DATA` opens deploy_key's own
+    // data, so a regression returns that file rather than undefined.
+    setEnvironment("win32", undefined);
+    copyFileSync(plainKey, join(HOME, ".ssh", "deploy_key"));
+    stubs.sshConfig["colon-user"] = ["hostname colon-user", "user deploy", "port 22", "identityfile ~/.ssh/%r"];
+    for (const username of ["deploy_key:s", "C:deploy_key", "deploy_key::$DATA"]) {
+      expect(resolveConfig({ host: "colon-user", username }).auth?.keyFile, username).toBeUndefined();
+    }
+    expect(resolveConfig({ host: "colon-user", username: "deploy_key" }).auth?.keyFile).toBe(
+      join(HOME, ".ssh", "deploy_key"),
+    );
+    // POSIX has no streams or drive-relative paths: a ':' there is an ordinary character.
+    if (realPlatform !== "win32") {
+      setEnvironment("linux", undefined);
+      copyFileSync(plainKey, join(HOME, ".ssh", "a:b"));
+      expect(resolveConfig({ host: "colon-user", username: "a:b" }).auth?.keyFile).toBe(join(HOME, ".ssh", "a:b"));
+    }
+  });
+
   it("skips a candidate with an unknown token and keeps walking", () => {
     setEnvironment("linux", undefined);
     stubs.sshConfig["bad-token"] = [
@@ -320,11 +343,11 @@ describe("resolveConfig: IdentityAgent", () => {
 // ---------------------------------------------------------------- diagnostics
 
 describe("auth-failure diagnostics name the IdentityAgent decision", () => {
-  it("IdentityAgent none: the offer says so, and the SSH_AUTH_SOCK agent check is not shown", () => {
+  it("IdentityAgent none: the offer says so, and the SSH_AUTH_SOCK agent check is not shown", async () => {
     setEnvironment("linux", "/tmp/env.sock");
     stubs.sshConfig.h = ["hostname h", "user u", "port 22", "identityagent none", "identityfile /nonexistent/key"];
     const resolved = resolveConfig({ host: "h" });
-    const out = formatDiagnostics("h", undefined, { kind: "auth", resolved });
+    const out = await formatDiagnostics("h", undefined, { kind: "auth", resolved });
     expect(out).toContain(
       '[INFO] Authentication: user "u" at h port 22 offered nothing: no agent and no usable key file was found (agent chosen by IdentityAgent "none" in ssh_config).',
     );
@@ -334,7 +357,7 @@ describe("auth-failure diagnostics name the IdentityAgent decision", () => {
   // `IdentityAgent SSH_AUTH_SOCK` (a common `Host *` line) means the same as no directive:
   // the agent consulted is exactly $SSH_AUTH_SOCK, so its check and "start ssh-agent" fix
   // must still show when the variable is unset -- unlike `none`, which offers no agent.
-  it("IdentityAgent SSH_AUTH_SOCK with the variable unset: diagnosed exactly like no directive", () => {
+  it("IdentityAgent SSH_AUTH_SOCK with the variable unset: diagnosed exactly like no directive", async () => {
     setEnvironment("linux", undefined);
     stubs.sshConfig.a = [
       "hostname h",
@@ -346,18 +369,18 @@ describe("auth-failure diagnostics name the IdentityAgent decision", () => {
     stubs.sshConfig.b = ["hostname h", "user u", "port 22", "identityfile /nonexistent/key"];
     const withDirective = resolveConfig({ host: "a" });
     expect(withDirective.auth?.identityAgent).toBeUndefined();
-    const outA = formatDiagnostics("h", undefined, { kind: "auth", resolved: withDirective });
-    const outB = formatDiagnostics("h", undefined, { kind: "auth", resolved: resolveConfig({ host: "b" }) });
+    const outA = await formatDiagnostics("h", undefined, { kind: "auth", resolved: withDirective });
+    const outB = await formatDiagnostics("h", undefined, { kind: "auth", resolved: resolveConfig({ host: "b" }) });
     expect(outA).toContain("[ERROR] SSH Agent: SSH_AUTH_SOCK is not set");
     expect(outA).not.toContain("chosen by IdentityAgent");
     expect(outA).toBe(outB);
   });
 
-  it("a forward-slash pipe path is recognised as the Windows OpenSSH agent", () => {
+  it("a forward-slash pipe path is recognised as the Windows OpenSSH agent", async () => {
     setEnvironment("win32", undefined);
     stubs.sshConfig.h = ["hostname h", "user u", "port 22", "identityagent //./pipe/openssh-ssh-agent"];
     const resolved = resolveConfig({ host: "h" });
-    const out = formatDiagnostics("h", undefined, { kind: "auth", resolved });
+    const out = await formatDiagnostics("h", undefined, { kind: "auth", resolved });
     expect(out).toContain("the agent at the Windows OpenSSH agent pipe (//./pipe/openssh-ssh-agent)");
   });
 });

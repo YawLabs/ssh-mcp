@@ -18,6 +18,10 @@ vi.mock("../ssh.js", async (importOriginal) => {
     ...actual,
     connectWithProxy: vi.fn(),
     resolveConfig: vi.fn(actual.resolveConfig),
+    // These suites pin the pool's own admission timing, which resolves and admits in one
+    // synchronous turn once a host's `ssh -G` answer is memoized. Report every host as
+    // memoized so they keep doing that; the async warm-up itself is async-spawns.test.ts's.
+    sshConfigIsWarm: () => true,
   };
 });
 

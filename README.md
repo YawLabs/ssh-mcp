@@ -308,15 +308,15 @@ Agent reports: "SSH server isn't running on new-server or port 22 is blocked"
 import { connect, exec, diagnose, ensureAgent, listSshKeys, checkGitSsh, ConnectionPool, isPoolFullError } from '@yawlabs/ssh-mcp';
 
 // Fix SSH environment
-const agent = ensureAgent();
+const agent = await ensureAgent();
 console.log(agent.message);
 
 // Check git access
-const git = checkGitSsh('github.com');
+const git = await checkGitSsh('github.com');
 console.log(git.message);
 
 // List available keys
-const keys = listSshKeys();
+const keys = await listSshKeys();
 for (const key of keys) {
   console.log(`${key.name} (${key.type}) - ${key.loadedInAgent ? 'loaded' : 'not loaded'}`);
 }
@@ -356,7 +356,7 @@ try {
 pool.drain(); // close all connections when done
 
 // Diagnose issues
-const report = diagnose('my-server');
+const report = await diagnose('my-server');
 console.log(report.overall); // "ok" | "warning" | "error"
 for (const check of report.checks) {
   console.log(`[${check.status}] ${check.name}: ${check.message}`);

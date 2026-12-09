@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { asyncVerifier } from "./helpers/exec-file-from-sync.js";
 
 // `runArgs` and the four diagnostic checks are the only impure edges ssh.ts touches
 // for host resolution, so mocking them here makes `ssh -G`, `ssh-keygen -F`, and
@@ -41,15 +42,21 @@ const stubs = vi.hoisted(() => ({
 // client object straight to exec()/SFTP helpers and never touches this.
 vi.mock("ssh2", async () => {
   const { EventEmitter } = await import("node:events");
+  const { asyncVerifier } = await import("./helpers/exec-file-from-sync.js");
 
   class FakeClient extends EventEmitter {
     connect(cfg: Record<string, any>) {
       stubs.dials.push(cfg);
-      queueMicrotask(() => {
+      queueMicrotask(async () => {
         const script = stubs.dialScript.get(String(cfg.host)) ?? {};
         if (script.error) return void this.emit("error", script.error);
-        // Exercise the caller's real hostVerifier with the key the server "offered".
-        if (script.hostKey && typeof cfg.hostVerifier === "function" && !cfg.hostVerifier(script.hostKey)) {
+        // Exercise the caller's real hostVerifier with the key the server "offered", the
+        // way ssh2 calls it (async form: the answer arrives through the callback).
+        if (
+          script.hostKey &&
+          typeof cfg.hostVerifier === "function" &&
+          !(await asyncVerifier(cfg.hostVerifier)(script.hostKey))
+        ) {
           // Verbatim what ssh2 reports for every rejection (lib/protocol/kex.js) --
           // the opaque string the hostKeyRejection side channel exists to enrich.
           return void this.emit("error", new Error("Host denied (verification failed)"));
@@ -70,8 +77,9 @@ vi.mock("ssh2", async () => {
 });
 
 vi.mock("../diagnose.js", async () => {
+  const { withRunArgsAsync } = await import("./helpers/exec-file-from-sync.js");
   const actual = await vi.importActual<typeof import("../diagnose.js")>("../diagnose.js");
-  return {
+  return withRunArgsAsync({
     ...actual,
     runArgs: (cmd: string, args: string[]) => {
       stubs.runArgsCalls.push({ cmd, args });
@@ -84,7 +92,7 @@ vi.mock("../diagnose.js", async () => {
       stubs.knownHostsCheckCalls.push([host, port]);
       return stubs.knownHostsCheckFor ? stubs.knownHostsCheckFor(host, port) : { ...stubs.knownHostsCheck };
     },
-  };
+  });
 });
 
 const {
@@ -409,7 +417,7 @@ describe("resolveConfig with a bracketed IPv6 host", () => {
     };
   }
 
-  it("resolves to the bare host and never builds a double-bracketed known_hosts target", () => {
+  it("resolves to the bare host and never builds a double-bracketed known_hosts target", async () => {
     stubIpv6SshConfig();
     const resolved = resolveConfig({ host: "[::1]" });
     expect(resolved.connectConfig.host).toBe("::1");
@@ -417,27 +425,27 @@ describe("resolveConfig with a bracketed IPv6 host", () => {
 
     // known_hosts is read on the dial path now, not during resolveConfig -- run the
     // thunk connectWithProxy would run so there are lookups to inspect.
-    resolved.applyHostKeyAlgorithms?.();
+    await resolved.applyHostKeyAlgorithms?.();
     const keygenTargets = stubs.runArgsCalls.filter((c) => c.cmd === "ssh-keygen").map((c) => c.args[1]);
     expect(keygenTargets.length).toBeGreaterThan(0);
     for (const t of keygenTargets) expect(t).toBe("::1");
   });
 
-  it("dedupes '[::1]' against the '::1' ssh -G resolves it to, so lookups do not double", () => {
+  it("dedupes '[::1]' against the '::1' ssh -G resolves it to, so lookups do not double", async () => {
     stubIpv6SshConfig();
     const resolved = resolveConfig({ host: "[::1]" });
-    const verify = resolved.connectConfig.hostVerifier as (key: Buffer) => boolean;
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
     stubs.runArgsCalls.length = 0;
-    verify(keyBlob("ssh-ed25519", "k"));
+    await verify(keyBlob("ssh-ed25519", "k"));
     // One canonical host -> exactly one ssh-keygen lookup, not one per spelling.
     expect(stubs.runArgsCalls.filter((c) => c.cmd === "ssh-keygen")).toHaveLength(1);
   });
 
-  it("matches the known_hosts entry recorded under the bare IPv6 form", () => {
+  it("matches the known_hosts entry recorded under the bare IPv6 form", async () => {
     stubIpv6SshConfig();
     const resolved = resolveConfig({ host: "[::1]" });
-    const verify = resolved.connectConfig.hostVerifier as (key: Buffer) => boolean;
-    expect(verify(keyBlob("ssh-ed25519", "k"))).toBe(true);
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
+    expect(await verify(keyBlob("ssh-ed25519", "k"))).toBe(true);
     expect(resolved.hostKeyRejection?.current).toBeNull();
   });
 });
@@ -533,10 +541,10 @@ describe("host-key algorithm preference is computed on the DIAL path only", () =
     expect(resolved.connectConfig.algorithms).toBeUndefined();
   });
 
-  it("prefers the ecdsa algorithm once the dial materializes the order", () => {
+  it("prefers the ecdsa algorithm once the dial materializes the order", async () => {
     stubKnownHostsFor(HOST, [ECDSA]);
     const resolved = resolveConfig({ host: HOST });
-    resolved.applyHostKeyAlgorithms?.();
+    await resolved.applyHostKeyAlgorithms?.();
 
     const serverHostKey = serverHostKeyOf(resolved.connectConfig);
     expect(serverHostKey).toBeDefined();
@@ -545,15 +553,15 @@ describe("host-key algorithm preference is computed on the DIAL path only", () =
     expect(keygenSpawns()).toContain(HOST);
   });
 
-  it("is idempotent, so a pool retry on one resolved does not re-read known_hosts", () => {
+  it("is idempotent, so a pool retry on one resolved does not re-read known_hosts", async () => {
     stubKnownHostsFor(HOST, [ECDSA]);
     const resolved = resolveConfig({ host: HOST });
-    resolved.applyHostKeyAlgorithms?.();
+    await resolved.applyHostKeyAlgorithms?.();
     const first = keygenSpawns().length;
     expect(first).toBeGreaterThan(0);
 
     clearKnownHostTypeCache(); // even with the TTL memo gone, the thunk is one-shot
-    resolved.applyHostKeyAlgorithms?.();
+    await resolved.applyHostKeyAlgorithms?.();
     expect(keygenSpawns()).toHaveLength(first);
   });
 
@@ -566,9 +574,9 @@ describe("host-key algorithm preference is computed on the DIAL path only", () =
     expect(serverHostKeyOf(stubs.dials[0])?.[0]).toBe("ecdsa-sha2-nistp256");
   });
 
-  it("leaves algorithms unset when the host is not in known_hosts", () => {
+  it("leaves algorithms unset when the host is not in known_hosts", async () => {
     const resolved = resolveConfig({ host: "not-in-known-hosts.test" });
-    resolved.applyHostKeyAlgorithms?.();
+    await resolved.applyHostKeyAlgorithms?.();
     expect(resolved.connectConfig.algorithms).toBeUndefined();
   });
 });
@@ -621,16 +629,16 @@ describe("hostVerifier rejection reasons", () => {
     const resolved = resolveConfig({ host });
     return {
       resolved,
-      verify: resolved.connectConfig.hostVerifier as (key: Buffer) => boolean,
+      verify: asyncVerifier(resolved.connectConfig.hostVerifier),
     };
   }
 
-  it("distinguishes 'no entry for the offered algorithm' from a MITM", () => {
+  it("distinguishes 'no entry for the offered algorithm' from a MITM", async () => {
     // known_hosts has ONLY ecdsa; the server offers ed25519. OpenSSH would have
     // negotiated ecdsa; ssh2 may not, and the old code called this a mismatch.
     stubKnownHosts([{ type: "ecdsa-sha2-nistp256", blob: keyBlob("ecdsa-sha2-nistp256", "known") }]);
     const { resolved, verify } = verifierFor();
-    expect(verify(keyBlob("ssh-ed25519", "offered"))).toBe(false);
+    expect(await verify(keyBlob("ssh-ed25519", "offered"))).toBe(false);
 
     const rejection = resolved.hostKeyRejection?.current;
     expect(rejection?.reason).toBe("algorithm-not-in-known-hosts");
@@ -640,10 +648,10 @@ describe("hostVerifier rejection reasons", () => {
     expect(rejection?.message).not.toContain("man-in-the-middle");
   });
 
-  it("reports a genuine same-algorithm mismatch as a possible MITM", () => {
+  it("reports a genuine same-algorithm mismatch as a possible MITM", async () => {
     stubKnownHosts([{ type: "ssh-ed25519", blob: keyBlob("ssh-ed25519", "the-real-key") }]);
     const { resolved, verify } = verifierFor();
-    expect(verify(keyBlob("ssh-ed25519", "an-imposter-key"))).toBe(false);
+    expect(await verify(keyBlob("ssh-ed25519", "an-imposter-key"))).toBe(false);
 
     const rejection = resolved.hostKeyRejection?.current;
     expect(rejection?.reason).toBe("key-mismatch");
@@ -651,45 +659,45 @@ describe("hostVerifier rejection reasons", () => {
     expect(rejection?.message).toContain("ssh-keygen -R");
   });
 
-  it("accepts a matching key and records no rejection", () => {
+  it("accepts a matching key and records no rejection", async () => {
     const blob = keyBlob("ssh-ed25519", "the-real-key");
     stubKnownHosts([{ type: "ssh-ed25519", blob }]);
     const { resolved, verify } = verifierFor();
-    expect(verify(blob)).toBe(true);
+    expect(await verify(blob)).toBe(true);
     expect(resolved.hostKeyRejection?.current).toBeNull();
   });
 
-  it("matches when known_hosts holds several types and one of them is the offered key", () => {
+  it("matches when known_hosts holds several types and one of them is the offered key", async () => {
     const ed = keyBlob("ssh-ed25519", "ed-key");
     stubKnownHosts([
       { type: "ecdsa-sha2-nistp256", blob: keyBlob("ecdsa-sha2-nistp256", "ecdsa-key") },
       { type: "ssh-ed25519", blob: ed },
     ]);
     const { resolved, verify } = verifierFor();
-    expect(verify(ed)).toBe(true);
+    expect(await verify(ed)).toBe(true);
     expect(resolved.hostKeyRejection?.current).toBeNull();
   });
 
-  it("clears a previous rejection when a later key verifies", () => {
+  it("clears a previous rejection when a later key verifies", async () => {
     const blob = keyBlob("ssh-ed25519", "the-real-key");
     stubKnownHosts([{ type: "ssh-ed25519", blob }]);
     const { resolved, verify } = verifierFor();
-    expect(verify(keyBlob("ssh-ed25519", "wrong"))).toBe(false);
+    expect(await verify(keyBlob("ssh-ed25519", "wrong"))).toBe(false);
     expect(resolved.hostKeyRejection?.current?.reason).toBe("key-mismatch");
-    expect(verify(blob)).toBe(true);
+    expect(await verify(blob)).toBe(true);
     expect(resolved.hostKeyRejection?.current).toBeNull();
   });
 
-  it("records a reason for an unknown host only under SSH_MCP_STRICT_HOST_KEY=1", () => {
+  it("records a reason for an unknown host only under SSH_MCP_STRICT_HOST_KEY=1", async () => {
     const lenient = verifierFor("unknown-host.test");
-    expect(lenient.verify(keyBlob("ssh-ed25519", "x"))).toBe(true);
+    expect(await lenient.verify(keyBlob("ssh-ed25519", "x"))).toBe(true);
     expect(lenient.resolved.hostKeyRejection?.current).toBeNull();
 
     vi.stubEnv("SSH_MCP_STRICT_HOST_KEY", "1");
     clearSshConfigCache();
     clearKnownHostTypeCache();
     const strict = verifierFor("unknown-host.test");
-    expect(strict.verify(keyBlob("ssh-ed25519", "x"))).toBe(false);
+    expect(await strict.verify(keyBlob("ssh-ed25519", "x"))).toBe(false);
     expect(strict.resolved.hostKeyRejection?.current?.reason).toBe("unknown-host-strict");
     expect(strict.resolved.hostKeyRejection?.current?.message).toContain("ssh-keyscan");
   });
@@ -713,12 +721,12 @@ describe("rejection remediation commands are pasteable for an IPv6 host", () => 
       return { stdout: "", ok: false };
     };
     const resolved = resolveConfig({ host: "[::1]" });
-    return { resolved, verify: resolved.connectConfig.hostVerifier as (key: Buffer) => boolean };
+    return { resolved, verify: asyncVerifier(resolved.connectConfig.hostVerifier) };
   }
 
-  it("unbrackets the host in the ssh-keyscan refresh command", () => {
+  it("unbrackets the host in the ssh-keyscan refresh command", async () => {
     const { resolved, verify } = ipv6Verifier();
-    expect(verify(keyBlob("ssh-ed25519", "offered"))).toBe(false);
+    expect(await verify(keyBlob("ssh-ed25519", "offered"))).toBe(false);
 
     const message = resolved.hostKeyRejection?.current?.message ?? "";
     expect(resolved.hostKeyRejection?.current?.reason).toBe("algorithm-not-in-known-hosts");
@@ -726,9 +734,9 @@ describe("rejection remediation commands are pasteable for an IPv6 host", () => 
     expect(message).not.toContain('ssh-keyscan -H "[::1]"');
   });
 
-  it("unbrackets the host in the ssh-keygen -R removal command", () => {
+  it("unbrackets the host in the ssh-keygen -R removal command", async () => {
     const { resolved, verify } = ipv6Verifier();
-    expect(verify(keyBlob("ecdsa-sha2-nistp256", "imposter"))).toBe(false);
+    expect(await verify(keyBlob("ecdsa-sha2-nistp256", "imposter"))).toBe(false);
 
     const message = resolved.hostKeyRejection?.current?.message ?? "";
     expect(resolved.hostKeyRejection?.current?.reason).toBe("key-mismatch");
@@ -736,7 +744,7 @@ describe("rejection remediation commands are pasteable for an IPv6 host", () => 
     expect(message).not.toContain('ssh-keygen -R "[::1]"');
   });
 
-  it("unbrackets the host in the strict-mode 'add an entry' command", () => {
+  it("unbrackets the host in the strict-mode 'add an entry' command", async () => {
     vi.stubEnv("SSH_MCP_STRICT_HOST_KEY", "1");
     stubs.runArgs.fn = (cmd) =>
       cmd === "ssh"
@@ -744,15 +752,15 @@ describe("rejection remediation commands are pasteable for an IPv6 host", () => 
         : { stdout: "", ok: false };
 
     const resolved = resolveConfig({ host: "[::1]" });
-    const verify = resolved.connectConfig.hostVerifier as (key: Buffer) => boolean;
-    expect(verify(keyBlob("ssh-ed25519", "x"))).toBe(false);
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
+    expect(await verify(keyBlob("ssh-ed25519", "x"))).toBe(false);
 
     const message = resolved.hostKeyRejection?.current?.message ?? "";
     expect(message).toContain('ssh-keyscan -H "::1"');
     expect(message).not.toContain('ssh-keyscan -H "[::1]"');
   });
 
-  it("leaves a plain hostname exactly as the caller spelled it", () => {
+  it("leaves a plain hostname exactly as the caller spelled it", async () => {
     stubs.runArgs.fn = (cmd, args) =>
       cmd === "ssh-keygen" && args[1] === "plain.test"
         ? {
@@ -764,8 +772,8 @@ describe("rejection remediation commands are pasteable for an IPv6 host", () => 
         : { stdout: "", ok: false };
 
     const resolved = resolveConfig({ host: "plain.test" });
-    const verify = resolved.connectConfig.hostVerifier as (key: Buffer) => boolean;
-    expect(verify(keyBlob("ssh-ed25519", "offered"))).toBe(false);
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
+    expect(await verify(keyBlob("ssh-ed25519", "offered"))).toBe(false);
     expect(resolved.hostKeyRejection?.current?.message).toContain('ssh-keyscan -H "plain.test"');
   });
 });
@@ -790,14 +798,14 @@ describe("a non-22 port: [host]:port entries decide, a bare-host entry can only 
 
   function verifierFor() {
     const resolved = resolveConfig({ host: HOST, port: PORT });
-    return { resolved, verify: resolved.connectConfig.hostVerifier as (key: Buffer) => boolean };
+    return { resolved, verify: asyncVerifier(resolved.connectConfig.hostVerifier) };
   }
 
-  it("1. a matching [host]:port entry accepts, and a different same-type key there is a mismatch", () => {
+  it("1. a matching [host]:port entry accepts, and a different same-type key there is a mismatch", async () => {
     knownHostsTable({ [QUALIFIED]: [{ type: "ssh-ed25519", blob: SERVER_KEY }] });
     const { resolved, verify } = verifierFor();
-    expect(verify(SERVER_KEY)).toBe(true);
-    expect(verify(keyBlob("ssh-ed25519", "imposter"))).toBe(false);
+    expect(await verify(SERVER_KEY)).toBe(true);
+    expect(await verify(keyBlob("ssh-ed25519", "imposter"))).toBe(false);
     expect(resolved.hostKeyRejection?.current?.reason).toBe("key-mismatch");
     // The removal must name the port-qualified line: the bare spelling would delete the
     // port-22 entry and leave the stale one (probed on OpenSSH 10.6p1).
@@ -805,48 +813,48 @@ describe("a non-22 port: [host]:port entries decide, a bare-host entry can only 
     expect(resolved.hostKeyRejection?.current?.message).not.toContain(`ssh-keygen -R "${HOST}"`);
   });
 
-  it("2. a bare-host entry with a DIFFERENT key does not reject: the :2222 server is unknown", () => {
+  it("2. a bare-host entry with a DIFFERENT key does not reject: the :2222 server is unknown", async () => {
     knownHostsTable({ [HOST]: [{ type: "ssh-ed25519", blob: PORT22_KEY }] });
     const lenient = verifierFor();
-    expect(lenient.verify(SERVER_KEY)).toBe(true); // was: rejected as a possible MITM
+    expect(await lenient.verify(SERVER_KEY)).toBe(true); // was: rejected as a possible MITM
     expect(lenient.resolved.hostKeyRejection?.current).toBeNull();
 
     vi.stubEnv("SSH_MCP_STRICT_HOSTKEYS", "1");
     const strict = verifierFor();
-    expect(strict.verify(SERVER_KEY)).toBe(false);
+    expect(await strict.verify(SERVER_KEY)).toBe(false);
     expect(strict.resolved.hostKeyRejection?.current?.reason).toBe("unknown-host-strict");
     expect(strict.resolved.hostKeyRejection?.current?.message).toContain(`ssh-keyscan -H -p ${PORT} "${HOST}"`);
   });
 
-  it("3. a bare-host entry with the SAME key accepts, in strict mode too", () => {
+  it("3. a bare-host entry with the SAME key accepts, in strict mode too", async () => {
     knownHostsTable({ [HOST]: [{ type: "ssh-ed25519", blob: SERVER_KEY }] });
     vi.stubEnv("SSH_MCP_STRICT_HOSTKEYS", "1");
     const { resolved, verify } = verifierFor();
-    expect(verify(SERVER_KEY)).toBe(true);
+    expect(await verify(SERVER_KEY)).toBe(true);
     expect(resolved.hostKeyRejection?.current).toBeNull();
   });
 
-  it("4. no entry under either spelling: accepted (trust-always), rejected under strict mode", () => {
+  it("4. no entry under either spelling: accepted (trust-always), rejected under strict mode", async () => {
     knownHostsTable({});
-    expect(verifierFor().verify(SERVER_KEY)).toBe(true);
+    expect(await verifierFor().verify(SERVER_KEY)).toBe(true);
     vi.stubEnv("SSH_MCP_STRICT_HOSTKEYS", "1");
     const strict = verifierFor();
-    expect(strict.verify(SERVER_KEY)).toBe(false);
+    expect(await strict.verify(SERVER_KEY)).toBe(false);
     expect(strict.resolved.hostKeyRejection?.current?.reason).toBe("unknown-host-strict");
   });
 
-  it("a [host]:port entry is authoritative: a bare-host match cannot override its mismatch", () => {
+  it("a [host]:port entry is authoritative: a bare-host match cannot override its mismatch", async () => {
     // Strictly stronger than before, when ANY match across both spellings accepted.
     knownHostsTable({
       [QUALIFIED]: [{ type: "ssh-ed25519", blob: SERVER_KEY }],
       [HOST]: [{ type: "ssh-ed25519", blob: PORT22_KEY }],
     });
     const { resolved, verify } = verifierFor();
-    expect(verify(PORT22_KEY)).toBe(false);
+    expect(await verify(PORT22_KEY)).toBe(false);
     expect(resolved.hostKeyRejection?.current?.reason).toBe("key-mismatch");
   });
 
-  it("orders algorithms from the [host]:port entries alone when any exist, so the offered key can be accepted", () => {
+  it("orders algorithms from the [host]:port entries alone when any exist, so the offered key can be accepted", async () => {
     // [h]:2222 holds rsa; the bare line (the port-22 sshd) holds ed25519. Ordering from
     // the union negotiated ed25519 first, and the verifier -- which lets only the
     // [host]:port entries accept -- then rejected it as algorithm-not-in-known-hosts.
@@ -856,20 +864,20 @@ describe("a non-22 port: [host]:port entries decide, a bare-host entry can only 
       [HOST]: [{ type: "ssh-ed25519", blob: PORT22_KEY }],
     });
     const { resolved, verify } = verifierFor();
-    resolved.applyHostKeyAlgorithms?.();
+    await resolved.applyHostKeyAlgorithms?.();
     const order = (resolved.connectConfig.algorithms?.serverHostKey ?? []) as string[];
     // The first algorithm the server (which holds both key types) would be asked for
     // must be an rsa one, and the rsa key it then presents must be accepted.
     expect(order[0]).toMatch(/^(rsa-sha2-|ssh-rsa)/);
     expect(order.indexOf("ssh-ed25519")).toBeGreaterThan(order.findIndex((a) => a.startsWith("rsa-sha2-")));
-    expect(verify(RSA_KEY)).toBe(true);
+    expect(await verify(RSA_KEY)).toBe(true);
     expect(resolved.hostKeyRejection?.current).toBeNull();
   });
 
-  it("still orders host-key algorithms from bare-host entries", () => {
+  it("still orders host-key algorithms from bare-host entries", async () => {
     knownHostsTable({ [HOST]: [{ type: "ecdsa-sha2-nistp256", blob: keyBlob("ecdsa-sha2-nistp256", "k") }] });
     const { resolved } = verifierFor();
-    resolved.applyHostKeyAlgorithms?.();
+    await resolved.applyHostKeyAlgorithms?.();
     const order = resolved.connectConfig.algorithms?.serverHostKey as string[] | undefined;
     expect(order?.[0]).toBe("ecdsa-sha2-nistp256");
   });
@@ -888,14 +896,14 @@ describe("remediation commands use the RESOLVED hostname and port", () => {
       return entries ? { stdout: keygenOutput(args[1], entries), ok: true } : { stdout: "", ok: false };
     };
     const resolved = resolveConfig({ host: ALIAS });
-    return { resolved, verify: resolved.connectConfig.hostVerifier as (key: Buffer) => boolean };
+    return { resolved, verify: asyncVerifier(resolved.connectConfig.hostVerifier) };
   }
 
-  it("keyscan names the address and port, never the alias", () => {
+  it("keyscan names the address and port, never the alias", async () => {
     const { resolved, verify } = aliasOnPort("2222", {
       [`[${ADDR}]:2222`]: [{ type: "ecdsa-sha2-nistp256", blob: keyBlob("ecdsa-sha2-nistp256", "k") }],
     });
-    expect(verify(keyBlob("ssh-ed25519", "offered"))).toBe(false);
+    expect(await verify(keyBlob("ssh-ed25519", "offered"))).toBe(false);
     const message = resolved.hostKeyRejection?.current?.message ?? "";
     expect(resolved.hostKeyRejection?.current?.reason).toBe("algorithm-not-in-known-hosts");
     // The platform-neutral part: win32 pipes it to Out-File instead of `>>` (keyscanCommand).
@@ -903,51 +911,51 @@ describe("remediation commands use the RESOLVED hostname and port", () => {
     expect(message).not.toContain(`ssh-keyscan -H "${ALIAS}"`);
   });
 
-  it("the strict-mode 'add it' command does the same", () => {
+  it("the strict-mode 'add it' command does the same", async () => {
     vi.stubEnv("SSH_MCP_STRICT_HOSTKEYS", "1");
     const { resolved, verify } = aliasOnPort("22", {});
-    expect(verify(keyBlob("ssh-ed25519", "x"))).toBe(false);
+    expect(await verify(keyBlob("ssh-ed25519", "x"))).toBe(false);
     expect(resolved.hostKeyRejection?.current?.message).toContain(`ssh-keyscan -H "${ADDR}"`);
     expect(resolved.hostKeyRejection?.current?.message).not.toContain(`"${ALIAS}"`);
   });
 
-  it("ssh-keygen -R names the spelling the conflicting entry was found under", () => {
+  it("ssh-keygen -R names the spelling the conflicting entry was found under", async () => {
     const { resolved, verify } = aliasOnPort("2222", {
       [`[${ADDR}]:2222`]: [{ type: "ssh-ed25519", blob: keyBlob("ssh-ed25519", "real") }],
     });
-    expect(verify(keyBlob("ssh-ed25519", "imposter"))).toBe(false);
+    expect(await verify(keyBlob("ssh-ed25519", "imposter"))).toBe(false);
     expect(resolved.hostKeyRejection?.current?.message).toContain(`ssh-keygen -R "[${ADDR}]:2222"`);
   });
 
-  it("formatDiagnostics' keyscan suggestion follows the resolved target too", () => {
+  it("formatDiagnostics' keyscan suggestion follows the resolved target too", async () => {
     stubs.knownHostsCheck = { status: "warning", message: "no entry" };
     const { resolved } = aliasOnPort("2222", {});
-    const enhanced = enhanceSshError(new Error("boom"), ALIAS, resolved) as Error;
+    const enhanced = (await enhanceSshError(new Error("boom"), ALIAS, resolved)) as Error;
     // win32 puts ssh_known_hosts_fix ahead of the scan (keyscanCommand); both name the target.
     expect(enhanced.message).toContain("Add host key: ");
     expect(enhanced.message).toContain(`ssh-keyscan -H -p 2222 "${ADDR}"`);
   });
 
-  it("formatDiagnostics' Known Hosts check looks up the resolved address AND port, not the alias", () => {
+  it("formatDiagnostics' Known Hosts check looks up the resolved address AND port, not the alias", async () => {
     // known_hosts holds only `[10.0.0.5]:2222`. A lookup under the alias, or under the
     // address on port 22, misses it and raises a false "no entry" + keyscan advice.
     stubs.knownHostsCheckFor = (host, port) =>
       host === ADDR && port === 2222 ? { status: "ok", message: "found" } : { status: "warning", message: "no entry" };
     const { resolved } = aliasOnPort("2222", {});
-    const enhanced = enhanceSshError(new Error("boom"), ALIAS, resolved) as Error;
+    const enhanced = (await enhanceSshError(new Error("boom"), ALIAS, resolved)) as Error;
     expect(stubs.knownHostsCheckCalls).toEqual([[ADDR, 2222]]);
     expect(enhanced.message).not.toContain("Known Hosts");
     expect(enhanced.message).not.toContain("ssh-keyscan");
   });
 
-  it("ssh-keygen -R names BOTH spellings when the alias and the HostName each hold a stale entry", () => {
+  it("ssh-keygen -R names BOTH spellings when the alias and the HostName each hold a stale entry", async () => {
     // verifierHosts carries the alias and the resolved HostName; a same-type entry
     // under each means two stale lines, and removing only one leaves the host refused.
     const { resolved, verify } = aliasOnPort("22", {
       [ALIAS]: [{ type: "ssh-ed25519", blob: keyBlob("ssh-ed25519", "old-a") }],
       [ADDR]: [{ type: "ssh-ed25519", blob: keyBlob("ssh-ed25519", "old-b") }],
     });
-    expect(verify(keyBlob("ssh-ed25519", "imposter"))).toBe(false);
+    expect(await verify(keyBlob("ssh-ed25519", "imposter"))).toBe(false);
     expect(resolved.hostKeyRejection?.current?.reason).toBe("key-mismatch");
     expect(resolved.hostKeyRejection?.current?.message).toContain(
       `removing the old entry with: ssh-keygen -R "${ALIAS}" and ssh-keygen -R "${ADDR}"`,
@@ -1053,13 +1061,13 @@ describe("diagnostics cover config resolution, not just the connect", () => {
 });
 
 describe("enhanceSshError", () => {
-  it("returns the original error untouched when there is nothing to add", () => {
+  it("returns the original error untouched when there is nothing to add", async () => {
     stubs.knownHostsCheck = { status: "ok", message: "ok" };
     const original = new Error("boom");
-    expect(enhanceSshError(original, "quiet.test")).toBe(original);
+    expect(await enhanceSshError(original, "quiet.test")).toBe(original);
   });
 
-  it("folds the host-key rejection reason in, and that reason is the whole diagnosis", () => {
+  it("folds the host-key rejection reason in, and that reason is the whole diagnosis", async () => {
     // The verifier's reason is already the known_hosts answer, remedy included, so a
     // recorded rejection gets no environment checks: before failure classification it
     // was followed by agent / keys / known_hosts lines that could not explain it.
@@ -1070,16 +1078,16 @@ describe("enhanceSshError", () => {
         current: { reason: "key-mismatch" as const, message: "TEST-REJECTION-DETAIL" },
       },
     };
-    const enhanced = enhanceSshError(new Error("Host denied (verification failed)"), "x.test", resolved);
+    const enhanced = await enhanceSshError(new Error("Host denied (verification failed)"), "x.test", resolved);
     expect(enhanced).toBeInstanceOf(Error);
     const message = (enhanced as Error).message;
     expect(message).toBe("Host denied (verification failed)\n\nHost key check failed -- TEST-REJECTION-DETAIL");
     expect(stubs.knownHostsCheckCalls).toEqual([]);
   });
 
-  it("handles a non-Error rejection value", () => {
+  it("handles a non-Error rejection value", async () => {
     stubs.knownHostsCheck = { status: "warning", message: "TEST-DIAG-MARKER" };
-    const enhanced = enhanceSshError("plain string failure", "x.test");
+    const enhanced = await enhanceSshError("plain string failure", "x.test");
     expect((enhanced as Error).message).toContain("plain string failure");
   });
 });
@@ -1672,7 +1680,7 @@ describe("readKnownHostsEntries skips known_hosts marker lines", () => {
     expect(readKnownHostsEntries(HOST).map((e) => e.type)).toEqual(["ssh-ed25519"]);
   });
 
-  it("drops a line whose key blob is corrupt, so it cannot make the host 'known'", () => {
+  it("drops a line whose key blob is corrupt, so it cannot make the host 'known'", async () => {
     // Node's base64 decoder never throws: "!!!notbase64***" decodes to junk bytes.
     // `ssh-keygen -F` echoes such a line verbatim, and keeping it made the host count
     // as KNOWN -- then every key, the real one included, was rejected as a mismatch.
@@ -1690,27 +1698,27 @@ describe("readKnownHostsEntries skips known_hosts marker lines", () => {
     expect(readKnownHostsEntries("corrupt.test")).toEqual([]);
 
     const resolved = resolveConfig({ host: "corrupt.test" });
-    const verify = resolved.connectConfig.hostVerifier as (key: Buffer) => boolean;
-    expect(verify(keyBlob("ssh-ed25519", "whatever-the-server-offers"))).toBe(true); // unknown, not "mismatch"
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
+    expect(await verify(keyBlob("ssh-ed25519", "whatever-the-server-offers"))).toBe(true); // unknown, not "mismatch"
     expect(resolved.hostKeyRejection?.current).toBeNull();
   });
 
-  it("accepts the real host key and rejects both the CA key and the revoked key", () => {
+  it("accepts the real host key and rejects both the CA key and the revoked key", async () => {
     stubMixedKnownHosts();
     const resolved = resolveConfig({ host: HOST });
-    const verify = resolved.connectConfig.hostVerifier as (key: Buffer) => boolean;
-    expect(verify(REAL)).toBe(true);
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
+    expect(await verify(REAL)).toBe(true);
     // A @cert-authority line holds a CA's key, not this host's; a @revoked key must
     // never be treated as valid.
-    expect(verify(CA)).toBe(false);
-    expect(verify(REVOKED)).toBe(false);
+    expect(await verify(CA)).toBe(false);
+    expect(await verify(REVOKED)).toBe(false);
   });
 
-  it("keeps the rejection message naming key TYPES, not a host pattern", () => {
+  it("keeps the rejection message naming key TYPES, not a host pattern", async () => {
     stubMixedKnownHosts();
     const resolved = resolveConfig({ host: HOST });
-    const verify = resolved.connectConfig.hostVerifier as (key: Buffer) => boolean;
-    expect(verify(keyBlob("ecdsa-sha2-nistp256", "offered"))).toBe(false);
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
+    expect(await verify(keyBlob("ecdsa-sha2-nistp256", "offered"))).toBe(false);
 
     const message = resolved.hostKeyRejection?.current?.message ?? "";
     expect(message).toContain("known_hosts has only ssh-ed25519");

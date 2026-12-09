@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import {
   closeSync,
   existsSync,
@@ -94,7 +94,7 @@ export const SSH_NON_KEY_FILES: ReadonlySet<string> = new Set([
 ]);
 
 // Validate a hostname before it reaches ssh / ssh-keygen / ssh-keyscan. No shell is
-// involved anywhere (every call is execFileSync with an argv), so the concern is
+// involved anywhere (every call is execFile / execFileSync with an argv), so the concern is
 // OPTION injection -- a host read as a flag -- plus keeping odd bytes out of argv.
 // Accepted: letters, digits, dots, underscores and hyphens (not leading), or a
 // bracketed IPv6 literal. A port is never part of the host.
@@ -199,18 +199,46 @@ export interface RunArgsOptions {
   timeoutMs?: number;
 }
 
-export function runArgs(cmd: string, args: string[], options: RunArgsOptions = {}): { stdout: string; ok: boolean } {
-  let env: Record<string, string> | undefined;
-  if (options.env) {
-    env = {};
-    for (const [k, v] of Object.entries(process.env)) {
-      if (typeof v === "string") env[k] = v;
-    }
-    for (const [k, v] of Object.entries(options.env)) {
-      if (v === undefined) delete env[k];
-      else env[k] = v;
-    }
+/** What one runArgs / runArgsAsync child produced: see the two functions. */
+export interface RunArgsResult {
+  stdout: string;
+  ok: boolean;
+}
+
+// The child env for an `env` override: a copy of process.env with the overrides applied
+// (undefined deletes). Undefined when there is no override, so the child inherits.
+function childEnv(overrides: RunArgsOptions["env"]): Record<string, string> | undefined {
+  if (!overrides) return undefined;
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v === "string") env[k] = v;
   }
+  for (const [k, v] of Object.entries(overrides)) {
+    if (v === undefined) delete env[k];
+    else env[k] = v;
+  }
+  return env;
+}
+
+// The note both variants append when THEY killed the child at its timeout: the spawn
+// error says ETIMEDOUT (sync) or nothing at all (async), neither of which carries the
+// "timed out" marker the classifiers look for. ssh's ConnectTimeout=5 is per address,
+// so a host with two dead addresses or slow DNS reaches this.
+function timedOutNote(cmd: string, timeoutMs: number): string {
+  return `${cmd} timed out after ${timeoutMs / 1000}s and was killed`;
+}
+
+// Same cap as execFileSync's default, stated so the two variants cannot drift: a child
+// that floods past it is killed and reported as a failure carrying what it printed.
+const RUN_ARGS_MAX_BUFFER = 1024 * 1024;
+
+/**
+ * SYNCHRONOUS: the whole MCP server stops for the child's lifetime (every tool call, every
+ * pooled connection's keepalive, every handshake in flight). New code wants
+ * runArgsAsync; the callers left on this one each say why they cannot await.
+ */
+export function runArgs(cmd: string, args: string[], options: RunArgsOptions = {}): RunArgsResult {
+  const env = childEnv(options.env);
   const timeoutMs = options.timeoutMs ?? RUN_ARGS_TIMEOUT_MS;
   try {
     // windowsHide: oam 0.19.1 stopped giving every child CREATE_NO_WINDOW, and Node
@@ -219,6 +247,7 @@ export function runArgs(cmd: string, args: string[], options: RunArgsOptions = {
       env,
       encoding: "utf8",
       timeout: timeoutMs,
+      maxBuffer: RUN_ARGS_MAX_BUFFER,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -231,15 +260,63 @@ export function runArgs(cmd: string, args: string[], options: RunArgsOptions = {
     // A child killed by our own timeout throws with code ETIMEDOUT, usually empty
     // streams, and the message "spawnSync <cmd> ETIMEDOUT" -- which carries none of the
     // markers the classifiers look for ("timed out" is not a substring of ETIMEDOUT).
-    // ssh's ConnectTimeout=5 is per address, so a host with two dead addresses or slow
-    // DNS reaches this. Say "timed out" in words so it classifies as a timeout.
+    // Say "timed out" in words so it classifies as a timeout.
     if (err.code === "ETIMEDOUT") {
-      const note = `${cmd} timed out after ${timeoutMs / 1000}s and was killed`;
-      return { stdout: [stdout, stderr, note].filter(Boolean).join("\n"), ok: false };
+      return { stdout: [stdout, stderr, timedOutNote(cmd, timeoutMs)].filter(Boolean).join("\n"), ok: false };
     }
     const output = [stdout, stderr].filter(Boolean).join("\n") || err.message || "";
     return { stdout: output, ok: false };
   }
+}
+
+/**
+ * runArgs without blocking the event loop: the same argv, env handling, timeout, console
+ * hiding, buffer cap and result shape -- trimmed stdout ALONE on a zero exit (stderr is
+ * dropped there, as runArgs drops it; ssh-keygen -R's miss line depends on that, see
+ * env.ts), stdout and stderr joined on any failure, the "timed out after Ns and was
+ * killed" note when the timeout killed the child, and the spawn error's message when
+ * both streams are empty. Never rejects: every failure is `ok: false`, as with runArgs.
+ */
+export function runArgsAsync(cmd: string, args: string[], options: RunArgsOptions = {}): Promise<RunArgsResult> {
+  const env = childEnv(options.env);
+  const timeoutMs = options.timeoutMs ?? RUN_ARGS_TIMEOUT_MS;
+  return new Promise<RunArgsResult>((resolve) => {
+    const done = (
+      err: (Error & { code?: unknown; killed?: boolean; signal?: unknown }) | null,
+      out: unknown,
+      errOut: unknown,
+    ) => {
+      const stdout = String(out ?? "").trim();
+      if (!err) {
+        resolve({ stdout, ok: true });
+        return;
+      }
+      const stderr = String(errOut ?? "").trim();
+      // execFile marks a child IT killed (the timeout) with `killed` and no exit code;
+      // the maxBuffer kill instead carries a string code of its own.
+      if (err.killed === true && typeof err.code !== "string") {
+        resolve({ stdout: [stdout, stderr, timedOutNote(cmd, timeoutMs)].filter(Boolean).join("\n"), ok: false });
+        return;
+      }
+      resolve({ stdout: [stdout, stderr].filter(Boolean).join("\n") || err.message || "", ok: false });
+    };
+    try {
+      const child = execFile(
+        cmd,
+        args,
+        { env, encoding: "utf8", timeout: timeoutMs, maxBuffer: RUN_ARGS_MAX_BUFFER, windowsHide: true },
+        done,
+      );
+      // execFileSync hands the child an stdin that is closed at once; execFile leaves the
+      // pipe OPEN. A child that reads it (ssh-add asking for a passphrase, see loadKey in
+      // env.ts) would then sit until the timeout instead of failing at once on EOF.
+      child?.stdin?.on("error", () => {});
+      child?.stdin?.end();
+    } catch (e: unknown) {
+      // execFile throws synchronously only for invalid arguments; fold it like a spawn error.
+      done(e as Error, "", "");
+    }
+  });
 }
 
 /** The Windows OpenSSH agent's default named pipe. */
@@ -277,12 +354,12 @@ export function agentStartSuggestion(): string {
 // tested before the exit code on every channel. (Covers "The agent has no identities.")
 const agentHasNoIdentities = (output: string): boolean => output.includes("no identities");
 
-export function checkSshAgent(): DiagnosticResult {
+export async function checkSshAgent(): Promise<DiagnosticResult> {
   const sock = process.env.SSH_AUTH_SOCK;
   const isWindows = process.platform === "win32";
 
   if (sock) {
-    const { stdout, ok } = runArgs("ssh-add", ["-l"]);
+    const { stdout, ok } = await runArgsAsync("ssh-add", ["-l"]);
     if (agentHasNoIdentities(stdout)) {
       return {
         status: "warning",
@@ -312,7 +389,7 @@ export function checkSshAgent(): DiagnosticResult {
   }
 
   // win32: the OpenSSH agent service's named pipe, reached with SSH_AUTH_SOCK unset.
-  const { stdout, ok } = runArgs("ssh-add", ["-l"], { env: agentChildEnv(WINDOWS_AGENT_PIPE) });
+  const { stdout, ok } = await runArgsAsync("ssh-add", ["-l"], { env: agentChildEnv(WINDOWS_AGENT_PIPE) });
   const reachable = ok || agentHasNoIdentities(stdout);
   if (reachable && sock) {
     // The pipe answers, but SSH_AUTH_SOCK still names a dead socket, and the
@@ -437,14 +514,75 @@ export interface ConfigLookupResult {
   raw: string;
 }
 
+/**
+ * The login and port a lookup resolves for, when the CALLER supplied them. `ssh -G`
+ * evaluates `Match user` against the -l login and expands %r / %p (IdentityAgent,
+ * ControlPath, ...) with the -l / -p values; without them it answers for the config's
+ * User / Port, i.e. for someone else.
+ */
+export interface SshGTarget {
+  user?: string;
+  port?: number;
+}
+
+// The characters OpenSSH's client refuses in a command-line login (ssh.c valid_ruser),
+// re-measured on OpenSSH_10.6p2: `ssh -G -l 'a;b' foo` exits 255 with "remote username
+// contains invalid characters", and the same for ' ` " & < > | ( ) { } \ $, a control
+// character, a leading `-`, and whitespace followed by `-`. "Whitespace" is C isspace()
+// (space, \t \n \v \f \r -- the latter already \p{Cc}), not JS `\s`, which would also
+// refuse e.g. NO-BREAK SPACE + `-`, a login ssh accepts. Windows OpenSSH 9.5p2 accepts
+// `\` and `$`; they stay refused because MSYS ssh (often first on PATH) does not.
+const SSH_REFUSED_LOGIN_CHARS = /['`";&<>|(){}\\$\p{Cc}]| -/u;
+
+// Glob metacharacters. ssh accepts them, but MSYS /usr/bin/ssh glob-expands the argv
+// node hands it (measured: `ssh -G -l '*' -- foo` in a cwd holding abc/axc/zzz printed
+// `user abc` / `hostname axc` -- the file names took over the login AND the host). No
+// quoting survives that, so such a login is left out of -l on every platform.
+const ARGV_GLOB_CHARS = /[*?[\]{}]/;
+
+/** True when ssh accepts `user` as `-l <user>`; an empty login counts as not given. */
+export function sshLoginIsArgvSafe(user: string): boolean {
+  return user !== "" && !user.startsWith("-") && !SSH_REFUSED_LOGIN_CHARS.test(user) && !ARGV_GLOB_CHARS.test(user);
+}
+
+/**
+ * The `ssh -G` argv for `host` as `target` would dial it: -l / -p exactly when the caller
+ * gave them, then `--` so the host can never be read as an option.
+ *
+ * A login ssh itself refuses is LEFT OUT rather than passed: ssh would exit 255 and the
+ * host would lose its whole ssh_config resolution (HostName, Port, ProxyJump), while
+ * ssh2 can still log in as e.g. `DOMAIN\svc`. Such a lookup answers for the config user,
+ * as every lookup did before -l was passed. A login starting with `-` never gets here:
+ * both callers refuse it outright, since it is no login at all. A port outside 1..65535
+ * is left out likewise (ssh: "Bad port"); the dial reports its own error for it.
+ */
+export function sshGArgs(host: string, target: SshGTarget = {}): string[] {
+  const args = ["-G"];
+  if (target.user !== undefined && sshLoginIsArgvSafe(target.user)) args.push("-l", target.user);
+  const port = target.port;
+  if (port !== undefined && Number.isInteger(port) && port >= 1 && port <= 65535) args.push("-p", String(port));
+  args.push("--", host);
+  return args;
+}
+
 // Defined here rather than in env.ts (which re-exports it) because diagnose() needs it
 // and env.ts imports this module.
-export function configLookup(host: string): ConfigLookupResult | { error: string } {
+//
+// `target` should carry whatever user / port the caller will actually connect with, so
+// the answer matches what ssh_exec resolves for the same call (resolveConfig passes the
+// same -l / -p through sshGArgs).
+export async function configLookup(
+  host: string,
+  target: SshGTarget = {},
+): Promise<ConfigLookupResult | { error: string }> {
   if (!isValidHostname(host)) {
     return { error: `Invalid hostname: "${host}"` };
   }
+  if (target.user?.startsWith("-")) {
+    return { error: `Invalid username: "${target.user}"` };
+  }
 
-  const { stdout, ok } = runArgs("ssh", ["-G", host]);
+  const { stdout, ok } = await runArgsAsync("ssh", sshGArgs(host, target));
   if (!ok) {
     return { error: `Failed to resolve SSH config for ${host}: ${stdout}` };
   }
@@ -470,6 +608,13 @@ export interface ScanTarget {
   port: number;
   /** True when ssh_config changed the host or supplied the port. */
   fromConfig: boolean;
+  /**
+   * ssh_config's HostKeyAlias: the ONE name OpenSSH (and ssh_exec's verifier) looks the
+   * host up under in known_hosts, bare whatever the port. Absent when unset.
+   */
+  hostKeyAlias?: string;
+  /** The known_hosts files `ssh -G` named; absent without a usable `ssh -G`. */
+  knownHostsFiles?: KnownHostsFiles;
 }
 
 /**
@@ -482,9 +627,11 @@ export interface ScanTarget {
  * isValidHostname before it can reach an argv; a bare IPv6 HostName is bracketed to
  * pass, and anything else that fails keeps the alias. Callers validate `host`.
  */
-export function resolveScanTarget(host: string, port?: number): ScanTarget {
+export async function resolveScanTarget(host: string, port?: number, user?: string): Promise<ScanTarget> {
   const asGiven: ScanTarget = { host, port: port ?? 22, fromConfig: false };
-  const cfg = configLookup(host);
+  // The probe's login and port go to `ssh -G` too: a `Match user` block can set the
+  // HostName, and it must be the one the probe (and ssh_exec) actually dialed.
+  const cfg = await configLookup(host, { user, port });
   if ("error" in cfg) return asGiven;
 
   const raw = cfg.hostname;
@@ -493,23 +640,301 @@ export function resolveScanTarget(host: string, port?: number): ScanTarget {
   const resolvedHost = candidate.toLowerCase() !== host.toLowerCase() && isValidHostname(candidate) ? candidate : host;
   const cfgPort = Number(cfg.port);
   const resolvedPort = port ?? (Number.isInteger(cfgPort) && cfgPort >= 1 && cfgPort <= 65535 ? cfgPort : 22);
+  const hostKeyAlias = cfg.all.hostkeyalias || undefined;
   return {
     host: resolvedHost,
     port: resolvedPort,
     fromConfig: resolvedHost !== host || (port === undefined && resolvedPort !== 22),
+    ...(hostKeyAlias !== undefined ? { hostKeyAlias } : {}),
+    knownHostsFiles: await knownHostsFilesFromSshGAsync(cfg.all),
   };
 }
 
-// Same rules as `unbracketHost` / `knownHostsTargets` in ssh.ts, kept local because
-// ssh.ts imports this module (importing back would make a cycle). For a default-port
-// entry ssh-keygen stores and matches the address BARE (`-F '::1'` hits a `::1` line,
-// `-F '[::1]'` misses it); a non-default port is `[addr]:port`. The bare entry is
-// also consulted on a non-default port, exactly as readKnownHostsEntries does, since
-// the connection path's verifier accepts it there too.
+// ---------------------------------------------------------------------------
+// known_hosts: which files, under which name. Shared by checkKnownHosts here and the
+// connection verifier in ssh.ts (buildHostVerifier), so the two cannot disagree about
+// where a host is pinned. ssh.ts runs its own `ssh-keygen` through the runArgsAsync it
+// imports (tests replace that binding), using knownHostsLookupArgs /
+// interpretKnownHostsLookup from here.
+// ---------------------------------------------------------------------------
+
+/**
+ * One known_hosts file. `implicit` marks ssh-keygen's OWN default (~/.ssh/known_hosts),
+ * used when no `ssh -G` answer named the files: it is looked up with a bare
+ * `ssh-keygen -F <name>` and no -f, the exact argv every lookup used before files were
+ * read, so ssh-keygen (not an existsSync) decides whether it is there.
+ */
+export interface KnownHostsFile {
+  path: string;
+  implicit?: boolean;
+}
+
+/** The known_hosts files one lookup consults, in OpenSSH's order: user, then global. */
+export interface KnownHostsFiles {
+  /** UserKnownHostsFile, in order. The FIRST is the only file ssh_known_hosts_fix writes. */
+  user: KnownHostsFile[];
+  /** GlobalKnownHostsFile, in order. Read-only to everything here, as in OpenSSH. */
+  global: KnownHostsFile[];
+}
+
+/** User files first, then global: the order OpenSSH loads them in (sshconnect.c). */
+export function knownHostsFileList(files: KnownHostsFiles): KnownHostsFile[] {
+  return [...files.user, ...files.global];
+}
+
+/**
+ * OpenSSH's defaults (readconf.c fill_default_options): ~/.ssh/known_hosts and
+ * ~/.ssh/known_hosts2, then /etc/ssh/ssh_known_hosts{,2} -- on Win32-OpenSSH
+ * %PROGRAMDATA%\ssh\ssh_known_hosts{,2}. Used when `ssh -G` named no files (no ssh
+ * client, or the host never reached `ssh -G`, as an IDN does not). The first is
+ * `implicit`, so that lookup keeps its pre-file-list argv.
+ */
+export function defaultKnownHostsFiles(
+  platform: NodeJS.Platform = process.platform,
+  home: string = homedir(),
+): KnownHostsFiles {
+  // Spelled out rather than join()ed for POSIX, so a win32 host computing them for
+  // `platform: "linux"` (tests) still gets `/etc/ssh/...`.
+  const global = (name: string) => (platform === "win32" ? join(programData(), "ssh", name) : `/etc/ssh/${name}`);
+  return {
+    user: [{ path: join(home, ".ssh", "known_hosts"), implicit: true }, { path: join(home, ".ssh", "known_hosts2") }],
+    global: [{ path: global("ssh_known_hosts") }, { path: global("ssh_known_hosts2") }],
+  };
+}
+
+function programData(): string {
+  return process.env.PROGRAMDATA || process.env.ProgramData || "C:\\ProgramData";
+}
+
+/**
+ * The files from `ssh -G`'s `userknownhostsfile` / `globalknownhostsfile` lines. Both
+ * builds always print both lines (measured, OpenSSH_10.6p2 MSYS and
+ * OpenSSH_for_Windows_9.5p2), tokens and `~` already expanded; a keyword that is
+ * absent anyway (a stubbed or exotic ssh) keeps its default half.
+ */
+export function knownHostsFilesFromSshG(
+  all: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
+  home: string = homedir(),
+): KnownHostsFiles {
+  const defaults = defaultKnownHostsFiles(platform, home);
+  const list = (value: string | undefined, fallback: KnownHostsFile[]) =>
+    value === undefined
+      ? fallback
+      : splitKnownHostsFileList(value).map((raw) => ({ path: knownHostsFilePath(raw, platform, home) }));
+  return { user: list(all.userknownhostsfile, defaults.user), global: list(all.globalknownhostsfile, defaults.global) };
+}
+
+/**
+ * knownHostsFilesFromSshG with every MSYS-root path's `cygpath` run asynchronously
+ * first (warmMsysRootPath), so the sync call it ends in only reads the memo. The answer
+ * is identical; only the spawn moves off the event loop.
+ */
+export async function knownHostsFilesFromSshGAsync(
+  all: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
+  home: string = homedir(),
+): Promise<KnownHostsFiles> {
+  if (platform === "win32") {
+    const raws = [all.userknownhostsfile, all.globalknownhostsfile].flatMap((v) =>
+      v === undefined ? [] : splitKnownHostsFileList(v),
+    );
+    await Promise.all(
+      raws.map((raw) => {
+        const { path, msysRoot } = knownHostsFilePathParts(raw, platform, home);
+        return msysRoot ? warmMsysRootPath(path) : undefined;
+      }),
+    );
+  }
+  return knownHostsFilesFromSshG(all, platform, home);
+}
+
+/**
+ * Split one `ssh -G` file-list line. ssh joins the paths with single spaces and quotes
+ * nothing (`UserKnownHostsFile "C:/a b/kh" /c/x` prints `C:/a b/kh /c/x`), so a space
+ * splits only where a new ABSOLUTE path starts -- `/`, `\`, `~`, a drive letter, or
+ * Win32-OpenSSH's `__PROGRAMDATA__` -- and `C:\Users\John Smith/.ssh/known_hosts`
+ * survives whole. `none` (no files of that kind) yields nothing.
+ */
+export function splitKnownHostsFileList(value: string): string[] {
+  return value
+    .trim()
+    .split(/ +(?=[A-Za-z]:[\\/]|[\\/~]|__PROGRAMDATA__)/)
+    .map((s) => s.trim())
+    .filter((s) => s !== "" && s.toLowerCase() !== "none");
+}
+
+/**
+ * A path as `ssh -G` printed it, in the spelling Node and ssh-keygen can both open:
+ * Win32-OpenSSH's literal `__PROGRAMDATA__` placeholder (it substitutes it only when it
+ * opens the file) becomes %PROGRAMDATA%; a leading `~` the current user's home (an
+ * older ssh prints it unexpanded); and on Windows an MSYS drive path (`/c/Users/...`,
+ * what Git for Windows' ssh prints) becomes `C:/Users/...`. An MSYS-root path such as
+ * `/etc/ssh/ssh_known_hosts` is asked of `cygpath` once per process; without one it
+ * stays as printed, and Node sees no such file there, so it is skipped.
+ */
+export function knownHostsFilePath(
+  raw: string,
+  platform: NodeJS.Platform = process.platform,
+  home: string = homedir(),
+): string {
+  const { path, msysRoot } = knownHostsFilePathParts(raw, platform, home);
+  return msysRoot ? (msysRootPath(path) ?? path) : path;
+}
+
+// Everything knownHostsFilePath does short of asking cygpath, plus whether the result is
+// an MSYS-root path cygpath must translate -- shared with the async warm-up, so the two
+// agree on which paths need it.
+function knownHostsFilePathParts(
+  raw: string,
+  platform: NodeJS.Platform,
+  home: string,
+): { path: string; msysRoot: boolean } {
+  let path = raw;
+  if (path.startsWith("__PROGRAMDATA__")) path = programData() + path.slice("__PROGRAMDATA__".length);
+  if (path === "~") return { path: home, msysRoot: false };
+  if (path.startsWith("~/") || (platform === "win32" && path.startsWith("~\\"))) path = join(home, path.slice(2));
+  if (platform === "win32") {
+    const drive = /^\/([a-zA-Z])\//.exec(path);
+    if (drive) return { path: `${drive[1].toUpperCase()}:/${path.slice(3)}`, msysRoot: false };
+    if (path.startsWith("/") && !path.startsWith("//")) return { path, msysRoot: true };
+  }
+  return { path, msysRoot: false };
+}
+
+const msysRootPaths = new Map<string, string | null>();
+const msysRootPathsInFlight = new Map<string, Promise<void>>();
+
+function msysRootAnswer({ stdout, ok }: RunArgsResult): string | null {
+  const line = stdout.split(/\r?\n/)[0] ?? "";
+  return ok && /^[A-Za-z]:\//.test(line) ? line : null;
+}
+
+// SYNC on purpose, and reached in practice only on a memo miss: knownHostsFilePath is
+// part of the synchronous `ssh -G` parse that resolveConfig (ssh.ts) must stay able to
+// run, and every async caller warms the memo first (knownHostsFilesFromSshGAsync). One
+// spawn per distinct path per process, win32 only.
+function msysRootPath(path: string): string | null {
+  const hit = msysRootPaths.get(path);
+  if (hit !== undefined) return hit;
+  const resolved = msysRootAnswer(runArgs("cygpath", ["-m", "--", path]));
+  msysRootPaths.set(path, resolved);
+  return resolved;
+}
+
+// msysRootPath's memo, filled without blocking. Concurrent warms of one path share a spawn.
+function warmMsysRootPath(path: string): Promise<void> | undefined {
+  if (msysRootPaths.has(path)) return undefined;
+  let inFlight = msysRootPathsInFlight.get(path);
+  if (!inFlight) {
+    inFlight = runArgsAsync("cygpath", ["-m", "--", path]).then((r) => {
+      msysRootPaths.set(path, msysRootAnswer(r));
+      msysRootPathsInFlight.delete(path);
+    });
+    msysRootPathsInFlight.set(path, inFlight);
+  }
+  return inFlight;
+}
+
+/**
+ * The name a known_hosts lookup uses for `host`, or null when it cannot be one (it is
+ * pasted into ssh-keygen argv). Unbracketed (`-F '[::1]'` misses a `::1` line), and an
+ * internationalized host goes in as its punycode -- `bücher.de` -> `xn--bcher-kva.de`,
+ * the spelling ssh-keyscan of the DNS name records -- so no Unicode ever reaches an
+ * argv, and isInternationalHostname's checks stand in front of the conversion.
+ */
+export function knownHostsLookupName(host: string): string | null {
+  let bare = unbracket(host);
+  if (isInternationalHostname(bare)) bare = domainToASCII(bare);
+  return isValidHostname(bare.includes(":") ? `[${bare}]` : bare) ? bare : null;
+}
+
+/**
+ * A HostKeyAlias as a known_hosts lookup / entry name, or null when it cannot be one.
+ * OpenSSH uses the alias verbatim, and it is common for it NOT to be a plain host name:
+ * `HostKeyAlias [ex.com]:2222` (a tunnelled host keeping its real pin) and a bare IPv6
+ * `::1` both fail isValidHostname, and ssh -G prints both as written (OpenSSH_10.6p2).
+ * Gating on isValidHostname looked up nothing for them, so the verifier treated a
+ * pinned host as unknown -- accepting any key. The alias only reaches ssh-keygen through
+ * execFile (no shell), so what matters is that it is ONE argv word that is not an
+ * option: printable ASCII with no space, no leading `-`. ssh_known_hosts_fix also writes
+ * it as an entry's host field, where a leading `#` (comment), `@` (marker), `|` (hashed)
+ * or `!` (negation), or a `,` (pattern list) would change what the line means, so those
+ * are refused here too: one gate for the verifier, checkKnownHosts and the fix tool.
+ */
+export function knownHostsAliasName(alias: string): string | null {
+  return /^[\x21-\x7e]+$/.test(alias) && !/^[-#@|!]/.test(alias) && !alias.includes(",") ? alias : null;
+}
+
+/**
+ * The known_hosts spellings to look `host` up under, authoritative first: for port 22
+ * the bare name; otherwise `[name]:port`, then the bare name (which can only ACCEPT on
+ * that port -- see buildHostVerifier in ssh.ts). With a HostKeyAlias the alias ALONE,
+ * bare whatever the port: OpenSSH's get_hostfile_hostname_ipaddr uses it verbatim
+ * instead of put_host_port(host, port), and the changed-key refusal it prints names the
+ * alias bare on port 56809 (hop-mismatch.test.ts). The alias is gated by
+ * knownHostsAliasName, not isValidHostname. An alias that fails it yields [], and the
+ * callers must then FAIL CLOSED (buildHostVerifier rejects, checkKnownHosts reports an
+ * error): treating it as an unknown host would turn a pinned host into trust-always.
+ * [] when the host fails validation.
+ */
+export function knownHostsSpellings(host: string, port?: number, hostKeyAlias?: string): string[] {
+  if (hostKeyAlias !== undefined) {
+    const alias = knownHostsAliasName(hostKeyAlias);
+    return alias !== null ? [alias] : [];
+  }
+  const name = knownHostsLookupName(host);
+  if (name === null) return [];
+  return port && port !== 22 ? [`[${name}]:${port}`, name] : [name];
+}
+
+/** The `ssh-keygen` argv that looks `name` up in `file`. */
+export function knownHostsLookupArgs(name: string, file: KnownHostsFile): string[] {
+  return file.implicit ? ["-F", name] : ["-F", name, "-f", file.path];
+}
+
+/** The ` -f "<file>"` an `ssh-keygen -R` line needs to reach this file ("" for the default). */
+export function knownHostsFileFlag(file: KnownHostsFile | undefined): string {
+  return file === undefined || file.implicit ? "" : ` -f "${file.path}"`;
+}
+
+/**
+ * Whether a file is worth an `ssh-keygen` spawn: the implicit default always (ssh-keygen
+ * judges it, as before), any other file only when it exists -- most of OpenSSH's four
+ * defaults do not, and each spawn costs ~0.2s on the dial path.
+ */
+export function knownHostsFileMayExist(file: KnownHostsFile): boolean {
+  return file.implicit === true || existsSync(file.path);
+}
+
+/**
+ * One `ssh-keygen -F` result: the matched output ("" when nothing matched), or a
+ * problem to report. Exit 1 with no output is "no match"; "Cannot stat ... No such file"
+ * (exit 255) is a file that vanished, also nothing. Anything else from an explicit file
+ * -- "hostkeys_foreach: Permission denied", a dead binary -- is a file we could not
+ * read: reported, never fatal, and it pins nothing (OpenSSH likewise warns and moves to
+ * the next file). The implicit default keeps its old, silent failure handling.
+ */
+export function interpretKnownHostsLookup(
+  file: KnownHostsFile,
+  result: { stdout: string; ok: boolean },
+): { output: string; problem?: string } {
+  if (result.ok) return { output: result.stdout };
+  const text = result.stdout.trim();
+  if (file.implicit || text === "" || /Cannot stat .*No such file or directory/s.test(text)) return { output: "" };
+  return { output: "", problem: `${file.path}: ${text.split(/\r?\n/)[0]}` };
+}
+
+// Same rules as `unbracketHost` in ssh.ts, kept local because ssh.ts imports this
+// module (importing back would make a cycle).
 const unbracket = (host: string): string =>
   host.length > 2 && host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
 
+// The non-alias spellings (knownHostsSpellings). Callers have validated `host`; one that
+// still has no lookup name keeps its bare text, for wording only.
 function knownHostsLookupTargets(host: string, port: number): string[] {
+  const spellings = knownHostsSpellings(host, port);
+  if (spellings.length > 0) return spellings;
   const bare = unbracket(host);
   return port !== 22 ? [`[${bare}]:${port}`, bare] : [bare];
 }
@@ -548,7 +973,76 @@ export function replaceHostKeyCommand(host: string, port = 22, platform: NodeJS.
 // always given: the tool resolves an omitted one through ssh_config, and the host here
 // is already the resolved name, whose config may say something else.
 function knownHostsFixHint(host: string, port: number): string {
-  return `run ssh_known_hosts_fix with host "${unbracket(host)}" and port ${port}`;
+  return `run ssh_known_hosts_fix with host "${knownHostsLookupName(host) ?? unbracket(host)}" and port ${port}`;
+}
+
+/**
+ * Pinning a host whose ssh_config sets HostKeyAlias. `ssh-keyscan -H <alias>` cannot
+ * work: the alias is a known_hosts label, not something DNS resolves, and ssh-keyscan
+ * does not read ssh_config. So scan the real HostName and port, and rewrite each line's
+ * host field to the alias -- the name OpenSSH (and ssh_exec) look it up under, bare
+ * whatever the port. Not hashed: `-H` would hash the scanned name, not the alias.
+ * `callerHost` (the name the caller used, whose `ssh -G` carries the alias) leads the
+ * win32 line with ssh_known_hosts_fix, which records the key under the alias itself.
+ *
+ * `file` is the first UserKnownHostsFile ssh -G named: the file OpenSSH (and
+ * ssh_known_hosts_fix) write, so the advice appends there rather than to a default
+ * ~/.ssh/known_hosts that a configured host may never read. The alias is escaped for
+ * the replacement it is pasted into (sed's `\ / &` inside a single-quoted shell word;
+ * PowerShell's `$` and `'`): an alias such as `[ex.com]:2222` is ordinary, and
+ * knownHostsAliasName lets through others that would break the line.
+ */
+export function hostKeyAliasPinCommand(
+  alias: string,
+  host: string,
+  port = 22,
+  callerHost?: string,
+  platform: NodeJS.Platform = process.platform,
+  file?: KnownHostsFile,
+): string {
+  const portFlag = port !== 22 ? ` -p ${port}` : "";
+  const scan = `ssh-keyscan${portFlag} "${knownHostsLookupName(host) ?? unbracket(host)}"`;
+  const configured = file !== undefined && !file.implicit ? `"${file.path}"` : undefined;
+  if (platform !== "win32") {
+    const sedAlias = alias.replace(/[\\/&]/g, "\\$&").replace(/'/g, "'\\''");
+    return `${scan} | sed 's/^[^ ]*/${sedAlias}/' >> ${configured ?? "~/.ssh/known_hosts"}`;
+  }
+  const psAlias = alias.replace(/\$/g, "$$$$").replace(/'/g, "''");
+  const shell = `${scan} | ForEach-Object { $_ -replace '^\\S+', '${psAlias}' } | Out-File -Append -Encoding ascii ${configured ?? '"$env:USERPROFILE\\.ssh\\known_hosts"'}`;
+  return callerHost ? `run ssh_known_hosts_fix with host "${callerHost}", or in PowerShell: ${shell}` : shell;
+}
+
+/** The changed-key remedy under a HostKeyAlias: drop the alias entry, then re-pin it. */
+export function replaceHostKeyAliasCommand(
+  alias: string,
+  host: string,
+  port = 22,
+  callerHost?: string,
+  platform: NodeJS.Platform = process.platform,
+  file?: KnownHostsFile,
+): string {
+  const remove = `ssh-keygen -R "${alias}"${knownHostsFileFlag(file)}`;
+  const pin = hostKeyAliasPinCommand(alias, host, port, undefined, platform, file);
+  if (platform !== "win32") return `${remove} && ${pin}`;
+  const tool = callerHost ? `run ssh_known_hosts_fix with host "${callerHost}" (it replaces the alias entry), or ` : "";
+  return `${tool}in PowerShell: ${remove}; ${pin}`;
+}
+
+/**
+ * How to pin the host a ScanTarget describes: under its HostKeyAlias when it has one
+ * (hostKeyAliasPinCommand), else keyscanCommand of its HostName and port.
+ */
+export function pinHostKeyCommand(target: ScanTarget, callerHost?: string): string {
+  return target.hostKeyAlias !== undefined
+    ? hostKeyAliasPinCommand(
+        target.hostKeyAlias,
+        target.host,
+        target.port,
+        callerHost,
+        undefined,
+        target.knownHostsFiles?.user[0],
+      )
+    : keyscanCommand(target.host, target.port);
 }
 
 // The shell half. POSIX appends with `>>` to `~/.ssh/known_hosts`. Windows cannot use
@@ -561,7 +1055,7 @@ function knownHostsFixHint(host: string, port: number): string {
 // hashed with -H), so `ascii` loses nothing.
 function keyscanShellCommand(host: string, port: number, platform: NodeJS.Platform): string {
   const portFlag = port !== 22 ? ` -p ${port}` : "";
-  const scan = `ssh-keyscan -H${portFlag} "${unbracket(host)}"`;
+  const scan = `ssh-keyscan -H${portFlag} "${knownHostsLookupName(host) ?? unbracket(host)}"`;
   return platform === "win32"
     ? `${scan} | Out-File -Append -Encoding ascii "$env:USERPROFILE\\.ssh\\known_hosts"`
     : `${scan} >> ~/.ssh/known_hosts`;
@@ -573,10 +1067,35 @@ function keyscanShellCommand(host: string, port: number, platform: NodeJS.Platfo
 const UNPINNED_BEHAVIOUR =
   "ssh-mcp accepts an unpinned host's key unverified on every connection (it is never saved), or refuses it when SSH_MCP_STRICT_HOSTKEYS=1";
 
-/** Whether `ssh-keygen -F <target>` finds an entry in ~/.ssh/known_hosts. */
-function knownHostsHas(target: string): boolean {
-  const { stdout, ok } = runArgs("ssh-keygen", ["-F", target]);
-  return ok && stdout.trim() !== "";
+/**
+ * Looks `target` (one knownHostsSpellings spelling) up in every file that may exist and
+ * returns the first file holding an entry, if any. `problems` collects files that could
+ * not be read. Defaults to OpenSSH's default files, whose first lookup is the bare
+ * `ssh-keygen -F <target>` this used to be.
+ */
+// Sequential on purpose (each lookup is awaited, so nothing blocks): it stops at the
+// first file with an entry, and `problems` names only the files read before that one,
+// exactly as before the lookups went async.
+async function knownHostsFind(
+  target: string,
+  files: KnownHostsFiles = defaultKnownHostsFiles(),
+  problems?: string[],
+): Promise<KnownHostsFile | undefined> {
+  for (const file of knownHostsFileList(files)) {
+    if (!knownHostsFileMayExist(file)) continue;
+    const { output, problem } = interpretKnownHostsLookup(
+      file,
+      await runArgsAsync("ssh-keygen", knownHostsLookupArgs(target, file)),
+    );
+    if (problem && problems && !problems.includes(problem)) problems.push(problem);
+    if (output.trim() !== "") return file;
+  }
+  return undefined;
+}
+
+/** Whether `target` has an entry in any of the known_hosts files. */
+async function knownHostsHas(target: string, files?: KnownHostsFiles): Promise<boolean> {
+  return (await knownHostsFind(target, files)) !== undefined;
 }
 
 /**
@@ -587,11 +1106,16 @@ function knownHostsHas(target: string): boolean {
  * situation (port 22, or no bare entry), so callers keep their "not in known_hosts"
  * wording. Callers have validated `host`.
  */
-export function portPinnedOnlyAt22Note(host: string, port: number, output = ""): string | null {
+export async function portPinnedOnlyAt22Note(
+  host: string,
+  port: number,
+  output = "",
+  files?: KnownHostsFiles,
+): Promise<string | null> {
   if (port === 22) return null;
   if (!refusalNamesEntry(output, knownHostsEntryName(host, port))) return null;
   const bare = knownHostsLookupTargets(host, port)[1];
-  if (bare === undefined || !knownHostsHas(bare)) return null;
+  if (bare === undefined || !(await knownHostsHas(bare, files))) return null;
   return `${host} is pinned in known_hosts only for port 22 (its bare "${bare}" entry), not for port ${port}. With SSH_MCP_STRICT_HOSTKEYS on, OpenSSH's strict checking looks up only "${knownHostsEntryName(host, port)}" and refuses it; ssh_exec accepts it only if the key matches the port-22 entry. To pin port ${port}: ${keyscanCommand(host, port)}`;
 }
 
@@ -607,12 +1131,18 @@ export function portPinnedOnlyAt22Note(host: string, port: number, output = ""):
  * strict too) or a HostKeyAlias, which OpenSSH looks up INSTEAD of the HostName, so
  * keyscan advice for the HostName would not clear it. Callers have validated both names.
  */
-export function aliasOnlyPinNote(alias: string, resolvedHost: string, port: number, output = ""): string | null {
+export async function aliasOnlyPinNote(
+  alias: string,
+  resolvedHost: string,
+  port: number,
+  output = "",
+  files?: KnownHostsFiles,
+): Promise<string | null> {
   if (unbracket(alias).toLowerCase() === unbracket(resolvedHost).toLowerCase()) return null;
   const hostEntry = knownHostsEntryName(resolvedHost, port);
   if (!refusalNamesEntry(output, hostEntry)) return null;
   const aliasEntry = knownHostsEntryName(alias, port);
-  if (!knownHostsHas(aliasEntry) || knownHostsHas(hostEntry)) return null;
+  if (!(await knownHostsHas(aliasEntry, files)) || (await knownHostsHas(hostEntry, files))) return null;
   return `${alias} is pinned under the alias only; OpenSSH looks up the HostName, "${hostEntry}", not "${aliasEntry}", so with SSH_MCP_STRICT_HOSTKEYS on its strict checking refuses it, while ssh_exec accepts a key that matches the alias entry. To pin the HostName: ${keyscanCommand(resolvedHost, port)}`;
 }
 
@@ -639,13 +1169,27 @@ function refusalNamesEntry(output: string, entry: string): boolean {
  * entry -- an unpinned ProxyJump hop, or a HostKeyAlias -- the line that says so. The
  * generic "<target> is not in known_hosts" plus keyscan of the target was false there:
  * the target may well be pinned, and pinning it again does not clear the refusal.
- * Null when the refusal is about the target (or cannot be read).
+ * Null when the refusal is about the target's HostName entry (or cannot be read).
+ *
+ * `hostKeyAlias` is the TARGET's own HostKeyAlias (ScanTarget.hostKeyAlias), when it has
+ * one. Then that alias IS the target's entry: a refusal naming it gets its own note
+ * (scan the HostName, record under the alias -- ssh-keyscan cannot resolve an alias),
+ * where the generic wording called it "a ProxyJump hop, or the HostKeyAlias" and
+ * pointed at ssh-keyscan of the alias.
  */
-export function otherHostRefusalNote(host: string, resolvedHost: string, port: number, output: string): string | null {
+export function otherHostRefusalNote(
+  host: string,
+  resolvedHost: string,
+  port: number,
+  output: string,
+  hostKeyAlias?: string,
+): string | null {
   const refused = strictRefusedName(output);
-  if (refused === undefined || refused.toLowerCase() === knownHostsEntryName(resolvedHost, port).toLowerCase()) {
-    return null;
+  if (refused === undefined) return null;
+  if (hostKeyAlias !== undefined && refused.toLowerCase() === hostKeyAlias.toLowerCase()) {
+    return `Strict host-key checking (SSH_MCP_STRICT_HOSTKEYS) refused "${refused}", ${host}'s own HostKeyAlias: OpenSSH (and ssh_exec) look ${host} up in known_hosts under that name only, whatever the port, and it has no entry there -- an entry under the HostName does not count. To pin it: ${hostKeyAliasPinCommand(hostKeyAlias, resolvedHost, port, host)}`;
   }
+  if (refused.toLowerCase() === knownHostsEntryName(resolvedHost, port).toLowerCase()) return null;
   return `Strict host-key checking (SSH_MCP_STRICT_HOSTKEYS) refused "${refused}", which has no known_hosts entry, on the way to ${host}: a ProxyJump hop, or the HostKeyAlias OpenSSH looks up instead of the HostName. Pin "${refused}" (ssh_known_hosts_fix with that host, or ssh-keyscan against the host it names) and retry.`;
 }
 
@@ -689,10 +1233,17 @@ export function changedHostKey(output: string): ChangedHostKey | undefined {
  * unreadable: callers keep their target advice). The counterpart of strictRefusedName /
  * otherHostRefusalNote for a key that is pinned but different.
  */
-export function otherHostKeyChange(resolvedHost: string, port: number, output: string): ChangedHostKey | undefined {
+export function otherHostKeyChange(
+  resolvedHost: string,
+  port: number,
+  output: string,
+  hostKeyAlias?: string,
+): ChangedHostKey | undefined {
   const changed = changedHostKey(output);
   if (changed === undefined) return undefined;
-  return changed.name.toLowerCase() === knownHostsEntryName(resolvedHost, port).toLowerCase() ? undefined : changed;
+  // With a HostKeyAlias the alias is the target's entry, and its HostName spelling is not.
+  const own = hostKeyAlias ?? knownHostsEntryName(resolvedHost, port);
+  return changed.name.toLowerCase() === own.toLowerCase() ? undefined : changed;
 }
 
 /**
@@ -708,15 +1259,35 @@ export function otherHostKeyChangeNote(
   port: number,
   output: string,
   platform: NodeJS.Platform = process.platform,
+  hostKeyAlias?: string,
 ): string | null {
-  const changed = otherHostKeyChange(resolvedHost, port, output);
+  const changed = otherHostKeyChange(resolvedHost, port, output, hostKeyAlias);
   if (changed === undefined) return null;
   const where = changed.offending ? ` (offending entry: ${changed.offending})` : "";
-  // A bare name may be a HostKeyAlias, which ssh-keyscan cannot resolve.
+  const own = hostKeyAlias ?? knownHostsEntryName(resolvedHost, port);
+  // A bare name may be a HostKeyAlias (a hop's, or -- when the caller did not say -- the
+  // target's), which ssh-keyscan cannot resolve.
   const aliasCaveat = changed.name.startsWith("[")
     ? ""
     : ` If "${changed.name}" is a HostKeyAlias rather than a reachable host, remove it with ssh-keygen -R "${changed.name}" and record the real host's current key under that name instead.`;
-  return `Host key verification failed for "${changed.name}" on the way to ${host}: the key it presented does not match the one pinned in known_hosts${where} (the key changed, or something is intercepting the connection). "${changed.name}" is not ${host}'s own entry: it is a ProxyJump hop, or the HostKeyAlias OpenSSH looks up instead of the HostName, so replacing ${host}'s key would not clear it. Nothing was written to known_hosts.${aliasCaveat} If the change is expected: ${replaceHostKeyCommand(changed.host, changed.port, platform)}`;
+  // Said about the entry the target IS looked up under ("own"), not "the target's own
+  // entry" in general: without the target's HostKeyAlias in hand, the changed name may
+  // be exactly that alias, and calling it "not ${host}'s own entry" misdescribed it.
+  const whose =
+    hostKeyAlias !== undefined
+      ? `it belongs to a ProxyJump hop (that hop's HostName or its own HostKeyAlias)`
+      : `it is a ProxyJump hop's, or a HostKeyAlias OpenSSH looks up instead of the HostName`;
+  return `Host key verification failed for "${changed.name}" on the way to ${host}: the key it presented does not match the one pinned in known_hosts${where} (the key changed, or something is intercepting the connection). "${changed.name}" is not the entry ${host} is looked up under ("${own}"): ${whose}, so replacing "${own}" would not clear it. Nothing was written to known_hosts.${aliasCaveat} If the change is expected: ${replaceHostKeyCommand(changed.host, changed.port, platform)}`;
+}
+
+/** Where checkKnownHosts looks: the target's files and HostKeyAlias (a ScanTarget's). */
+export interface KnownHostsSources {
+  /** The files to consult; defaults to OpenSSH's defaults (defaultKnownHostsFiles). */
+  files?: KnownHostsFiles;
+  /** The target's HostKeyAlias: when set, the ONE name looked up (knownHostsSpellings). */
+  hostKeyAlias?: string;
+  /** The name the caller used, for wording and the ssh_known_hosts_fix hint. */
+  callerHost?: string;
 }
 
 /**
@@ -726,47 +1297,94 @@ export function otherHostKeyChangeNote(
  * entry recorded under `web` (what ssh_known_hosts_fix wrote before it resolved aliases)
  * verifies ssh_exec, and reporting it "not in known_hosts" contradicted that. Each name
  * gets the same port rules: on a non-22 port only its `[name]:port` entry is a pass.
+ *
+ * `sources` makes this the verifier's twin: the same files (every UserKnownHostsFile and
+ * GlobalKnownHostsFile `ssh -G` named), and with a HostKeyAlias only the alias, exactly
+ * as buildHostVerifier decides. An internationalized host is looked up by its punycode.
  */
-export function checkKnownHosts(host: string, port = 22, aliases: readonly string[] = []): DiagnosticResult {
-  if (!isValidHostname(host)) {
+export async function checkKnownHosts(
+  host: string,
+  port = 22,
+  aliases: readonly string[] = [],
+  sources: KnownHostsSources = {},
+): Promise<DiagnosticResult> {
+  const usable = (h: string) => isValidHostname(h) || isInternationalHostname(h);
+  if (!usable(host)) {
     return { status: "error", message: `Invalid hostname: "${host}"` };
   }
-  const names = [host, ...aliases.filter((a) => a !== host && isValidHostname(a))];
+  const names = [host, ...aliases.filter((a) => a !== host && usable(a))];
+  const files = sources.files ?? defaultKnownHostsFiles();
+  const list = knownHostsFileList(files);
 
-  const knownHostsPath = join(homedir(), ".ssh", "known_hosts");
   const quote = (name: string) => (port !== 22 ? `"${name}" (port ${port})` : `"${name}"`);
   const quoted = quote(host);
 
-  if (!existsSync(knownHostsPath)) {
+  // An unusable HostKeyAlias is checked BEFORE the no-files warning: the verifier fails
+  // closed on it (buildHostVerifier, ssh.ts) whether or not any known_hosts file exists,
+  // so this is an error, not the unpinned warning: no connection to the host can succeed.
+  if (sources.hostKeyAlias !== undefined && knownHostsSpellings(host, port, sources.hostKeyAlias).length === 0) {
+    const who = sources.callerHost ?? host;
+    return {
+      status: "error",
+      message: `${who}'s HostKeyAlias "${sources.hostKeyAlias}" cannot be looked up in known_hosts (it must be one word of printable ASCII, not starting with - # @ | or !, with no comma), so ssh-mcp refuses every connection to ${who} rather than treat a possibly pinned host as unpinned. Fix the HostKeyAlias in ssh_config.`,
+    };
+  }
+
+  if (!list.some((f) => existsSync(f.path))) {
+    const where =
+      list.length > 0
+        ? ` (looked for ${list.map((f) => f.path).join(", ")})`
+        : " (ssh_config sets UserKnownHostsFile and GlobalKnownHostsFile to none)";
     return {
       status: "warning",
-      message: `~/.ssh/known_hosts does not exist, so no host is pinned: ${UNPINNED_BEHAVIOUR}.`,
+      message: `known_hosts does not exist${where}, so no host is pinned: ${UNPINNED_BEHAVIOUR}.`,
     };
+  }
+
+  // A file that could not be read pins nothing; say so beside whatever the answer is.
+  const problems: string[] = [];
+  const done = (r: DiagnosticResult): DiagnosticResult =>
+    problems.length > 0 ? { ...r, message: `${r.message} Could not read: ${problems.join("; ")}.` } : r;
+
+  const alias = sources.hostKeyAlias;
+  if (alias !== undefined) {
+    const who = sources.callerHost ?? host;
+    const [spelling] = knownHostsSpellings(host, port, alias);
+    if (spelling !== undefined && (await knownHostsFind(spelling, files, problems))) {
+      return done({ status: "ok", message: `Host "${alias}" (the HostKeyAlias for ${who}) found in known_hosts` });
+    }
+    return done({
+      status: "warning",
+      message: `${who}'s HostKeyAlias "${alias}" is not in known_hosts. OpenSSH and ssh-mcp look ${who} up under that name only, whatever the port, so an entry under its HostName does not count. ${UNPINNED_BEHAVIOUR}. To pin it: ${hostKeyAliasPinCommand(alias, host, port, sources.callerHost, undefined, files.user[0])}`,
+    });
   }
 
   // Only the entry for THIS port is a pass. On a non-22 port the bare (port-22) entry
   // is still looked up, because the connection verifier (buildHostVerifier, ssh.ts)
   // consults it -- but only to ACCEPT a matching key; it never rejects a different
   // one there, so a host pinned only bare is still unverified on this port. Reporting
-  // that as "found" showed PASS for a host a MITM on :port gets through.
+  // that as "found" showed PASS for a host a MITM on :port gets through. Across files
+  // the rule is the same: a `[name]:port` line in ANY file decides.
   for (const name of names) {
     const [portTarget] = knownHostsLookupTargets(name, port);
-    if (knownHostsHas(portTarget)) return { status: "ok", message: `Host ${quote(name)} found in known_hosts` };
+    if (await knownHostsFind(portTarget, files, problems)) {
+      return done({ status: "ok", message: `Host ${quote(name)} found in known_hosts` });
+    }
   }
   for (const name of names) {
     const [, bareTarget] = knownHostsLookupTargets(name, port);
-    if (bareTarget !== undefined && knownHostsHas(bareTarget)) {
-      return {
+    if (bareTarget !== undefined && (await knownHostsFind(bareTarget, files, problems))) {
+      return done({
         status: "warning",
         message: `Host ${quote(name)} is pinned in known_hosts only for port 22 (its bare "${bareTarget}" entry), not for port ${port}. That entry can accept but never reject a key on port ${port}, so a different key there is accepted unverified (or refused when SSH_MCP_STRICT_HOSTKEYS=1). To pin port ${port}: ${keyscanCommand(host, port)}`,
-      };
+      });
     }
   }
 
-  return {
+  return done({
     status: "warning",
     message: `Host ${quoted} is not in known_hosts. ${UNPINNED_BEHAVIOUR}. To pin it: ${keyscanCommand(host, port)}`,
-  };
+  });
 }
 
 // Why a probe outcome is a named union rather than a message string: two callers
@@ -1059,11 +1677,24 @@ export function withProbeConfigFile<T>(
       if (made) removeProbeDir(made);
     }
   }
+  let result: T;
   try {
-    return fn(path);
-  } finally {
+    result = fn(path);
+  } catch (e) {
     if (dir) removeProbeDir(dir);
+    throw e;
   }
+  // An async `fn` (the probes) is still using the file when it returns its promise, so
+  // the file goes when that settles -- removing it here would pull the -F config out from
+  // under the ssh it is about to start.
+  if (result instanceof Promise) {
+    const made = dir;
+    return result.finally(() => {
+      if (made) removeProbeDir(made);
+    }) as T;
+  }
+  if (dir) removeProbeDir(dir);
+  return result;
 }
 
 // Cleanup must never replace the probe's result (or the callback's own error): on
@@ -1085,8 +1716,8 @@ function removeProbeDir(dir: string): void {
  * e.g. `StrictHostKeyChecking accept-new` can pin the bastion's key. Said rather than
  * silently dropped. Spawns `ssh -G` only on that rare no-file path.
  */
-function unisolatedHopNote(host: string): string | undefined {
-  const cfg = configLookup(host);
+async function unisolatedHopNote(host: string): Promise<string | undefined> {
+  const cfg = await configLookup(host);
   if ("error" in cfg || !cfg.proxyJump) return undefined;
   return `Note: the ProxyJump hop (${cfg.proxyJump}) could not be isolated: no shell-safe temp path was available for the probe's -F config, so the hop ran under your own ssh_config and may have recorded its host key in known_hosts.`;
 }
@@ -1121,13 +1752,13 @@ function unisolatedHopNote(host: string): string | undefined {
 // host the client attempts pubkey auth with whatever answers on this port, so the
 // public keys of the identities it offers are observable to it. For real
 // connections, hostVerifier in resolveConfig (src/ssh.ts) applies known_hosts.
-export function probeSshConnection(
+export async function probeSshConnection(
   host: string,
   port?: number,
   configDirs: readonly string[] = probeConfigDirCandidates(),
-): SshProbeResult {
+): Promise<SshProbeResult> {
   const start = Date.now();
-  const { ok, stdout, note } = runIsolatedSsh(
+  const { ok, stdout, note } = await runIsolatedSsh(
     host,
     (strict, cfg) => probeSshArgs(host, port, PROBE_PIN_FILES, strict, cfg),
     configDirs,
@@ -1144,23 +1775,23 @@ export function probeSshConnection(
  * a known_hosts entry. `note` is the unisolated-hop caveat (unisolatedHopNote) when no
  * -F file could be made. Callers validate `host`.
  */
-export function runIsolatedSsh(
+export async function runIsolatedSsh(
   host: string,
   argsFor: (strict: boolean, configFile: string | undefined) => string[],
   configDirs: readonly string[] = probeConfigDirCandidates(),
-): { ok: boolean; stdout: string; note?: string } {
+): Promise<{ ok: boolean; stdout: string; note?: string }> {
   const strict = isStrictHostKeyMode();
   const text = probeConfigText(probeConfigIncludes(), PROBE_PIN_FILES, strict);
   let isolated = false;
-  const { ok, stdout } = withProbeConfigFile(
+  const { ok, stdout } = await withProbeConfigFile(
     text,
     (cfg) => {
       isolated = cfg !== undefined;
-      return runArgs("ssh", argsFor(strict, cfg));
+      return runArgsAsync("ssh", argsFor(strict, cfg));
     },
     configDirs,
   );
-  const note = isolated ? undefined : unisolatedHopNote(host);
+  const note = isolated ? undefined : await unisolatedHopNote(host);
   return { ok, stdout, ...(note ? { note } : {}) };
 }
 
@@ -1177,35 +1808,35 @@ export function withProbeNote<R extends { message: string }>(result: R, note: st
  * is the ssh_config-resolved host:port (resolveScanTarget) for the wording and the
  * known_hosts advice. Without one it is the host as given at the given port, else 22.
  */
-export function checkConnectivity(
+export async function checkConnectivity(
   host: string,
   explicitPort?: number,
   target: ScanTarget = { host, port: explicitPort ?? 22, fromConfig: false },
-): DiagnosticResult {
+): Promise<DiagnosticResult> {
   if (!isValidHostname(host)) {
     return { status: "error", message: `Invalid hostname: "${host}"` };
   }
 
-  return connectivityCheck(host, explicitPort, target).result;
+  return (await connectivityCheck(host, explicitPort, target)).result;
 }
 
 // checkConnectivity plus the probe output, which diagnose() needs to aim its
 // replace-key suggestions at the name the refusal is about.
-function connectivityCheck(
+async function connectivityCheck(
   host: string,
   explicitPort: number | undefined,
   target: ScanTarget,
-): { result: DiagnosticResult; output: string } {
-  const { outcome, output, note } = probeSshConnection(host, explicitPort);
-  return { result: withProbeNote(connectivityResult(host, target, outcome, output), note), output };
+): Promise<{ result: DiagnosticResult; output: string }> {
+  const { outcome, output, note } = await probeSshConnection(host, explicitPort);
+  return { result: withProbeNote(await connectivityResult(host, target, outcome, output), note), output };
 }
 
-function connectivityResult(
+async function connectivityResult(
   host: string,
   target: ScanTarget,
   outcome: SshProbeOutcome,
   output: string,
-): DiagnosticResult {
+): Promise<DiagnosticResult> {
   const port = target.port;
   switch (outcome) {
     case "ok":
@@ -1227,22 +1858,35 @@ function connectivityResult(
       };
     case "host-key-mismatch": {
       // A changed key on a ProxyJump hop or under a HostKeyAlias is about that name.
-      const other = otherHostKeyChangeNote(host, target.host, port, output);
+      const alias = target.hostKeyAlias;
+      const other = otherHostKeyChangeNote(host, target.host, port, output, process.platform, alias);
       if (other) return { status: "error", message: other };
+      // The target's own entry: under a HostKeyAlias that is the alias, which
+      // ssh-keyscan cannot resolve, so the fix scans the HostName and records the alias.
+      const fix =
+        alias !== undefined
+          ? replaceHostKeyAliasCommand(alias, target.host, port, host, undefined, target.knownHostsFiles?.user[0])
+          : replaceHostKeyCommand(target.host, port);
       return {
         status: "error",
-        message: `Host key verification failed for ${host}. The host key changed (instance recreated?). Fix: ${replaceHostKeyCommand(target.host, port)}`,
+        message: `Host key verification failed for ${host}. The host key changed (instance recreated?). Fix: ${fix}`,
       };
     }
     case "host-key-unknown": {
-      const other = otherHostRefusalNote(host, target.host, port, output);
+      const other = otherHostRefusalNote(host, target.host, port, output, target.hostKeyAlias);
       if (other) return { status: "error", message: other };
+      // Both notes are about the HostName / caller-alias spellings, which a HostKeyAlias
+      // replaces outright, so they cannot explain an aliased target's refusal.
+      const files = target.knownHostsFiles;
       const note =
-        portPinnedOnlyAt22Note(target.host, port, output) ?? aliasOnlyPinNote(host, target.host, port, output);
+        target.hostKeyAlias !== undefined
+          ? null
+          : ((await portPinnedOnlyAt22Note(target.host, port, output, files)) ??
+            (await aliasOnlyPinNote(host, target.host, port, output, files)));
       if (note) return { status: "error", message: `Host ${note}` };
       return {
         status: "error",
-        message: `Host ${host} (port ${port}) is not in known_hosts and SSH_MCP_STRICT_HOSTKEYS is on, so it is refused. To pin it: ${keyscanCommand(target.host, port)}`,
+        message: `Host ${host} (port ${port}) is not in known_hosts and SSH_MCP_STRICT_HOSTKEYS is on, so it is refused. To pin it: ${pinHostKeyCommand(target, host)}`,
       };
     }
     case "dns-failure":
@@ -1395,7 +2039,7 @@ export function checkSshConfig(host: string): DiagnosticResult {
  * applies ssh_config itself); the known_hosts checks and keyscan advice use the
  * resolveScanTarget host:port, returned as `target` for the report header.
  */
-export function diagnose(host: string, port?: number): DiagnosticReport {
+export async function diagnose(host: string, port?: number): Promise<DiagnosticReport> {
   const checks: Array<{ name: string } & DiagnosticResult> = [];
   const suggestions: string[] = [];
 
@@ -1407,7 +2051,7 @@ export function diagnose(host: string, port?: number): DiagnosticReport {
     };
   }
 
-  const agent = checkSshAgent();
+  const agent = await checkSshAgent();
   checks.push({ name: "SSH Agent", ...agent });
   if (agent.status === "error") suggestions.push(agentStartSuggestion());
   // A stale SSH_AUTH_SOCK beside a live Windows agent is a warning too, and loading
@@ -1423,19 +2067,31 @@ export function diagnose(host: string, port?: number): DiagnosticReport {
   const config = checkSshConfig(host);
   checks.push({ name: "SSH Config", ...config });
 
-  const target = resolveScanTarget(host, port);
-  // The alias too: ssh_exec's verifier consults both names (see checkKnownHosts).
-  const known = checkKnownHosts(target.host, target.port, [host]);
+  const target = await resolveScanTarget(host, port);
+  // The alias too: ssh_exec's verifier consults both names (see checkKnownHosts). And the
+  // same files and HostKeyAlias the verifier uses, so the two cannot disagree.
+  const known = await checkKnownHosts(target.host, target.port, [host], {
+    files: target.knownHostsFiles,
+    hostKeyAlias: target.hostKeyAlias,
+    callerHost: host,
+  });
   checks.push({ name: "Known Hosts", ...known });
-  if (known.status === "warning") suggestions.push(`Add host key: ${keyscanCommand(target.host, target.port)}`);
+  if (known.status === "warning") suggestions.push(`Add host key: ${pinHostKeyCommand(target, host)}`);
 
-  const { result: conn, output: connOutput } = connectivityCheck(host, port, target);
+  const { result: conn, output: connOutput } = await connectivityCheck(host, port, target);
   checks.push({ name: "Connectivity", ...conn });
   if (conn.status === "error" && conn.message.includes("Host key verification")) {
     // The stale entry is the one the refusal names: a ProxyJump hop's or a
     // HostKeyAlias's when it is not the target's own.
-    const stale = otherHostKeyChange(target.host, target.port, connOutput) ?? target;
-    if (process.platform === "win32") {
+    const other = otherHostKeyChange(target.host, target.port, connOutput, target.hostKeyAlias);
+    const stale = other ?? target;
+    if (other === undefined && target.hostKeyAlias !== undefined) {
+      // The target's own HostKeyAlias entry: never `ssh-keyscan -H <alias>`, which cannot
+      // resolve. One line on every platform; it already drops the stale entry first.
+      suggestions.push(
+        `Replace stale host key: ${replaceHostKeyAliasCommand(target.hostKeyAlias, target.host, target.port, host, undefined, target.knownHostsFiles?.user[0])}`,
+      );
+    } else if (process.platform === "win32") {
       // One line: the win32 remedy leads with ssh_known_hosts_fix, which removes the
       // stale key itself, so a separate `ssh-keygen -R` step ahead of it is redundant.
       suggestions.push(`Replace stale host key: ${replaceHostKeyCommand(stale.host, stale.port)}`);

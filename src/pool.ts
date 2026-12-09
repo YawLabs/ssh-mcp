@@ -10,6 +10,8 @@ import {
   type ResolvedConfig,
   resolveConfig,
   type SSHConfig,
+  sshConfigIsWarm,
+  warmSshConfig,
 } from "./ssh.js";
 
 // What one admission handed out. `reused` is true only for the fast path (an entry that was
@@ -270,11 +272,24 @@ function poolKeyFingerprint(cc: ConnectConfig, proxyJump: string | undefined, pr
 // privateKeyPath escaped as a raw readFileSync ENOENT with none of the
 // auto-diagnostics this server advertises. Routed through the same
 // `enhanceSshError` helper the connect path uses -- one shape, not two.
-function resolveOrDiagnose(config: SSHConfig): ResolvedConfig {
+//
+// The `ssh -G` lookups are warmed first (warmSshConfig), off the event loop, so the
+// synchronous resolveConfig() finds them memoized instead of spawning. A host already in
+// the memo (every acquire after its first) skips the warm-up and resolves SYNCHRONOUSLY,
+// so the steady-state acquire still resolves and admits in the caller's own turn, as it
+// always has. The result is a promise only when something had to be awaited.
+function resolveOrDiagnose(config: SSHConfig): ResolvedConfig | Promise<ResolvedConfig> {
+  if (!sshConfigIsWarm(config)) return warmSshConfig(config).then(() => resolveNowOrDiagnose(config));
+  return resolveNowOrDiagnose(config);
+}
+
+function resolveNowOrDiagnose(config: SSHConfig): ResolvedConfig | Promise<never> {
   try {
     return resolveConfig(config);
   } catch (err: unknown) {
-    throw enhanceSshError(err, config.host);
+    return enhanceSshError(err, config.host).then((enhanced) => {
+      throw enhanced;
+    });
   }
 }
 
@@ -325,6 +340,7 @@ interface Inflight {
 
 // How acquireEntry() turns a failed dial into what its caller throws. `dialResolved` is the
 // config the dial actually ran with (the first caller's, for a joined dial).
+// May be async: enhanceSshError awaits its diagnostics.
 type DialErrorMapper = (err: unknown, dialResolved: ResolvedConfig) => unknown;
 
 // No caller holds it. An unclaimed entry -- just registered, its dialer's ref not yet taken --
@@ -418,7 +434,10 @@ export class ConnectionPool {
     // re-run scrypt on every wake. acquireEntry already re-dials on one resolved (its dead-race
     // retry), and connectWithProxy resets the per-dial state on it (failedJumpHop).
     if (this.drained) throw new PoolDrainedError("ConnectionPool was drained");
-    const resolved = resolveOrDiagnose(config);
+    const pending = resolveOrDiagnose(config);
+    const resolved = pending instanceof Promise ? await pending : pending;
+    // Resolving may have awaited (the `ssh -G` warm-up), so a drain may have landed meanwhile.
+    if (this.drained) throw new PoolDrainedError("ConnectionPool was drained");
     const key = poolKey(resolved);
     const seq = this.nextWaiterSeq++;
     for (;;) {
@@ -440,12 +459,18 @@ export class ConnectionPool {
 
   // The fail-fast acquire: one admission check, one dial (or a join on an in-flight one).
   private async acquireNow(config: SSHConfig): Promise<Acquired> {
-    // Checked BEFORE resolving: resolveConfig can run a synchronous `ssh -G` spawn, and a
-    // fan-out's workers reach here once per queued host after drain() wakes them, all in one
-    // microtask chain -- paying a spawn per host there would stall the shutdown timer behind it.
+    // Checked BEFORE resolving: resolving can spawn `ssh -G`, and a fan-out's workers reach
+    // here once per queued host after drain() wakes them -- paying a spawn per host there
+    // would hold the shutdown behind them.
     // The in-loop check in acquireEntry still covers a drain that lands during the dial.
     if (this.drained) throw new PoolDrainedError("ConnectionPool was drained");
-    return this.admit(config, resolveOrDiagnose(config));
+    const pending = resolveOrDiagnose(config);
+    if (!(pending instanceof Promise)) return this.admit(config, pending);
+    const resolved = await pending;
+    // Resolving awaited (the `ssh -G` warm-up), so a drain may have landed meanwhile; the
+    // in-loop check in acquireEntry would catch it too, but only after a needless admission.
+    if (this.drained) throw new PoolDrainedError("ConnectionPool was drained");
+    return this.admit(config, resolved);
   }
 
   // One admission attempt for an already-resolved config. Everything up to the dial's
@@ -543,14 +568,14 @@ export class ConnectionPool {
         // joiner of this dial sees the same rejection object.
         if (isPoolFullError(err)) {
           const below = refusedKeys.get(err);
-          throw mapDialError(
+          throw await mapDialError(
             below
               ? poolFullFor(this.maxPoolSize, [...below, key])
               : new PoolFullError(this.maxPoolSize, undefined, err.slotsNeeded + 1),
             inflight.resolved,
           );
         }
-        throw mapDialError(err, inflight.resolved);
+        throw await mapDialError(err, inflight.resolved);
       }
 
       // NOTE: There is a narrow window between `connectWithProxy` resolving and
@@ -773,7 +798,7 @@ export class ConnectionPool {
         // Exactly one open attempted by this fn: the failing one. More means an earlier op
         // of this call already ran on the remote, so repeating fn is not provably safe.
         counter.opens === 1;
-      if (!retryable) throw this.diagnosePreChannel(err, config, first);
+      if (!retryable) throw await this.diagnosePreChannel(err, config, first);
       // Out of the map BEFORE the finally's release, so that release ends it (or leaves it
       // to the other holders) instead of parking it idle for the next caller to trip on.
       this.retire(first.client);
@@ -787,7 +812,7 @@ export class ConnectionPool {
       // caller's scope (an enclosing withConnection's counter), which is what that one needs.
       return await fn(second.client);
     } catch (err: unknown) {
-      throw this.diagnosePreChannel(err, config, second);
+      throw await this.diagnosePreChannel(err, config, second);
     } finally {
       this.release(second.client);
     }
@@ -796,7 +821,7 @@ export class ConnectionPool {
   // A connection that could not open a channel is an SSH failure, so it gets the same
   // diagnostics a failed dial does. Anything else from `fn` (a non-zero exit is not even an
   // error; a timeout, an SFTP status) is the operation's own result and passes through.
-  private diagnosePreChannel(err: unknown, config: SSHConfig, acquired: Acquired): unknown {
+  private async diagnosePreChannel(err: unknown, config: SSHConfig, acquired: Acquired): Promise<unknown> {
     if (preChannelFailureClient(err) !== acquired.client) return err;
     return enhanceSshError(err, config.host, acquired.resolved);
   }

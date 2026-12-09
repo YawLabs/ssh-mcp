@@ -53,8 +53,9 @@ vi.mock("node:os", async (importOriginal) => {
 });
 
 vi.mock("../diagnose.js", async (importOriginal) => {
+  const { withRunArgsAsync } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("../diagnose.js")>();
-  return {
+  return withRunArgsAsync({
     ...actual,
     runArgs: (cmd: string, args: string[]) => {
       stubs.runArgsCalls.push({ cmd, args });
@@ -67,7 +68,7 @@ vi.mock("../diagnose.js", async (importOriginal) => {
       // hostVerifier accepts and which these tests never invoke anyway.
       return { stdout: "", ok: false };
     },
-  };
+  });
 });
 
 // ---------------------------------------------------------------- fixtures
