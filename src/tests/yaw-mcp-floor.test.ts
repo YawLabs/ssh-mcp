@@ -45,7 +45,7 @@ describe("the Yaw MCP floor is consistent across this repo", () => {
 
 describe("check-yaw-mcp-floor catches drift", () => {
   it("passes a tree with the pinned range and a current claim", () => {
-    const root = fixture({ compliance: "^0.20.4", readme: "Tested with Yaw MCP 1.1.18 or newer.\n" });
+    const root = fixture({ compliance: "0.21.5", readme: "Tested with Yaw MCP 1.2.7 or newer.\n" });
     const r = runChecker(root);
     expect(r.code, r.out).toBe(0);
   });
@@ -57,16 +57,24 @@ describe("check-yaw-mcp-floor catches drift", () => {
     expect(r.out).toMatch(/DRIFT: package\.json pins @yawlabs\/mcp-compliance \^0\.19\.0/);
   });
 
+  // Yaw MCP 1.2.7 pins mcp-compliance EXACTLY, so a caret on the same version (or the
+  // old floor's ^0.20.4) still grades with a different line than yaw-mcp does.
+  it.each(["^0.21.5", "^0.20.4"])("flags %s against the exact 0.21.5 pin", (range) => {
+    const r = runChecker(fixture({ compliance: range }));
+    expect(r.code, r.out).toBe(1);
+    expect(r.out).toMatch(/DRIFT: package\.json pins @yawlabs\/mcp-compliance/);
+  });
+
   it("does not require the devDependency at all", () => {
-    const r = runChecker(fixture({ readme: "Tested with Yaw MCP 1.1.18 or newer.\n" }));
+    const r = runChecker(fixture({ readme: "Tested with Yaw MCP 1.2.7 or newer.\n" }));
     expect(r.code, r.out).toBe(0);
   });
 
   it("flags a README claim naming the previous floor, with file and line", () => {
-    const root = fixture({ compliance: "^0.20.4", readme: "# x\n\nTested with Yaw MCP 1.1.17 or newer.\n" });
+    const root = fixture({ compliance: "0.21.5", readme: "# x\n\nTested with Yaw MCP 1.1.18 or newer.\n" });
     const r = runChecker(root);
     expect(r.code, r.out).toBe(1);
-    expect(r.out).toMatch(/README\.md:3 +says 1\.1\.17/);
+    expect(r.out).toMatch(/README\.md:3 +says 1\.1\.18/);
   });
 
   it("flags a stale yaw-mcp claim in CLAUDE.md", () => {
