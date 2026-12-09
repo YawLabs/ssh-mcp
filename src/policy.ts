@@ -76,8 +76,9 @@
 // literal comma, including one inside a group, must be written `\,`, `[,]` or `\x2c`.
 // Under a WHITELIST a class or escaped `\{...\}` span whose comma might really be a delimiter is
 // refused (see splitPatternList). Under a BLACKLIST the same span is split and accepted: each half
-// is a deny of its own, so the split can only deny more -- except across a backreference, which is
-// refused -- while a refusal would block every command.
+// is a deny of its own, so the split can only deny more -- except where the split changes the
+// group a backreference names (its group lands in another entry), which is refused -- while a
+// refusal would block every command.
 // The brace tracking is a heuristic with known limits: only `\{`, `\}`, `[{]`, `[\{]`, `[}]` and
 // `[\}]` are recognized as literal braces -- `\x7b` / `\x7d`, `\u{7b}` and mixed classes such as
 // `[{a]` are not -- so for those the general rule is the only guard: write a literal comma as `\,`.
@@ -121,6 +122,10 @@ const LEADING_ASSIGNMENT = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=|(?:
 // the pattern and its `}` is never read as closing an escaped `\{`. `{,n}` is not one in JS (it
 // matches literally), so that comma stays a delimiter, as it always has been.
 const COUNTED_QUANTIFIER = /\{\d+(?:,\d*)?\}/y;
+
+/** A group or `\k<>` name backreferenceCrossesSplit can match by exact text: a plain ASCII
+ *  identifier. An escaped or non-ASCII name is one JS accepts but exact text cannot resolve. */
+const PLAIN_GROUP_NAME = /^[A-Za-z_$][\w$]*$/;
 
 // A delimiter comma followed (after the whitespace parsePatterns trims) by `^`. Read as one
 // literal-comma pattern, `,^` matches nothing -- the literal comma is consumed, then `^` asserts
@@ -222,13 +227,19 @@ function hasLooseQuantifier(src: string): boolean {
  * it is a top-level `\}` (not `}`, `[}]` or `[\}]`). Null when nothing closes it or when no
  * alternation reaches it first: a closer is returned only when an unnested `|` (not inside a
  * group opened at or after `from`) lies before it, i.e. when the one-entry reading has a branch
- * that skips the dead `,^` / `$,`. Mirrors splitPatternList's brace rules: escapes are consumed
+ * that skips the dead `,^` / `$,` -- or, with `anyCloser`, whether or not one does (the extent of
+ * the one-entry reading the backreference check needs). Mirrors splitPatternList's brace rules: escapes are consumed
  * whole (so `\\}` is an escaped backslash then a BARE `}`), classes skipped, a counted quantifier
  * never closes, and a bare `}` after a literal bare `{` closes that `{` instead.
  */
-function alternationBeforeBraceClose(raw: string, from: number): { end: number; escaped: boolean } | null {
+function alternationBeforeBraceClose(
+  raw: string,
+  from: number,
+  anyCloser = false,
+): { end: number; escaped: boolean } | null {
   let depth = 0;
-  let sawAlternation = false;
+  // `anyCloser` returns the closer whether or not an alternation reaches it first.
+  let sawAlternation = anyCloser;
   let bareBraceOpen = false;
   let inClass = false;
   let classStart = 0;
@@ -269,22 +280,95 @@ function alternationBeforeBraceClose(raw: string, from: number): { end: number; 
 }
 
 /**
- * True when `src` holds a backreference outside a character class: `\1`-`\9` (and longer numbers
- * that start with one) or `\k<name>`. Inside a class `\1` is an octal escape and `\k` a literal
- * `k`, so classes are skipped. Escapes are consumed whole, so `\\1` is a backslash then `1`.
+ * True when splitting raw[from, to) at `cuts` (the delimiter commas inside it) changes what a
+ * backreference outside a character class refers to: a `\N` (the whole digit run) or `\k<name>`
+ * whose target group, resolved in the one-entry reading of the region, is not the group it
+ * resolves to in its own piece. That covers a reference whose group lands in another piece, a
+ * forward reference the split turns into an octal escape, and a renumbering (`\1` in a later piece
+ * naming that piece's first group, not the region's). A reference that resolves to no group on
+ * both readings (`\5` with no fifth group: an octal escape either way) is unchanged. Inside a class
+ * `\1` is an octal escape and `\k` a literal `k`, so classes are skipped; escapes are consumed whole,
+ * so `\\1` is a backslash then `1`.
+ *
+ * Groups are `(` not followed by `?`, plus EVERY `(?<` not followed by `=` / `!` (a lookbehind):
+ * JS also accepts a group name spelled with an escape (backslash-u0061 is `a`) or holding non-ASCII
+ * text, and missing one shifts every `\N` after it. `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!` and the
+ * ES2025 modifiers groups (`(?i:`, `(?-i:`) capture nothing. Blacklist fail-open is the dangerous
+ * direction, so anything this scan cannot resolve for certain flags the region (when it holds any
+ * `\N` or `\k`): a group or `\k<>` name that is not a plain ASCII identifier (an escape or a
+ * non-ASCII char, which exact-text matching cannot resolve), any other `(?` form, a `\k` with no
+ * `<name>` or a `\k<>` naming no group while the region has named groups (with none, both are
+ * literal text on either reading), or a name used by two groups (ES2025 duplicate named groups).
  */
-function hasBackreference(src: string): boolean {
+function backreferenceCrossesSplit(raw: string, from: number, to: number, cuts: number[]): boolean {
+  const groups: { pos: number; name: string | null }[] = [];
+  const refs: { pos: number; num: number | null; name: string | null }[] = [];
+  /** Something the scan cannot resolve for certain; flags the region if it holds any reference. */
+  let uncertain = false;
   let inClass = false;
-  for (let i = 0; i < src.length; i++) {
-    const c = src[i];
+  for (let i = from; i < to; i++) {
+    const c = raw[i];
     if (c === "\\") {
-      const next = src[i + 1] ?? "";
-      if (!inClass && (/[1-9]/.test(next) || (next === "k" && src[i + 2] === "<"))) return true;
+      if (!inClass) {
+        const rest = raw.slice(i + 1, to);
+        const digits = /^[1-9]\d*/.exec(rest);
+        if (digits) refs.push({ pos: i, num: Number(digits[0]), name: null });
+        else if (rest[0] === "k") {
+          const named = /^k<([^>]*)>/.exec(rest);
+          const name = named ? (named[1] as string) : null;
+          // A nameless `\k` is a literal `k` while the region has no named group (it names nothing on
+          // either reading) and a syntax error once it has one: the names check below flags that.
+          if (name !== null && !PLAIN_GROUP_NAME.test(name)) uncertain = true;
+          refs.push({ pos: i, num: null, name });
+        }
+      }
       i++;
     } else if (inClass) inClass = c !== "]";
     else if (c === "[") inClass = true;
+    else if (c === "(") {
+      if (raw[i + 1] !== "?") groups.push({ pos: i, name: null });
+      else {
+        const rest = raw.slice(i + 2, to);
+        if (/^(?:[:=!]|<[=!])/.test(rest)) continue;
+        if (/^[A-Za-z]*(?:-[A-Za-z]*)?:/.test(rest)) continue;
+        const named = rest[0] === "<" ? /^<([^>]*)>/.exec(rest) : null;
+        if (!named) {
+          uncertain = true;
+          continue;
+        }
+        const name = named[1] as string;
+        if (!PLAIN_GROUP_NAME.test(name)) uncertain = true;
+        groups.push({ pos: i, name });
+        // Skip the name: its text is not pattern syntax (`[` in it would open no class).
+        i += 1 + named[0].length;
+      }
+    }
   }
-  return false;
+  if (refs.length === 0) return false;
+  const names = groups.flatMap((g) => (g.name === null ? [] : [g.name]));
+  if (new Set(names).size !== names.length) uncertain = true;
+  if (names.length > 0 && refs.some((r) => r.num === null && (r.name === null || !names.includes(r.name)))) {
+    uncertain = true;
+  }
+  if (uncertain) return true;
+  const pieceOf = (pos: number) => cuts.filter((p) => p < pos).length;
+  /** The position of the group `ref` names among `pool`, or -1 when it names none (octal/literal). */
+  const target = (ref: (typeof refs)[number], pool: typeof groups): number => {
+    if (ref.num !== null) return ref.num <= pool.length ? (pool[ref.num - 1] as (typeof groups)[number]).pos : -1;
+    // A nameless `\k` reaches here only with no named group in the region: a literal `k`.
+    if (ref.name === null) return -1;
+    return pool.find((g) => g.name === ref.name)?.pos ?? -1;
+  };
+  return refs.some((ref) => {
+    const piece = pieceOf(ref.pos);
+    return (
+      target(ref, groups) !==
+      target(
+        ref,
+        groups.filter((g) => pieceOf(g.pos) === piece),
+      )
+    );
+  });
 }
 
 /**
@@ -356,11 +440,15 @@ interface BraceSpan {
  * at least what the one-entry reading would -- except across a backreference, which is refused --
  * and refusing the list would fail closed for EVERY command. The exception: a split renumbers
  * capture groups and turns a forward `\2` into an octal escape, so `\{\2(a),(b)\1\}` (one pattern
- * denying `{a,ba}`) splits into two halves that both miss it. A span whose one-entry reading
- * holds a backreference outside a class (`\1`-`\9`, `\k<name>`) is returned in
- * `backreferenceBraces`, which the caller refuses under a blacklist; a backreference in a list
- * with no brace span (`(a)\1,^rm `) is untouched, as it was at 83d42bb. `[{],[}]` and `\{,\}` (deny any command containing a brace) are the reason: both worked
- * before the brace tracking existed and must keep working. `ambiguousClasses` is different -- a
+ * denying `{a,ba}`) splits into two halves that both miss it. A span whose split changes the
+ * group a backreference outside a class (`\N`, `\k<name>`) names -- its group lands in another
+ * piece, a forward reference becomes an octal escape, or a later piece renumbers it -- is returned
+ * in `backreferenceBraces`, which the caller refuses under a blacklist (backreferenceCrossesSplit).
+ * A reference that keeps naming its own group in its own piece does not: `(x)\1\{1,2\}` splits
+ * into `(x)\1\{1` and `2\}` and is accepted like `^echo \{1,2\}$`, as is `a\{1,(b)\1\}`. A
+ * backreference in a list with no brace span (`(a)\1,^rm `) is untouched, as it was at 83d42bb.
+ * `[{],[}]` and `\{,\}` (deny any command containing a brace) are the reason blacklist spans are
+ * split at all: both worked before the brace tracking existed and must keep working. `ambiguousClasses` is different -- a
  * swallowed delimiter there DROPS deny entries -- so it is refused under both lists.
  *
  * A comma followed by `^` (ANCHORED_ENTRY_AFTER_COMMA), or right after an unescaped `$`, never
@@ -373,7 +461,14 @@ interface BraceSpan {
  * `|` sits anywhere in the open-brace span -- between the `\{` and such a comma, or between the
  * comma and the `\}` / `}` that would close the brace -- the span is returned in
  * `alternationBraces`, which the caller refuses under a whitelist only: under a blacklist the
- * split reading denies at least as much.
+ * split reading denies at least as much -- except across a backreference. A `|` AFTER the closer
+ * makes the one-entry reading live too, and a backreference there can make it match every
+ * command: in `(a)\{$,^b\}|\1` the `\1` branch names a group that did not participate, so it
+ * matches the empty string, while split (`^b\}|\1`) it names no group at all. So EVERY brace an
+ * anchored comma cuts, with or without an alternation, is also recorded in `cutBraces` (the
+ * opener to the closer that would end it, or just past the comma when none does) for the
+ * backreference check alone, and the caller refuses it under a blacklist when the split changes
+ * what a reference names.
  *
  * An escaped brace that never closes is returned in `unclosedBraces` when a delimiter followed
  * it: `^echo \{1,2$` splits into `^echo \{1` plus a live `2$`. The caller refuses that under a
@@ -399,6 +494,9 @@ function splitPatternList(raw: string): {
   const ambiguousBraces: BraceSpan[] = [];
   const unclosedBraces: BraceSpan[] = [];
   const alternationBraces: BraceSpan[] = [];
+  /** Open braces an anchored comma (`,^` / `$,`) cut; never refused themselves, only checked
+   *  for a backreference the cut would change. */
+  const cutBraces: BraceSpan[] = [];
   /** Index of the last `$` read as an end anchor (unescaped, outside a class), or -1. */
   let lastAnchorDollar = -1;
   /** Index of the open escaped `\{` (or `[{]` / `[\{]` class) outside a class, or -1; the index
@@ -490,6 +588,12 @@ function splitPatternList(raw: string): {
       ANCHORED_ENTRY_AFTER_COMMA.lastIndex = i;
       if (ANCHORED_ENTRY_AFTER_COMMA.test(raw) || lastAnchorDollar === i - 1) {
         if (braceStart >= 0) {
+          // The split cuts the open brace here, so the one-entry reading -- this comma literal, up to
+          // the closer that would end the brace, or just past the comma when none does -- is a span
+          // the backreference check must see: `(a)\{$,^b\}|\1` read whole denies every command
+          // (`\1` names a group that did not participate), while split its `\1` names no group.
+          const anyCloser = alternationBeforeBraceClose(raw, i + 1, true);
+          cutBraces.push(braceSpan(anyCloser?.end ?? i + 1, anyCloser?.escaped ?? false));
           const closer = alternationBeforeBraceClose(raw, i + 1);
           if (closer) alternationBraces.push(braceSpan(closer.end, closer.escaped));
           // A `|` BEFORE the comma, inside the open brace, is just as live, and needs no closer:
@@ -514,17 +618,43 @@ function splitPatternList(raw: string): {
   // A split renumbers capture groups and turns a forward reference into an octal escape, so a
   // backreference ANYWHERE in the one-entry reading of a brace span -- from the delimiter before
   // the opener to the one after its end, not only between the braces (`\2x\{(c),\}(b)\1`) -- can
-  // make the split deny less than that reading. Flagged; the caller refuses it under a blacklist.
+  // make the split deny less than that reading. Flagged when the split changes the group it names
+  // (backreferenceCrossesSplit); a reference that stays with its own group in its own piece, such
+  // as `(x)\1\{1,2\}`, is not. The caller refuses a flagged span under a blacklist.
+  //
+  // Spans whose regions overlap are CHAINED by a comma inside a span -- in `(a)\{1,2\}x\{3,4\}|\1`
+  // the second span's region starts after the first span's comma, so checked alone it never sees
+  // `(a)` and resolves `\1` to no group on both readings. Overlapping regions are therefore merged
+  // into one (a connected component) and checked once, over all of its cuts. A plain delimiter
+  // between two spans (`(a)\1\{1,2\},(b)\1\{3,4\}`) ends one region at that comma and starts the next
+  // just past it, so those do not overlap and stay separate.
   const backreferenceBraces: BraceSpan[] = [];
-  const seen = new Set<string>();
-  for (const span of [...ambiguousBraces, ...unclosedBraces, ...alternationBraces]) {
-    const key = `${span.start}:${span.end}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const before = topLevelCommas.filter((p) => p < span.start);
-    const entryStart = before.length > 0 ? (before[before.length - 1] as number) + 1 : 0;
-    const entryEnd = topLevelCommas.find((p) => p >= span.end) ?? raw.length;
-    if (hasBackreference(raw.slice(entryStart, entryEnd))) backreferenceBraces.push(span);
+  const regions = [...ambiguousBraces, ...unclosedBraces, ...alternationBraces, ...cutBraces]
+    .map((span) => {
+      const before = topLevelCommas.filter((p) => p < span.start);
+      const from = before.length > 0 ? (before[before.length - 1] as number) + 1 : 0;
+      const to = topLevelCommas.find((p) => p >= span.end) ?? raw.length;
+      return { from, to, spans: [span] };
+    })
+    .sort((a, b) => a.from - b.from);
+  const merged: typeof regions = [];
+  for (const region of regions) {
+    const last = merged[merged.length - 1];
+    if (last && region.from < last.to) {
+      last.to = Math.max(last.to, region.to);
+      last.spans.push(...region.spans);
+    } else merged.push({ ...region, spans: [...region.spans] });
+  }
+  for (const { from, to, spans } of merged) {
+    const cuts = topLevelCommas.filter((p) => p >= from && p < to);
+    if (!backreferenceCrossesSplit(raw, from, to, cuts)) continue;
+    // Spans sharing an opener differ only in how far they reach; report each opener once.
+    const reported = new Set<number>();
+    for (const span of spans) {
+      if (reported.has(span.start)) continue;
+      reported.add(span.start);
+      backreferenceBraces.push(span);
+    }
   }
   for (const span of classSpans) {
     // A class with no unescaped comma in it cannot have swallowed a delimiter.
@@ -616,7 +746,10 @@ function parsePatterns(raw: string | undefined, envVarName: string): RegExp[] {
     }
   } else {
     // Blacklist: a split renumbers capture groups, so `\{\2(a),(b)\1\}` -- one pattern denying
-    // `{a,ba}` -- splits into two halves that both miss it. (A whitelist refuses every such span.)
+    // `{a,ba}` -- splits into two halves that both miss it. Only a split that changes the group a
+    // reference names is refused: `(x)\1\{1,2\}` keeps `\1` with its group and is accepted. (A
+    // whitelist refuses every ambiguous span, backreference or not; a span an anchored comma cut
+    // is refused only here.)
     for (const braces of backreferenceBraces) {
       malformed.push(
         `"${braces.text}" (${braceKind(braces)} braces with a backreference: the comma here is split as a` +
