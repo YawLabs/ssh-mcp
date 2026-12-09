@@ -38,13 +38,20 @@ const stubs = vi.hoisted(() => ({
   home: "",
   /** `ssh -G <host>` script. null => the probe fails, as if ssh were not installed. */
   sshConfigLines: null as string[] | null,
+  /** With sshConfigLines null: what the failed `ssh -G` reports. Default: the no-ssh shape. */
+  sshConfigFailure: null as { stdout: string; exitCode?: number } | null,
   // --- fake ssh2 Client (see the vi.mock below) ---
   /** Every FakeClient that has been dialed, in dial order. */
   clients: [] as any[],
   /** Non-null => forwardOut hands this error back instead of a stream. */
   forwardOutError: null as Error | null,
   /** How the TARGET dial (the one carrying `sock`) behaves once connected. */
-  targetOutcome: { kind: "ready" } as { kind: "ready" } | { kind: "error"; err: Error } | { kind: "throw"; err: Error },
+  targetOutcome: { kind: "ready" } as
+    | { kind: "ready" }
+    | { kind: "error"; err: Error }
+    | { kind: "throw"; err: Error }
+    // Emits each error in turn, then (unless `thenClose` is false) close -- WITHOUT end().
+    | { kind: "errors"; errs: Error[]; thenClose?: boolean },
   /** Every forwarded channel forwardOut handed back, each counting its own close() calls. */
   streams: [] as any[],
   /** When true, a SECOND end() on a client throws -- proving endJump's try/catch. */
@@ -57,6 +64,14 @@ const stubs = vi.hoisted(() => ({
   knownHosts: {} as Record<string, string>,
   /** Every runArgs call, so a test can count subprocess spawns (the memo tests). */
   runArgsCalls: [] as { cmd: string; args: string[] }[],
+  /**
+   * Scripted results for the diagnostic CHECKS formatDiagnostics runs (G11). They live in
+   * diagnose.ts and call its own runArgs, which the runArgs stub above cannot reach, so
+   * they are replaced whole. null => the real check.
+   */
+  diag: null as null | Record<"agent" | "keys" | "config" | "knownHosts", { status: string; message: string }>,
+  /** Every host the scripted known_hosts check was asked about. */
+  knownHostsChecked: [] as string[],
 }));
 
 // A fake ssh2 Client. ssh2's runtime `Client` is imported by ssh.ts alone, so faking
@@ -83,6 +98,11 @@ vi.mock("ssh2", async () => {
         if (this.role === "jump") return void this.emit("ready");
         const outcome = stubs.targetOutcome;
         if (outcome.kind === "error") return void this.emit("error", outcome.err);
+        if (outcome.kind === "errors") {
+          for (const err of outcome.errs) this.emit("error", err);
+          if (outcome.thenClose !== false) this.emit("close");
+          return;
+        }
         this.emit("ready");
       });
       return this;
@@ -128,11 +148,19 @@ vi.mock("../diagnose.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../diagnose.js")>();
   return withRunArgsAsync({
     ...actual,
+    checkSshAgent: async () => (stubs.diag ? { ...stubs.diag.agent } : actual.checkSshAgent()),
+    checkSshKeys: () => (stubs.diag ? { ...stubs.diag.keys } : actual.checkSshKeys()),
+    checkSshConfig: (host: string) => (stubs.diag ? { ...stubs.diag.config } : actual.checkSshConfig(host)),
+    checkKnownHosts: async (...args: Parameters<typeof actual.checkKnownHosts>) => {
+      if (!stubs.diag) return actual.checkKnownHosts(...args);
+      stubs.knownHostsChecked.push(args[0]);
+      return { ...stubs.diag.knownHosts, message: `${stubs.diag.knownHosts.message} ${args[0]}` };
+    },
     runArgs: (cmd: string, args: string[]) => {
       stubs.runArgsCalls.push({ cmd, args });
       if (cmd === "ssh" && args[0] === "-G") {
         return stubs.sshConfigLines === null
-          ? { stdout: "", ok: false }
+          ? { ...(stubs.sshConfigFailure ?? { stdout: "" }), ok: false }
           : { stdout: stubs.sshConfigLines.join("\n"), ok: true };
       }
       if (cmd === "ssh-keygen" && args[0] === "-F") {
@@ -146,6 +174,7 @@ vi.mock("../diagnose.js", async (importOriginal) => {
 
 const {
   clearKnownHostTypeCache,
+  CLOSED_BEFORE_HANDSHAKE_MESSAGE,
   clearSshConfigCache,
   connectWithProxy,
   DEFAULT_SFTP_TIMEOUT_MS,
@@ -197,6 +226,7 @@ function setEnvironment(opts: { platform: NodeJS.Platform; authSock?: string }) 
 
 beforeEach(() => {
   stubs.sshConfigLines = null;
+  stubs.sshConfigFailure = null;
   stubs.clients.length = 0;
   stubs.streams.length = 0;
   stubs.forwardOutError = null;
@@ -398,10 +428,26 @@ describe("readFile size guard", () => {
     // readFile then read until EOF -- never, for /dev/zero -- with no bound at all.
     const endless = Buffer.alloc(50_000, 0);
     const { client, probe } = fakeSftpClient({ stat: () => ({ size: 0 }), readFile: () => endless, chunk: 4096 });
+    // A sub-MB cap is stated in KB: `mb(10_000, 0)` used to call it "the 0 MB limit".
     await expect(readFile(client, "/dev/zero", 10_000)).rejects.toThrow(
-      /exceeds the 0 MB limit: more than 10000 bytes were read although it reported a size of 0 bytes/,
+      /exceeds the 9\.8 KB limit: more than 10000 bytes were read although it reported a size of 0 bytes/,
     );
     expect(probe.ended).toBe(1);
+  });
+
+  it("states a cap in the unit that keeps it readable", async () => {
+    const sized = (size: number) => fakeSftpClient({ stat: () => ({ size }) }).client;
+    await expect(readFile(sized(5000), "/f", 4096)).rejects.toThrow(/exceeds 4 KB limit/);
+    await expect(readFile(sized(5000), "/f", 1000)).rejects.toThrow(/exceeds 1000 bytes limit/);
+    await expect(readFile(sized(3 * MB), "/f", 1.5 * MB)).rejects.toThrow(/exceeds 1\.5 MB limit/);
+    await expect(readFileRange(sized(10), "/f", 0, 2048, 1024)).rejects.toThrow(/exceeds the 1 KB limit for one read/);
+  });
+
+  it("switches unit after rounding, and says '1 byte' in the singular", async () => {
+    const sized = (size: number) => fakeSftpClient({ stat: () => ({ size }) }).client;
+    // 1048566 bytes is 1023.99 KB, which rounds to "1024 KB" -- that is 1 MB.
+    await expect(readFile(sized(2 * MB), "/f", MB - 10)).rejects.toThrow(/exceeds 1 MB limit/);
+    await expect(readFile(sized(5), "/f", 1)).rejects.toThrow(/File is 5 bytes, exceeds 1 byte limit/);
   });
 
   it("still reads a size-0 file that is genuinely small (a /proc file)", async () => {
@@ -634,12 +680,12 @@ describe("connectWithProxy jump-client teardown", () => {
     expect(jumpClient().ends).toBe(1);
   });
 
-  it("survives an error followed by a close without a second end() escaping", async () => {
-    // ssh2 emits close after error, so BOTH handlers fire and endJump runs twice.
-    // The try/catch is what keeps that second call from escaping as a throw out of
-    // an EventEmitter handler. The close is emitted from the test rather than from
-    // the fake's own timer so the throw, if the guard is gone, lands synchronously
-    // in the assertion below instead of drifting off as an unhandled error.
+  it("survives an error followed by a close: the jump client is ended exactly once", async () => {
+    // ssh2 emits close after error, so BOTH paths reach endJump. It ends the private
+    // hop once (as it releases a pooled one once); a second end() -- which this fake
+    // makes throw -- must neither run nor escape out of an EventEmitter handler. The
+    // close is emitted from the test rather than from the fake's own timer so a throw,
+    // if the guard is gone, lands synchronously in the assertion below.
     stubs.endThrowsOnSecondCall = true;
     stubs.targetOutcome = { kind: "error", err: new Error("Connection reset") };
 
@@ -647,7 +693,39 @@ describe("connectWithProxy jump-client teardown", () => {
     expect(jumpClient().ends).toBe(1);
 
     expect(() => targetClient().emit("close")).not.toThrow();
-    expect(jumpClient().ends).toBe(2);
+    expect(jumpClient().ends).toBe(1);
+  });
+
+  it("ends the TARGET client on a terminal non-auth error while its socket is still open", async () => {
+    // "Every failed dial ends its client": an error ssh2 does not follow with close
+    // (here a protocol error, and the fake never closes) would otherwise leave it open.
+    const err = Object.assign(new Error("Bad packet length"), { level: "protocol" });
+    stubs.targetOutcome = { kind: "errors", errs: [err], thenClose: false };
+
+    await expect(connectWithProxy(targetThrough("bastion.test"))).rejects.toThrow(/Bad packet length/);
+    expect(targetClient().ends).toBe(1);
+    expect(jumpClient().ends).toBe(1);
+  });
+
+  it("a bare close after a recoverable agent error is a network failure, not that agent error", async () => {
+    // A socket dropped mid-auth: ssh2 emits close with no terminal error. Reporting the
+    // earlier agent error made classifySshFailure diagnose a network drop as auth.
+    const agentErr = Object.assign(new Error("agent refused operation"), { level: "agent" });
+    stubs.targetOutcome = { kind: "errors", errs: [agentErr] };
+
+    const rejection = await connectWithProxy(targetThrough("bastion.test")).catch((e) => e);
+    expect(rejection.message).toBe(CLOSED_BEFORE_HANDSHAKE_MESSAGE);
+    expect(rejection.level).toBe("client-socket");
+  });
+
+  it("ssh2's terminal auth failure after a recoverable agent error still reports the agent error", async () => {
+    const agentErr = Object.assign(new Error("Failed to connect to agent"), { level: "agent" });
+    const allFailed = Object.assign(new Error("All configured authentication methods failed"), {
+      level: "client-authentication",
+    });
+    stubs.targetOutcome = { kind: "errors", errs: [agentErr, allFailed] };
+
+    await expect(connectWithProxy(targetThrough("bastion.test"))).rejects.toBe(agentErr);
   });
 
   it("dials the target through the jump and leaves both up on the happy path", async () => {
@@ -721,14 +799,27 @@ describe("statFile symlink handling -- lstat for TYPE, stat for METADATA", () =>
   it("reports a DANGLING symlink instead of failing the call", async () => {
     // stat rejects ENOENT because the target is gone; lstat still describes the link.
     // Before this, ssh_stat on a dangling link just errored.
+    // Real ssh2 tags it with the SFTP status: code 2, NO_SUCH_FILE.
     const { client, probe } = fakeSftpClient({
       lstat: linkStats,
-      stat: () => new Error("No such file or directory"),
+      stat: () => Object.assign(new Error("No such file"), { code: 2 }),
     });
     const result = await statFile(client, "/broken");
     expect(result.isSymbolicLink).toBe(true);
     expect(result.size).toBe(11); // falls back to the link's own stats
+    expect(result.targetResolved).toBe(false);
     expect(probe.ended).toBe(1); // and the session is still closed
+  });
+
+  it("rethrows a status-less error on the target rather than calling the link dangling", async () => {
+    // Only NO_SUCH_FILE proves the target is missing. An error with no SFTP status
+    // (ssh2 internals, a future message) never checked the target at all.
+    const { client, probe } = fakeSftpClient({
+      lstat: linkStats,
+      stat: () => new Error("Unexpected SFTP response"),
+    });
+    await expect(statFile(client, "/broken")).rejects.toThrow("Unexpected SFTP response");
+    expect(probe.ended).toBe(1);
   });
 
   it("does not pay a second round-trip for a non-symlink", async () => {
@@ -1001,6 +1092,133 @@ describe("G8 -- the host verifier checks BOTH the alias and the resolved hostnam
       .map((c) => c.args[1]);
     expect(new Set(targets).size).toBe(targets.length);
   });
+
+  // OpenSSH looks a host up under its HostName only (CheckHostIP adds the IP address,
+  // not the alias). The alias entry is kept as a fallback -- ssh_known_hosts_fix used to
+  // record under it -- but it must not outvote the HostName's own entry: a leftover
+  // `prod` line from when prod pointed elsewhere used to accept that old key at 10.0.0.9.
+  const OLD = Buffer.from("AAAAC3NzaC1lZDI1NTE5AAAAIOLDOLDOLDkeybytes", "base64");
+  const lineFor = (name: string, key: Buffer) => `${name} ssh-ed25519 ${key.toString("base64")}`;
+
+  it("lets the HostName's entry decide when it has one: an alias entry cannot accept a different key", async () => {
+    stubs.sshConfigLines = ["hostname 10.0.0.9", "user deploy", "port 22"];
+    stubs.knownHosts = { "10.0.0.9": lineFor("10.0.0.9", KEY), prod: lineFor("prod", OLD) };
+    const resolved = resolveConfig({ host: "prod" });
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
+
+    expect(await verify(OLD)).toBe(false);
+    expect(resolved.hostKeyRejection?.current?.reason).toBe("key-mismatch");
+    expect(resolved.hostKeyRejection?.current?.message).toContain('ssh-keygen -R "10.0.0.9"');
+    expect(await verify(KEY)).toBe(true);
+  });
+
+  it("the alias entry still decides when the HostName has none, and can reject there", async () => {
+    stubs.sshConfigLines = ["hostname 10.0.0.9", "user deploy", "port 22"];
+    stubs.knownHosts = { prod: lineFor("prod", OLD) };
+    const verify = asyncVerifier(resolveConfig({ host: "prod" }).connectConfig.hostVerifier);
+
+    expect(await verify(OLD)).toBe(true);
+    expect(await verify(KEY)).toBe(false);
+  });
+
+  it("on a non-22 port, the HostName's [host]:port entry outranks the alias's", async () => {
+    stubs.sshConfigLines = ["hostname 10.0.0.9", "user deploy", "port 2222"];
+    stubs.knownHosts = {
+      "[10.0.0.9]:2222": lineFor("[10.0.0.9]:2222", KEY),
+      "[prod]:2222": lineFor("[prod]:2222", OLD),
+    };
+    const verify = asyncVerifier(resolveConfig({ host: "prod" }).connectConfig.hostVerifier);
+
+    expect(await verify(OLD)).toBe(false);
+    expect(await verify(KEY)).toBe(true);
+  });
+});
+
+describe("an `ssh -G` that RAN and failed fails the host-key check closed", () => {
+  // `ssh -G` names the UserKnownHostsFile, HostKeyAlias and ProxyJump the verifier must
+  // use. When ssh is not installed there is no ssh_config to honour, and the old fallback
+  // (OpenSSH's default files, the caller's name) is right. But when ssh RAN and failed --
+  // a bad option (exit 255), the 10 s timeout on a slow `Match exec` -- the host's config
+  // exists and was not read: a host pinned only in a custom UserKnownHostsFile or under a
+  // HostKeyAlias looked UNKNOWN, which is trust-always outside strict mode.
+  const KEY = Buffer.from("AAAAC3NzaC1lZDI1NTE5AAAAIGrealkeybytes", "base64");
+
+  beforeEach(() => {
+    stubs.knownHosts = {};
+    clearKnownHostTypeCache();
+    clearSshConfigCache();
+  });
+
+  it("refuses an unknown host key when ssh -G exited non-zero, naming why", async () => {
+    stubs.sshConfigFailure = {
+      stdout: "/home/u/.ssh/config line 3: Bad configuration option: usekeychain",
+      exitCode: 255,
+    };
+    const resolved = resolveConfig({ host: "10.0.0.5", password: "x" });
+    expect(await asyncVerifier(resolved.connectConfig.hostVerifier)(KEY)).toBe(false);
+    expect(resolved.hostKeyRejection?.current?.reason).toBe("ssh-config-unreadable");
+    expect(resolved.hostKeyRejection?.current?.message).toContain("Bad configuration option: usekeychain");
+    expect(resolved.hostKeyRejection?.current?.message).toContain("ssh -G 10.0.0.5");
+  });
+
+  it("refuses it when ssh -G timed out, and keeps refusing while the failure is memoized", async () => {
+    stubs.sshConfigFailure = { stdout: "ssh timed out after 10s and was killed" };
+    const first = resolveConfig({ host: "10.0.0.5" });
+    expect(await asyncVerifier(first.connectConfig.hostVerifier)(KEY)).toBe(false);
+    const again = resolveConfig({ host: "10.0.0.5" });
+    expect(await asyncVerifier(again.connectConfig.hostVerifier)(KEY)).toBe(false);
+    expect(again.hostKeyRejection?.current?.reason).toBe("ssh-config-unreadable");
+  });
+
+  it("still accepts a key the default known_hosts pins, and still rejects a mismatch there", async () => {
+    stubs.sshConfigFailure = { stdout: "Bad configuration option", exitCode: 255 };
+    stubs.knownHosts = { "10.0.0.5": `10.0.0.5 ssh-ed25519 ${KEY.toString("base64")}` };
+    const verify = asyncVerifier(resolveConfig({ host: "10.0.0.5" }).connectConfig.hostVerifier);
+    expect(await verify(KEY)).toBe(true);
+    expect(await verify(Buffer.from("AAAAC3NzaC1lZDI1NTE5AAAAIOLDOLDOLDkeybytes", "base64"))).toBe(false);
+  });
+
+  it("refuses it when ssh -G was killed by a signal or overflowed its buffer (no exit code, no timeout note)", async () => {
+    // Node reports neither with an exit status, so they used to look like "ssh is not
+    // installed". Only a spawn failure (ENOENT) means there is no ssh_config to honour.
+    for (const stdout of [
+      "Command failed: ssh -G 10.0.0.5",
+      "spawnSync ssh ENOBUFS",
+      "stdout maxBuffer length exceeded",
+      "x".repeat(1024 * 1024),
+    ]) {
+      clearSshConfigCache();
+      stubs.sshConfigFailure = { stdout };
+      const resolved = resolveConfig({ host: "10.0.0.5" });
+      expect(await asyncVerifier(resolved.connectConfig.hostVerifier)(KEY)).toBe(false);
+      expect(resolved.hostKeyRejection?.current?.reason).toBe("ssh-config-unreadable");
+    }
+  });
+
+  it("keeps the old fallback when ssh is not installed (spawn failure, no exit code)", async () => {
+    stubs.sshConfigFailure = { stdout: "spawnSync ssh ENOENT" };
+    const resolved = resolveConfig({ host: "10.0.0.5" });
+    expect(await asyncVerifier(resolved.connectConfig.hostVerifier)(KEY)).toBe(true);
+    expect(resolved.hostKeyRejection?.current).toBeNull();
+  });
+});
+
+describe("the `ssh -G` memo is bounded", () => {
+  // Host, user and port are caller input: a port sweep used to add one memo entry per
+  // port for the life of the process.
+  it("evicts the least recently used answer past 512 entries", () => {
+    clearSshConfigCache();
+    stubs.sshConfigLines = ["hostname sweep.test", "port 22"];
+    stubs.runArgsCalls = [];
+    const sshG = () => stubs.runArgsCalls.filter((c) => c.cmd === "ssh" && c.args[0] === "-G").length;
+    for (let port = 1; port <= 513; port++) resolveConfig({ host: "sweep.test", port, password: "x" });
+    expect(sshG()).toBe(513);
+
+    resolveConfig({ host: "sweep.test", port: 513, password: "x" }); // still memoized
+    expect(sshG()).toBe(513);
+    resolveConfig({ host: "sweep.test", port: 1, password: "x" }); // the oldest: evicted
+    expect(sshG()).toBe(514);
+  });
 });
 
 describe("G13 -- the known-host type memo feeding algorithm ordering", () => {
@@ -1048,8 +1266,25 @@ describe("G13 -- the known-host type memo feeding algorithm ordering", () => {
     const before = keygenSpawns();
 
     await verify(Buffer.from("x"));
+    const afterFirst = keygenSpawns();
+    expect(afterFirst).toBeGreaterThan(before);
+    // The SECOND verify must look again too: a memo here would judge a key rotated
+    // mid-process (ssh_known_hosts_fix) against the stale entry.
     await verify(Buffer.from("y"));
+    expect(keygenSpawns()).toBeGreaterThan(afterFirst);
+  });
 
+  it("is bounded least-RECENTLY-used: a hit refreshes an entry so it outlives a newer one", async () => {
+    // Distinct hosts with no ssh client (the fallback path): one memo entry per host.
+    stubs.sshConfigLines = null;
+    const order = (host: string) => resolveConfig({ host }).applyHostKeyAlgorithms?.();
+    for (let i = 1; i <= 512; i++) await order(`h${i}.lru.test`);
+    await order("h1.lru.test"); // a hit: h1 becomes the most recently used
+    await order("h513.lru.test"); // evicts the least recently used -- h2, not h1
+    const before = keygenSpawns();
+    await order("h1.lru.test");
+    expect(keygenSpawns()).toBe(before);
+    await order("h2.lru.test");
     expect(keygenSpawns()).toBeGreaterThan(before);
   });
 });
@@ -1412,26 +1647,43 @@ describe("G10 -- exec rejects on a channel error before the command settles", ()
 });
 
 describe("G11 -- formatDiagnostics maps each failing check to its remedy", () => {
+  // One scripted broken machine: no agent, no keys, ssh_config fine, host not in
+  // known_hosts. The checks are replaced whole (see stubs.diag); the real ones would run
+  // ssh-add / ssh-keygen through diagnose.ts's own runArgs, which no stub here reaches.
+  // One machine for every test: formatDiagnostics caches the agent and keys checks for 2 s.
   beforeEach(() => {
     stubs.runArgsCalls = [];
     stubs.knownHosts = {};
+    stubs.knownHostsChecked = [];
+    stubs.diag = {
+      agent: { status: "error", message: "SSH_AUTH_SOCK is not set." },
+      keys: { status: "error", message: "No SSH keys found in ~/.ssh." },
+      config: { status: "ok", message: "fine" },
+      knownHosts: { status: "warning", message: "No known_hosts entry for" },
+    };
     clearSshConfigCache();
   });
-
-  it("returns a non-empty report naming the checks that are not ok", async () => {
-    // Every runArgs call fails under this harness (no agent, no keys, no known_hosts),
-    // which is exactly the broken machine formatDiagnostics exists to describe.
-    const text = await formatDiagnostics("web1.test");
-    expect(text).toBeTruthy();
-    expect(text).toContain("Suggested fixes:");
+  afterEach(() => {
+    stubs.diag = null;
   });
 
-  it("suggests adding the host key when known_hosts has no entry", async () => {
+  it("reports exactly the failing checks, in order, each with its own remedy", async () => {
+    const { agentStartSuggestion, keyscanCommand } = await import("../diagnose.js");
     const text = await formatDiagnostics("web1.test");
-    expect(text).toContain('ssh-keyscan -H "web1.test"');
+    expect(text.split("\n")).toEqual([
+      "[ERROR] SSH Agent: SSH_AUTH_SOCK is not set.",
+      "[ERROR] SSH Keys: No SSH keys found in ~/.ssh.",
+      "[WARNING] Known Hosts: No known_hosts entry for web1.test",
+      `Suggested fixes: ${agentStartSuggestion()} | Generate a key: ssh-keygen -t ed25519 -C "your@email.com" | Add host key: ${keyscanCommand("web1.test")}`,
+    ]);
+    // An ok check (ssh_config here) adds neither a line nor a fix.
+    expect(text).not.toContain("SSH Config");
   });
 
-  it("names the host it was asked about, not a fixed string", async () => {
-    expect(await formatDiagnostics("other.test")).toContain("other.test");
+  it("checks known_hosts for the host it was asked about, not a fixed string", async () => {
+    const text = await formatDiagnostics("other.test");
+    expect(stubs.knownHostsChecked).toEqual(["other.test"]);
+    expect(text).toContain('ssh-keyscan -H "other.test"');
+    expect(text).not.toContain("web1.test");
   });
 });
