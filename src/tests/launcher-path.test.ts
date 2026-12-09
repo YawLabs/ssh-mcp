@@ -205,7 +205,7 @@ describe("launcher: findNodeOnPath() vets each candidate's version", () => {
     )() as (text: string) => number[] | null;
     expect(nodeBanner("v26.14.0\n")).toEqual([26, 14, 0]);
     expect(nodeBanner("v12.0.0")).toEqual([12, 0, 0]);
-    expect(nodeBanner("oam 0.22.0\n")).toBeNull();
+    expect(nodeBanner("oam 0.23.1\n")).toBeNull();
     expect(nodeBanner("")).toBeNull();
   });
 });
@@ -258,7 +258,7 @@ function runHandoff(layout: string, path: string, staleNode?: string) {
   env.USERPROFILE = join(layout, "home");
   env.HOME = join(layout, "home");
   env.LOCALAPPDATA = join(layout, "home");
-  const lines = ['Object.defineProperty(process.versions, "oam", { value: "0.22.0", enumerable: true });'];
+  const lines = ['Object.defineProperty(process.versions, "oam", { value: "0.23.1", enumerable: true });'];
   if (staleNode) {
     lines.push(
       'import staleCp from "node:child_process";',

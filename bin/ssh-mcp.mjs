@@ -49,7 +49,7 @@
  * named on stderr, and discovery carries on. It used to stop everything: a typo
  * in OAM_BIN meant Node, with no hint why. The discovered binaries that were
  * passed over, and any .cmd/.bat shim on PATH, are named only when NO usable
- * oam is found -- with 0.9.0 installed and 0.20.2 on PATH, stderr stays empty.
+ * oam is found -- with 0.9.0 installed and 0.23.1 on PATH, stderr stays empty.
  *
  * ALREADY RUNNING ON OAM
  * A host can resolve this package's `bin` and launch `oam run <this file>`
@@ -86,13 +86,17 @@
  * wired up here.
  *
  * MINIMUM OAM VERSION
- * The latest oam release, 0.22.0 -- bump OAM_MIN when oam ships a newer one.
+ * The latest oam release, 0.23.1 -- bump OAM_MIN when oam ships a newer one.
  * Only the current oam is used and verified; an older one is passed over.
- * Verified on 0.22.0 through this launcher (`oam run bin/ssh-mcp.mjs`, under
- * SSH_MCP_RUNTIME=oam and auto): MCP initialize, tools/list (the same 21 tools
- * as on Node) and tools/call on ssh_key_list, ssh_config_lookup and
- * ssh_agent_ensure. Also measured on 0.22.0 against a local ssh2 server,
- * identical to Node 26.13.1: an ed25519 key file, an ECDSA key file, an RSA key
+ * Verified on 0.23.1 through this launcher, from a Node host (`node
+ * bin/ssh-mcp.mjs`, which spawns the discovered oam) and from an oam host (`oam
+ * run bin/ssh-mcp.mjs`, served in-process), each under SSH_MCP_RUNTIME=oam and
+ * auto: MCP initialize, tools/list (the same 21 tools as on Node) and tools/call
+ * on ssh_key_list, ssh_config_lookup and ssh_agent_ensure (which, with the
+ * Windows OpenSSH agent service stopped on the test machine, returned the same
+ * "not running" error result as on Node). Also measured on
+ * 0.23.1 with ssh2 1.17.0 against local ssh2 servers (run on Node and on oam),
+ * identical to Node 26.14.0: an ed25519 key file, an ECDSA key file, an RSA key
  * file, a server whose only host key is ed25519, ecdsa-sha2-nistp256 and
  * rsa-sha2-512 host keys, and curve25519-sha256, ecdh-sha2-nistp256 and
  * diffie-hellman-group14-sha256 key exchange all complete an exec; ssh2's probes
@@ -147,6 +151,18 @@
  * Windows pipe whose peer has gone close at once rather than 100-200 ms later,
  * which only shortens how long a dead agent pipe lingers (oam CHANGELOG 0.22.0).
  * 0.21.1 itself was an `oam update` alias and release-tooling fixes.
+ *
+ * Moving from 0.22.0 to 0.23.1 changed no code here. Nothing in 0.23.0 or 0.23.1
+ * touches node:crypto, net or pipes, child_process, signals or stdio. 0.23.0 links
+ * V8 15.0.245.89 built by YawLabs (process.versions.v8 now ends in -oam, and
+ * cached bytecode is recompiled once), holds V8 tasks and I/O until a check
+ * phase's timers phase has run (oam #501, an immediate/nextTick ordering fix),
+ * waits out the fetch pool's 1 ms reuse window by yielding instead of on a timer
+ * (oam #510; this server makes no HTTP requests), and stops `oam install` at the
+ * project's package.json. 0.23.1 runs a threadpool callback's V8 tasks in the same
+ * poll phase on unix only (oam #503; socket, signal and child-process callbacks
+ * and every Windows completion keep their order) plus release-script fixes (oam
+ * CHANGELOG 0.23.0, 0.23.1).
  *
  * KNOWN LIMITS ON 0.20.2 -- CLOSED AS OF 0.21.1; kept as history, because the
  * messages and tests that once described them have been reworded and this is what
@@ -213,19 +229,20 @@ import { fileURLToPath } from "node:url";
  * sockets (needed by ssh2's agent client, src/ssh.ts). See MINIMUM OAM VERSION
  * above.
  */
-const OAM_MIN = [0, 22, 0];
+const OAM_MIN = [0, 23, 1];
 
 /**
  * Whether `auto` (the default mode) prefers a usable oam over Node.
  *
  * TRUE again as of oam 0.21.1, which closed all four node:crypto gaps that made
- * this false (YawLabs/oam#489). Re-measured on oam 0.22.0 against a local ssh2
- * server, identical to Node 26.13.1: an ed25519 key file, an ECDSA key file, a
+ * this false (YawLabs/oam#489). Re-measured on oam 0.23.1 against a local ssh2
+ * server, identical to Node 26.14.0: an ed25519 key file, an ECDSA key file, a
  * server whose only host key is ed25519, and curve25519-sha256 key exchange all
  * complete an exec. ssh2's own probes report eddsaSupported = true and
- * curve25519Supported = true there. Also verified through this launcher on 0.22.0:
+ * curve25519Supported = true there. Also verified through this launcher on 0.23.1:
  * MCP initialize, tools/list (the same 21 tools) and tools/call on ssh_key_list,
- * ssh_config_lookup and ssh_agent_ensure.
+ * ssh_config_lookup and ssh_agent_ensure (the last returning the same "agent
+ * service not running" error result as on Node, the service being stopped there).
  *
  * It was FALSE while 0.20.2 was the floor: crypto.verify threw on an Ed25519
  * private key, which turns off ssh2's ed25519 support, and signing with a SEC1 EC
@@ -394,7 +411,7 @@ function parseVersion(text) {
 
 /**
  * `oam --version` output -> [major, minor, patch], or null unless it carries
- * oam's own banner ("oam 0.22.0" at the start of a line). Any x.y.z is NOT
+ * oam's own banner ("oam 0.23.1" at the start of a line). Any x.y.z is NOT
  * enough: an OAM_BIN (or an oam.exe on disk) that is really another program --
  * node prints "v22.22.2" -- would clear the floor, and the launcher would then
  * spawn `<it> run dist/index.js`, which dies with no Node fallback because the
