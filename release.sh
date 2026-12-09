@@ -21,7 +21,9 @@
 #     nor a fine-grained github_pat_ is accepted -- see registry_token_accepted
 #   - on main, not behind origin/main, and a clean working tree (a resume may
 #     leave only the bump files dirty), so what is published is what the tag
-#     points at
+#     points at. A resume after the push (v<version> on origin as the same tag
+#     object, naming HEAD) only needs origin/main to contain HEAD, and step 4
+#     then pushes nothing -- see assert_main_current
 #
 # There is no CI publisher: this repo has no .github/workflows and GitHub
 # Actions is disabled on it. The fleet copy's CI mode and workstation-to-CI
@@ -200,7 +202,9 @@ registry_token_accepted() {
   # The whole value, not just the prefix: a bare "ghp_", or a token carrying a
   # trailing CR from a CRLF line in ~/.bash_profile, would pass a ghp_* glob here
   # and fail only at the step-7 login, after npm and the GitHub release shipped.
-  [[ $1 =~ ^ghp_[A-Za-z0-9_]+$ ]]
+  # A classic PAT is ghp_ plus base62 -- never an underscore after the prefix
+  # (as caddy-mcp and tailscale-mcp check it).
+  [[ $1 =~ ^ghp_[A-Za-z0-9]+$ ]]
 }
 
 # registry_token_problem <token>: one line saying what is wrong with a token
@@ -212,7 +216,7 @@ registry_token_problem() {
     gho_*) echo "MCP_REGISTRY_TOKEN is a gho_ OAuth token (what 'gh auth token' returns after a browser login). The MCP Registry has refused OAuth tokens at login since 2026-12-06 (401 \"This type of token is not accepted\")." ;;
     github_pat_*) echo "MCP_REGISTRY_TOKEN is a fine-grained github_pat_ token. It can log in, but cannot reliably read YawLabs org roles, so publishing io.github.YawLabs/* can be refused with a 403." ;;
     ghs_* | ghu_* | ghr_*) echo "MCP_REGISTRY_TOKEN is a ${1%%_*}_ GitHub App token, which the MCP Registry refuses at login." ;;
-    ghp_*) echo "MCP_REGISTRY_TOKEN starts with ghp_ but is not a complete classic token: it is empty after the prefix or carries whitespace or other characters (often a trailing CR from a CRLF line in ~/.bash_profile)." ;;
+    ghp_*) echo "MCP_REGISTRY_TOKEN starts with ghp_ but is not a complete classic token (ghp_ followed only by letters and digits): it is empty after the prefix or carries whitespace, an underscore or other characters (often a trailing CR from a CRLF line in ~/.bash_profile)." ;;
     *) echo "MCP_REGISTRY_TOKEN is not a GitHub classic personal access token (no ghp_ prefix)." ;;
   esac
 }
@@ -494,10 +498,12 @@ assert_tag_at_head() {
     local moved="Tag v${VERSION} points at ${tag_commit}, but HEAD (${head}) has moved past it."
     local retag="delete the tag and re-run, so v${VERSION} is re-tagged at HEAD --
     git tag -d v${VERSION} && ./release.sh ${VERSION}"
-    local back="main must be back at the tag: if the commits after it
-  are not on origin/main yet, park them, re-run, then restore them --
+    local back="main must be back at the tag. Park the commits after it,
+  re-run, then restore them --
     git branch after-v${VERSION} && git reset --keep v${VERSION}
-  Otherwise leave v${VERSION} as it is and release the next version instead."
+  If origin/main already has them, that is fine: the pre-flight then only
+  needs origin/main to contain the tag's commit, and step 4 pushes nothing.
+  Or leave v${VERSION} as it is and release the next version instead."
     if ! refs=$(origin_tag_refs 2>/dev/null); then
       fail "${moved}
   git ls-remote could not reach origin to tell whether v${VERSION} was pushed.
@@ -613,6 +619,62 @@ assert_origin_tag_matches() {
   fi
 }
 
+# release_tag_pushed_at_head: has this release's push already happened? Exit 0
+# when v${VERSION} exists locally, names HEAD, and origin has the SAME tag
+# object (so the same commit); 1 when any of that is not so; 2 when origin
+# cannot be asked. Never calls fail (callers run it as `... || rc=$?`, where
+# set -e does not apply, and each decides how to fail closed on 2). Reads git
+# and origin on every call -- never a cached answer. Ported from caddy-mcp
+# (37b29d4), built on origin_tag_refs / ref_sha so the exact-ref and ls-remote
+# error handling is the one every other tag check uses.
+release_tag_pushed_at_head() {
+  local local_sha refs origin_sha
+  local_sha=$(git rev-parse -q --verify "refs/tags/v${VERSION}" 2>/dev/null) || return 1
+  [ "$(git rev-parse "refs/tags/v${VERSION}^{commit}")" = "$(git rev-parse HEAD)" ] || return 1
+  refs=$(origin_tag_refs 2>/dev/null) || return 2
+  origin_sha=$(ref_sha "$refs" "refs/tags/v${VERSION}")
+  [ -n "$origin_sha" ] && [ "$origin_sha" = "$local_sha" ]
+}
+
+# assert_main_current <what>: fetch origin/main fresh and hold HEAD to it --
+# the pre-flight's check, and step 4's re-read of it. HEAD must contain
+# origin/main, or step 4's push is refused as a non-fast-forward only after the
+# bump commit and tag exist. The exception is a resume whose push already
+# happened (release_tag_pushed_at_head): origin/main moving on past the release
+# commit is harmless then, and requiring HEAD to contain it would make the
+# resume impossible, since pulling moves HEAD off the tag. That case requires
+# the reverse, origin/main containing HEAD (the release commit really landed on
+# main) -- or, when only the tag went up, origin/main still behind HEAD, which
+# step 4 fast-forwards as before. An ls-remote failure fails CLOSED: it is not
+# read as "not pushed". Sets RELEASE_ALREADY_PUSHED to 1 when nothing is left
+# to push, empty otherwise (a global, not stdout: fail inside $() would end only
+# the subshell, and its message would be captured instead of printed). Every
+# refusal goes through fail.
+assert_main_current() {
+  local what=$1 pushed=0 head_short main_short
+  RELEASE_ALREADY_PUSHED=""
+  git fetch --quiet origin main || fail "git fetch origin main failed -- cannot check that main is up to date${what}"
+  release_tag_pushed_at_head || pushed=$?
+  case $pushed in
+    0)
+      if git merge-base --is-ancestor HEAD origin/main; then
+        RELEASE_ALREADY_PUSHED=1
+        return 0
+      fi
+      if ! git merge-base --is-ancestor origin/main HEAD; then
+        head_short=$(git rev-parse --short HEAD)
+        main_short=$(git rev-parse --short origin/main)
+        fail "v${VERSION} is on origin at HEAD (${head_short}), but origin/main (${main_short}) does not contain that commit, and HEAD does not contain origin/main either -- the release commit never landed on main. Resolve that (the tag on origin names ${head_short}) before re-running."
+      fi ;;
+    2)
+      fail "git ls-remote origin failed -- cannot tell whether v${VERSION} (at HEAD) was already pushed; fix the connection or auth and re-run" ;;
+    *)
+      if ! git merge-base --is-ancestor origin/main HEAD; then
+        fail "Local main is behind origin/main -- pull first"
+      fi ;;
+  esac
+}
+
 # assert_release_state <before what>: re-read the release state from disk at a
 # step boundary instead of trusting what an earlier step left in variables:
 # package.json and server.json (both of its version fields) must carry VERSION,
@@ -684,10 +746,40 @@ preflight_repo() {
     echo "$DIRTY_TREE"
     fail "Working tree is not clean -- commit or stash the changes above first, so the published package matches the tag"
   fi
-  git fetch --quiet origin main || fail "git fetch origin main failed -- cannot check that main is up to date"
-  if ! git merge-base --is-ancestor origin/main HEAD; then
-    fail "Local main is behind origin/main -- pull first"
+  # Behind origin/main is refused, except on a resume whose push already
+  # happened (see assert_main_current), which needs only origin/main to
+  # contain HEAD.
+  assert_main_current ""
+  if [ -n "$RELEASE_ALREADY_PUSHED" ]; then
+    info "v${VERSION} and its commit are already on origin -- resuming after the push"
   fi
+}
+
+# push_release: step 4. --follow-tags pushes only annotated tags reachable
+# from the pushed commits, not every local tag, so dangling experimental tags
+# lying around are not published.
+# Tag-drift safety first: refuse to push if origin already has a tag at this
+# name pointing to a different commit (rewound tag elsewhere, parallel release
+# race). Without that check `git push --follow-tags` SILENTLY skips updating the
+# tag on origin (the tag exists, no fast-forward happens). The main push
+# reports success, but origin's tag stays at the old SHA -- and the later
+# `gh release create` step then creates a GitHub release linked to that stale
+# commit while npm carries the new one.
+# Then origin/main is fetched and held to HEAD again -- re-read here, not
+# carried over from the pre-flight: a resume whose tag and commit are already
+# on origin pushes nothing, since with origin/main moved on past the release
+# commit `git push origin main` would be refused as a non-fast-forward.
+# A function so the tests can execute it against a temp repo and bare origin.
+push_release() {
+  assert_origin_tag_matches
+  assert_release_state "the push"
+  assert_main_current " before the push"
+  if [ -n "$RELEASE_ALREADY_PUSHED" ]; then
+    info "v${VERSION} and its commit are already on origin -- nothing to push"
+    return 0
+  fi
+  git push origin main --follow-tags
+  info "Pushed commit and tag"
 }
 
 # commit_and_tag: step 3. The tag check runs BEFORE the bump commit. It used to
@@ -915,21 +1007,10 @@ commit_and_tag
 # Step 4: Push
 step 4 "Push to origin"
 
-# --follow-tags pushes only annotated tags reachable from the pushed
-# commits, not every local tag. Avoids accidentally publishing dangling
-# experimental tags that happen to be lying around.
-# Tag-drift safety: refuse to push if origin already has a tag at this name
-# pointing to a different commit (rewound tag elsewhere, parallel release race).
-# Without this check, `git push --follow-tags` SILENTLY skips updating the
-# tag on origin (the tag exists, no fast-forward happens). The main push
-# reports success, but origin's tag stays at the old SHA -- and the later
-# `gh release create` step then creates a GitHub release linked to that
-# stale commit while npm carries the new one.
-assert_origin_tag_matches
-
-assert_release_state "the push"
-git push origin main --follow-tags
-info "Pushed commit and tag"
+# Tag-drift check, release-state re-read, origin/main re-read, then the push --
+# or nothing, on a resume whose tag and commit are already on origin. See
+# push_release.
+push_release
 
 # Step 5: Publish to npm
 # The workstation is the only publisher: publish locally, with an EOTP retry

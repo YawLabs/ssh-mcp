@@ -36,6 +36,8 @@ const HELPERS = [
   "ref_sha",
   "assert_tag_at_head",
   "assert_fresh_tag_absent",
+  "release_tag_pushed_at_head",
+  "assert_main_current",
 ];
 
 function runBash(body: string, cwd?: string): { status: number | null; out: string } {
@@ -617,5 +619,172 @@ describe.skipIf(!hasBash)("release.sh assert_origin_tag_matches", { timeout: GIT
     const r = check();
     expect(r.status).not.toBe(0);
     expect(r.out).toContain("git ls-remote");
+  });
+});
+
+// A resume AFTER the push: v0.20.1 is on origin as the same tag object as the
+// local one, naming HEAD, and origin/main has since moved on past the release
+// commit. The pre-flight used to require HEAD to contain origin/main, which
+// made this resume impossible (pulling moves HEAD off the tag), and step 4's
+// `git push origin main` would be refused as a non-fast-forward anyway. Now
+// only origin/main containing HEAD is required, and step 4 pushes nothing.
+// Every other resume keeps its old behaviour, and an ls-remote failure still
+// fails closed. Pre-flight and step 4 both run as shipped (preflight_repo,
+// push_release) against a temp repo and a temp bare origin.
+describe.skipIf(!hasBash)("release.sh resume after the push", { timeout: GIT_TIMEOUT }, () => {
+  let root: string;
+  let work: string;
+  let git: (...args: string[]) => Buffer;
+  const writePkg = (version: string) =>
+    writeFileSync(join(work, "package.json"), `${JSON.stringify({ name: "x", version })}\n`);
+  const fns = () =>
+    ["assert_origin_tag_matches", "assert_release_state", "preflight_repo", "push_release"].map(extractFn).join("\n");
+  // `shim` goes after the helpers, so it can shadow git for one case.
+  const preflight = (shim = "") =>
+    runBash(`${fns()}\n${shim}\nVERSION=0.20.1\npreflight_repo\necho "ok $CURRENT_VERSION"`, work);
+  const step4 = (shim = "") => runBash(`${fns()}\n${shim}\nVERSION=0.20.1\npush_release\necho step4-done`, work);
+  const rev = (ref: string) => git("rev-parse", ref).toString().trim();
+  const originRev = (ref: string) =>
+    execFileSync("git", ["rev-parse", ref], { cwd: join(root, "origin.git"), stdio: "pipe" })
+      .toString()
+      .trim();
+  // Only ls-remote fails; fetch and push still reach origin, so a refusal is
+  // the ls-remote one, not a side effect of origin being gone.
+  const lsRemoteDown =
+    'git() { if [ "$1" = ls-remote ]; then echo "fatal: ls-remote down" >&2; return 128; fi; command git "$@"; }';
+  const releaseCommit = () => {
+    writePkg("0.20.1");
+    git("commit", "-qam", "v0.20.1");
+    git("tag", "-a", "v0.20.1", "-m", "v0.20.1");
+  };
+  // origin/main gains a commit HEAD does not have; HEAD stays where it was.
+  const advanceOriginMain = () => {
+    git("commit", "-q", "--allow-empty", "-m", "after the release");
+    git("push", "-q", "origin", "main");
+    git("reset", "-q", "--keep", "HEAD~1");
+  };
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "f5-resume-"));
+    git = initRepoWithOrigin(root);
+    work = join(root, "work");
+    writePkg("0.20.0");
+    git("add", ".");
+    git("commit", "-qm", "v0.20.0");
+    git("push", "-q", "origin", "main");
+  }, GIT_TIMEOUT);
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("tag pushed at HEAD, origin/main moved past HEAD: pre-flight passes and step 4 pushes nothing", () => {
+    releaseCommit();
+    git("push", "-q", "origin", "main", "--follow-tags");
+    advanceOriginMain();
+    const originMain = originRev("main");
+    const pre = preflight();
+    expect(pre.status, pre.out).toBe(0);
+    expect(pre.out).toContain("ok 0.20.1");
+    const r = step4();
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain("nothing to push");
+    expect(r.out).not.toContain("Pushed commit and tag");
+    expect(originRev("main")).toBe(originMain);
+  });
+
+  it("tag pushed at HEAD, but origin/main does not contain HEAD: refused", () => {
+    // origin/main moves on a line without the release commit; only the tag goes up.
+    git("commit", "-q", "--allow-empty", "-m", "elsewhere");
+    git("push", "-q", "origin", "main");
+    git("reset", "-q", "--keep", "HEAD~1");
+    releaseCommit();
+    git("push", "-q", "origin", "v0.20.1");
+    const pre = preflight();
+    expect(pre.status).not.toBe(0);
+    expect(pre.out).toContain("does not contain");
+    expect(pre.out).not.toContain("ok 0.20.1");
+    const before = originRev("main");
+    const r = step4();
+    expect(r.status).not.toBe(0);
+    expect(r.out).not.toContain("nothing to push");
+    expect(originRev("main")).toBe(before);
+  });
+
+  it("tag pushed at HEAD, origin/main behind HEAD (only the tag went up): pushes main as before", () => {
+    releaseCommit();
+    git("push", "-q", "origin", "v0.20.1");
+    const pre = preflight();
+    expect(pre.status, pre.out).toBe(0);
+    const r = step4();
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain("Pushed commit and tag");
+    expect(originRev("main")).toBe(rev("HEAD"));
+  });
+
+  it("tag on origin at another commit: refused in the pre-flight and in step 4", () => {
+    releaseCommit();
+    git("push", "-q", "origin", "main");
+    // origin's v0.20.1 names the commit before the release; the local one names HEAD.
+    git("tag", "-a", "v0.20.1-other", "-m", "other", "HEAD~1");
+    git("push", "-q", "origin", "refs/tags/v0.20.1-other:refs/tags/v0.20.1");
+    git("tag", "-d", "v0.20.1-other");
+    advanceOriginMain();
+    const pre = preflight();
+    expect(pre.status).not.toBe(0);
+    expect(pre.out).toContain("behind origin/main");
+    expect(pre.out).not.toContain("nothing to push");
+    // Even with main current, step 4 still refuses the drift.
+    git("merge", "-q", "--ff-only", "origin/main");
+    git("reset", "-q", "--keep", "HEAD~1");
+    const r = step4();
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain("exists on origin");
+  });
+
+  it("tag local-only at HEAD: pre-flight passes and step 4 pushes commit and tag", () => {
+    releaseCommit();
+    const pre = preflight();
+    expect(pre.status, pre.out).toBe(0);
+    const r = step4();
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain("Pushed commit and tag");
+    expect(originRev("main")).toBe(rev("HEAD"));
+    expect(originRev("v0.20.1")).toBe(rev("v0.20.1"));
+  });
+
+  it("tag local-only at HEAD, origin/main moved on: still refused as behind", () => {
+    releaseCommit();
+    advanceOriginMain();
+    const pre = preflight();
+    expect(pre.status).not.toBe(0);
+    expect(pre.out).toContain("behind origin/main");
+  });
+
+  it("fresh release: unchanged -- pre-flight passes, step 3's tag is pushed in step 4", () => {
+    const pre = preflight();
+    expect(pre.status, pre.out).toBe(0);
+    expect(pre.out).toContain("0.20.0 -> 0.20.1");
+    releaseCommit();
+    const r = step4();
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain("Pushed commit and tag");
+    expect(originRev("v0.20.1")).toBe(rev("v0.20.1"));
+  });
+
+  it("ls-remote failing on a resume with the tag at HEAD: fails closed in the pre-flight and in step 4", () => {
+    releaseCommit();
+    git("push", "-q", "origin", "main", "--follow-tags");
+    advanceOriginMain();
+    const before = originRev("main");
+    const pre = preflight(lsRemoteDown);
+    expect(pre.status).not.toBe(0);
+    expect(pre.out).toContain("ls-remote");
+    expect(pre.out).not.toContain("ok 0.20.1");
+    const r = step4(lsRemoteDown);
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain("ls-remote");
+    expect(r.out).not.toContain("nothing to push");
+    expect(r.out).not.toContain("step4-done");
+    expect(originRev("main")).toBe(before);
   });
 });

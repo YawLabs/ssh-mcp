@@ -80,6 +80,10 @@ describe.skipIf(!hasBash)("release.sh registry_token_accepted", () => {
     ["a bare ghp_ prefix", "ghp_"],
     ["a trailing CR (CRLF ~/.bash_profile)", "ghp_FAKEfake0000\\r"],
     ["a trailing space", "ghp_FAKEfake0000 "],
+    // A classic PAT is ghp_ plus base62: an underscore after the prefix is
+    // never one (the old [A-Za-z0-9_] class let it through).
+    ["an underscore after the prefix", "ghp_FAKE_fake0000"],
+    ["a doubled prefix underscore", "ghp__FAKEfake0000"],
   ])("refuses %s, and says why without echoing it", (_label, tok) => {
     const r = runBash(`registry_token_accepted $'${tok}' && echo ACCEPTED; registry_token_problem $'${tok}'`);
     expect(r.out).not.toContain("ACCEPTED");
