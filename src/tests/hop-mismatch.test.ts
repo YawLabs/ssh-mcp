@@ -91,6 +91,19 @@ vi.mock("node:child_process", async (importOriginal) => {
   });
 });
 
+// diagnose() also runs checkSshKeys, checkSshConfig and checkKnownHosts' existsSync, so
+// without this the report depended on the developer's real ~/.ssh. Here known_hosts
+// "exists" (so checkKnownHosts runs its -- faked -- lookups) and everything else under
+// ~/.ssh is absent, as f3-config-target.test.ts does; the report is the same on every box.
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  const underSsh = (p: unknown) => /[\\/]\.ssh([\\/]|$)/.test(String(p));
+  return {
+    ...actual,
+    existsSync: (p: unknown) => (underSsh(p) ? /known_hosts$/.test(String(p)) : actual.existsSync(p as string)),
+  };
+});
+
 import {
   changedHostKey,
   checkConnectivity,
@@ -326,3 +339,39 @@ for (const platform of ["linux", "win32"] as const) {
     });
   });
 }
+
+describe("diagnose() here never reads the developer's real ~/.ssh", () => {
+  it("SSH Keys and SSH Config give the fresh-machine answers on every box", async () => {
+    setPlatform("linux");
+    sshOutput = HOP;
+    const report = await diagnose("viahop");
+    expect(report.checks.find((c) => c.name === "SSH Keys")?.message).toContain("~/.ssh directory does not exist");
+    expect(report.checks.find((c) => c.name === "SSH Config")?.message).not.toMatch(/^SSH config for/);
+  });
+});
+
+/** Via ProxyJump, a hop whose own HostKeyAlias `bastion-pin` was pinned: named BARE. */
+const HOP_ALIAS =
+  banner(HOP_FP, `Offending ED25519 key in ${KH}:3`) +
+  "Host key for bastion-pin has changed and you have requested strict checking.\n" +
+  "Host key verification failed.\n";
+
+describe("a hop's bare changed name may be its HostKeyAlias", () => {
+  for (const platform of ["linux", "win32"] as const) {
+    it(`diagnose()'s scan suggestion carries the alias caveat (${platform})`, async () => {
+      setPlatform(platform);
+      sshOutput = HOP_ALIAS;
+      const report = await diagnose("viahop");
+      const scan = report.suggestions.filter((s) => /ssh-keyscan[^|;&\n]*"bastion-pin"/.test(s));
+      expect(scan.length).toBeGreaterThan(0);
+      for (const s of scan) expect(s).toContain('If "bastion-pin" is a HostKeyAlias rather than a reachable host');
+    });
+  }
+
+  it("a bracketed [host]:port name cannot be an alias, so no caveat", async () => {
+    setPlatform("linux");
+    sshOutput = HOP;
+    const report = await diagnose("viahop");
+    expect(report.suggestions.join("\n")).not.toContain("is a HostKeyAlias rather than a reachable host");
+  });
+});

@@ -4,9 +4,16 @@ import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
-import { utils } from "ssh2";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { classifySshProbe, probeKnownHostsFiles, probeSshArgs, runArgs } from "../diagnose.js";
+import {
+  classifySshProbe,
+  probeConfigText,
+  probeKnownHostsFiles,
+  probeSshArgs,
+  runArgs,
+  withProbeConfigFile,
+} from "../diagnose.js";
+import { ed25519KeyPair } from "./helpers/keys.js";
 
 // ---------------------------------------------------------------------------
 // The probe against a REAL ssh client.
@@ -23,6 +30,12 @@ import { classifySshProbe, probeKnownHostsFiles, probeSshArgs, runArgs } from ".
 // files swapped for temp-dir copies. The developer's real known_hosts is snapshotted
 // and checked as a backstop, never written.
 //
+// HERMETIC like production: the run gets the generated -F file production wraps every
+// probe in (withProbeConfigFile + probeConfigText), but with NO Include, so the
+// developer's own ~/.ssh/config -- a `Host *` ProxyJump / ProxyCommand, `Match exec`,
+// IdentityAgent -- never reroutes or alters the probe to 127.0.0.1. (Without -F, ssh
+// reads ~/.ssh/config, whose `~` comes from passwd and cannot be redirected.)
+//
 // The ssh2 Server runs in a worker thread because runArgs is execFileSync: it blocks
 // this thread for the whole ssh run, so a server on this thread could never answer.
 // ---------------------------------------------------------------------------
@@ -30,8 +43,8 @@ import { classifySshProbe, probeKnownHostsFiles, probeSshArgs, runArgs } from ".
 /** Skip reason: the real client is the whole point, so no ssh on PATH means no test. */
 const hasSsh = spawnSync("ssh", ["-V"], { stdio: "ignore", windowsHide: true }).status === 0;
 
-const HOST_KEY = utils.generateKeyPairSync("ed25519");
-const OTHER_KEY = utils.generateKeyPairSync("ed25519");
+const HOST_KEY = ed25519KeyPair();
+const OTHER_KEY = ed25519KeyPair();
 const ssh2Path = createRequire(import.meta.url).resolve("ssh2");
 
 // Rejects every auth attempt: the probe needs a host key exchange, not a login.
@@ -85,10 +98,30 @@ describe.skipIf(!hasSsh)(
     });
 
     const entry = (pub: string) => `[127.0.0.1]:${port} ${pub}\n`;
-    const probe = (strict: boolean) => {
-      const { ok, stdout } = runArgs("ssh", probeSshArgs("127.0.0.1", port, [pinA, pinB], strict));
-      return { ok, stdout, outcome: classifySshProbe(ok, stdout) };
+    /** The last run's argv and -F text, for the hermeticity test below. */
+    let last: { args: string[]; config: string; cfg: string | undefined } = { args: [], config: "", cfg: undefined };
+    // Production's shape: probeSshArgs(..., -F <generated file>), the file holding the same
+    // options; no Include, so no operator config is read. No safe temp path: plain argv.
+    const run = (user: readonly string[], strict: boolean, global: readonly string[] = []) => {
+      const config = probeConfigText([], user, strict, global);
+      return withProbeConfigFile(config, (cfg) => {
+        const args = probeSshArgs("127.0.0.1", port, user, strict, cfg, global);
+        last = { args, config, cfg };
+        const { ok, stdout } = runArgs("ssh", args);
+        return { ok, stdout, outcome: classifySshProbe(ok, stdout) };
+      });
     };
+    const probe = (strict: boolean) => run([pinA, pinB], strict);
+
+    it("runs with production's generated -F file, which Includes no operator config", (ctx) => {
+      probe(false);
+      // No shell-safe temp dir on this machine: run() fell back to plain argv, as
+      // production does, so there is no -F file to check.
+      if (last.cfg === undefined) ctx.skip();
+      expect(last.args).toContain("-F");
+      expect(last.config).not.toMatch(/^Include /m);
+      expect(last.config).toMatch(/^StrictHostKeyChecking accept-new$/m);
+    });
 
     it("discards an accepted unknown key into the first-listed /dev/null and leaves every pin file untouched", () => {
       // pinA exists with an unrelated entry; pinB does not exist at all.
@@ -155,9 +188,7 @@ describe.skipIf(!hasSsh)(
       const probeFiles = (strict: boolean) => {
         const words = probeKnownHostsFiles({ user: [{ path: spaced }], global: [{ path: global }] });
         if (!words) throw new Error("no words");
-        const args = probeSshArgs("127.0.0.1", port, words.user, strict, undefined, words.global);
-        const { ok, stdout } = runArgs("ssh", args);
-        return { ok, stdout, outcome: classifySshProbe(ok, stdout) };
+        return run(words.user, strict, words.global);
       };
 
       it("a changed key in a file whose path has a space is a mismatch; that file is not rewritten", () => {

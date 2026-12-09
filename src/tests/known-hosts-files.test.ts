@@ -33,7 +33,18 @@ const state = vi.hoisted(() => ({
   /** Files whose lookup fails the way an unreadable file does. */
   unreadable: new Set<string>(),
   calls: [] as Array<{ cmd: string; args: string[] }>,
+  /** This test's temp dir: the only place a `-f` file may be for the real ssh-keygen. */
+  dir: "",
 }));
+
+/** Whether `path` is inside this test's temp dir (slash- and, on Windows, case-blind). */
+function inScratch(path: string): boolean {
+  const norm = (s: string) => {
+    const slashed = s.replace(/\\/g, "/");
+    return process.platform === "win32" ? slashed.toLowerCase() : slashed;
+  };
+  return state.dir !== "" && norm(path).startsWith(`${norm(state.dir)}/`);
+}
 
 vi.mock("node:child_process", async (importOriginal) => {
   const { withAsyncExecFile } = await import("./helpers/exec-file-from-sync.js");
@@ -55,6 +66,14 @@ vi.mock("node:child_process", async (importOriginal) => {
         const f = args.indexOf("-f");
         if (f !== -1 && state.unreadable.has(args[f + 1])) {
           throw fail("do_known_hosts: hostkeys_foreach: Permission denied");
+        }
+        // Only the test's own temp files reach the real binary. Without a canned `ssh -G`
+        // the files are defaultKnownHostsFiles() -- the developer's real known_hosts2 and
+        // the system ssh_known_hosts{,2} -- so a lookup there reads as a missing file
+        // (what ssh-keygen says for one), and a removal is refused outright.
+        if (f !== -1 && !inScratch(args[f + 1])) {
+          if (args[0] === "-R") throw new Error(`unexpected real file: ssh-keygen -R -f ${args[f + 1]}`);
+          throw Object.assign(fail(`Cannot stat ${args[f + 1]}: No such file or directory`), { status: 255 });
         }
         // A bare lookup reads the user's real ~/.ssh/known_hosts; point it at a temp file.
         const real = f === -1 ? [...args, "-f", state.implicitFile] : args;
@@ -159,6 +178,7 @@ function verifierFor(host: string, port?: number) {
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "kh-files-"));
+  state.dir = dir;
   kh1 = p("known_hosts");
   kh2 = p("known_hosts2");
   g1 = p("ssh_known_hosts");
@@ -371,6 +391,21 @@ describe.skipIf(!hasKeygen)("an internationalized host is looked up by its punyc
     expect(readKnownHostsEntries("bücher.de", 22, { files }).map((e) => e.key)).toEqual([A.blob]);
     expect((await checkKnownHosts("bücher.de", 22, [], { files })).status).toBe("ok");
     // No argv ever carries the Unicode spelling.
+    for (const c of state.calls) for (const a of c.args) expect(a).toMatch(/^[\x20-\x7e]*$/);
+  });
+
+  // An ssh_config alias whose HostName is the IDN: resolveScanTarget used to keep the
+  // alias (the IDN fails isValidHostname), so the check looked up `web` and the advice
+  // scanned `web`, a name ssh-keyscan cannot resolve -- while ssh_exec verified fine.
+  it("an alias whose HostName is an IDN resolves to its punycode for the check and the advice", async () => {
+    state.sshG.web = sshG({ hostname: "bücher.de", port: "22" });
+    expect(await resolveScanTarget("web")).toMatchObject({ host: "xn--bcher-kva.de", port: 22, fromConfig: true });
+    write(kh1, [`xn--bcher-kva.de ssh-ed25519 ${A.b64}`]);
+    expect((await knownCheck("web")).status).toBe("ok");
+    write(kh1, [`other.test ssh-ed25519 ${C.b64}`]);
+    const report = await diagnose("web");
+    expect(report.suggestions.join("\n")).toContain('"xn--bcher-kva.de"');
+    expect(report.suggestions.join("\n")).not.toContain('"web"');
     for (const c of state.calls) for (const a of c.args) expect(a).toMatch(/^[\x20-\x7e]*$/);
   });
 
@@ -1002,5 +1037,45 @@ describe("ssh -G file-list lines, as both ssh builds print them", () => {
     );
     expect(files.user).toEqual([{ path: join("/home/u", "u") }]);
     expect(files.global).toEqual([{ path: "~/g", global: true }]);
+  });
+});
+
+// The harness itself: every `ssh-keygen -F/-R -f <file>` it passes to the real binary must
+// name a file in this test's temp dir. Without a canned `ssh -G` the files come from
+// defaultKnownHostsFiles() -- the developer's real ~/.ssh/known_hosts2 and the system
+// ssh_known_hosts{,2} -- so a read there made a case depend on the machine, and a `-R`
+// would have edited the developer's own file.
+describe.skipIf(!hasKeygen)("the harness stays inside the test's temp dir", () => {
+  let outside = "";
+  beforeEach(() => {
+    outside = mkdtempSync(join(tmpdir(), "kh-outside-"));
+  });
+  afterEach(() => rmSync(outside, { recursive: true, force: true }));
+
+  it("a lookup in a file outside it reads as a missing file, not the file's content", async () => {
+    const file = join(outside, "known_hosts2").replace(/\\/g, "/");
+    write(file, [`outside.test ssh-ed25519 ${A.b64}`]);
+    const cp = await import("node:child_process");
+    let out = "";
+    let err: unknown;
+    try {
+      out = String(cp.execFileSync("ssh-keygen", ["-F", "outside.test", "-f", file]));
+    } catch (e) {
+      err = e;
+    }
+    expect(out).not.toContain(A.b64);
+    expect(String((err as { stderr?: Buffer })?.stderr ?? "")).toMatch(/Cannot stat .*No such file or directory/);
+    // The same file counts once it is not "real": the default-files path still works.
+    expect(
+      (await checkKnownHosts("outside.test", 22, [], { files: { user: [{ path: file }], global: [] } })).status,
+    ).toBe("warning");
+  });
+
+  it("a removal from a file outside it is refused outright", async () => {
+    const file = join(outside, "known_hosts2").replace(/\\/g, "/");
+    write(file, [`outside.test ssh-ed25519 ${A.b64}`]);
+    const cp = await import("node:child_process");
+    expect(() => cp.execFileSync("ssh-keygen", ["-R", "outside.test", "-f", file])).toThrow(/unexpected real file/);
+    expect(readFileSync(file, "utf8")).toContain(A.b64);
   });
 });
