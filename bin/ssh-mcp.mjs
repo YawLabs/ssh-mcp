@@ -7,13 +7,8 @@
  * newest usable oam and falls back to Node; SSH_MCP_RUNTIME=oam demands oam,
  * =node demands Node. The launcher never serves on an oam older than the floor.
  *
- * AUTO PREFERS OAM AGAIN
- * `auto` prefers the newest usable oam and falls back to Node -- its original
- * behaviour. It was switched to Node-only by AUTO_PREFERS_OAM for one release
- * line, because oam 0.20.2 could not do what ordinary SSH setups need; oam 0.21.1
- * closed those gaps (YawLabs/oam#489) and the switch is back on. Everything below
- * describes `auto` discovering or preferring oam. SSH_MCP_RUNTIME=oam and =node
- * are unchanged either way.
+ * AUTO_PREFERS_OAM (below) is the switch that makes `auto` prefer oam; it is
+ * true. SSH_MCP_RUNTIME=oam and =node do not depend on it.
  *
  * WHY THE FALLBACK COSTS NOTHING
  * npm has already started Node to run this launcher, so falling back is a
@@ -37,7 +32,8 @@
  *   { "command": "oam", "args": ["run", "<abs>/dist/index.js"] }
  *
  * WHICH OAM
- * OAM_BIN, when set and usable, is used as given. Otherwise every oam binary
+ * OAM_BIN, when set and usable, is used as given -- a bare name such as `oam`
+ * is looked up on PATH first (resolveOamBin). Otherwise every oam binary
  * discovery can see -- the installed locations, then PATH -- is asked for its
  * version, and the NEWEST one at or above the floor wins; a tie keeps search
  * order. Taking the first binary found instead let a stale copy early in the
@@ -49,7 +45,8 @@
  * named on stderr, and discovery carries on. It used to stop everything: a typo
  * in OAM_BIN meant Node, with no hint why. The discovered binaries that were
  * passed over, and any .cmd/.bat shim on PATH, are named only when NO usable
- * oam is found -- with 0.9.0 installed and 0.23.1 on PATH, stderr stays empty.
+ * oam is found -- with 0.9.0 installed and a current oam on PATH, stderr stays
+ * empty.
  *
  * ALREADY RUNNING ON OAM
  * A host can resolve this package's `bin` and launch `oam run <this file>`
@@ -118,86 +115,14 @@
  *      `new Socket().connect(path)` for every agent-backed connection. Up to
  *      0.17.x oam could not dial either (oam CHANGELOG 0.18.0, F1).
  *
- * What moving to 0.19.1 changed here: oam used to start EVERY child with
- * CREATE_NO_WINDOW and ignore `windowsHide`; 0.19.1 honours `windowsHide` as
- * Node does, so by default a child shares the console (oam CHANGELOG 0.19.1).
- * runArgs (src/diagnose.ts, which also serves env.ts's env-override calls) therefore passes
- * `windowsHide: true` themselves, or every ssh / ssh-add / ssh-keygen probe could
- * flash a console window on Windows.
+ * oam honours `windowsHide` as Node does (since 0.19.1), so a child shares the
+ * console by default: runArgs (src/diagnose.ts) passes `windowsHide: true`, or
+ * every ssh / ssh-add / ssh-keygen probe could flash a console window.
  *
- * Moving from 0.19.1 to 0.19.5 changed nothing this server depends on: those
- * releases are dns, os, error-shape and argv-parsing fixes plus POSIX extra-fd pipe
- * and EINTR fixes (oam CHANGELOG).
- *
- * Moving on through the 0.20 line changed no code here. Its fixes are rsa /
- * Diffie-Hellman in node:crypto, --max-old-space-size, napi, os.networkInterfaces,
- * cluster, and on Windows a GUI child now opening hidden under `windowsHide` and a
- * spawnSync child joining the kill-on-close job before it runs (oam CHANGELOG
- * 0.20.0-0.20.2). The children here are console programs (ssh, ssh-add,
- * ssh-keygen), which `windowsHide: true` already kept windowless, so the option
- * stays exactly as it is. The crypto side is ssh2's key exchange: measured on
- * 0.20.2, an ssh2 client completed a connection and an exec against a local ssh2
- * server with an RSA host key (rsa-sha2-512) over both ecdh-sha2-nistp256, which
- * is what ssh2 negotiates by default on oam, and diffie-hellman-group14-sha256.
- * Password auth and an RSA private key file both worked, as did password auth
- * against an ECDSA host key.
- *
- * Moving from 0.21.1 to 0.22.0 changed no code here. 0.22.0 moves oam's Node
- * parity target to v26.13.1 (process.version now reports it), removes the APIs
- * Node 26 removed (util.is*, SlowBuffer, the _stream_* builtins, top-level
- * fs.F_OK & co) -- none of which this server or ssh2 1.17 uses (checked by grep
- * of src/ and node_modules/ssh2/lib) -- adds node 26 surface (TLS
- * X25519MLKEM768, crypto.createMac / argon2, --process-timeout), and makes a
- * Windows pipe whose peer has gone close at once rather than 100-200 ms later,
- * which only shortens how long a dead agent pipe lingers (oam CHANGELOG 0.22.0).
- * 0.21.1 itself was an `oam update` alias and release-tooling fixes.
- *
- * Moving from 0.22.0 to 0.23.1 changed no code here. Nothing in 0.23.0 or 0.23.1
- * touches node:crypto, net or pipes, child_process, signals or stdio. 0.23.0 links
- * V8 15.0.245.89 built by YawLabs (process.versions.v8 now ends in -oam, and
- * cached bytecode is recompiled once), holds V8 tasks and I/O until a check
- * phase's timers phase has run (oam #501, an immediate/nextTick ordering fix),
- * waits out the fetch pool's 1 ms reuse window by yielding instead of on a timer
- * (oam #510; this server makes no HTTP requests), and stops `oam install` at the
- * project's package.json. 0.23.1 runs a threadpool callback's V8 tasks in the same
- * poll phase on unix only (oam #503; socket, signal and child-process callbacks
- * and every Windows completion keep their order) plus release-script fixes (oam
- * CHANGELOG 0.23.0, 0.23.1).
- *
- * KNOWN LIMITS ON 0.20.2 -- CLOSED AS OF 0.21.1; kept as history, because the
- * messages and tests that once described them have been reworded and this is what
- * they were about. Four node:crypto gaps in oam 0.20.2, tracked as
- * YawLabs/oam#489, each measured then:
- *   1. crypto.verify (and createPublicKey) threw when handed an Ed25519 PRIVATE
- *      key. ssh2's eddsaSupported probe (ssh2 lib/protocol/constants.js) signs and
- *      then verifies with the private key, so it was false and ssh2 dropped
- *      ed25519 altogether. oam does generate ed25519 keys, sign with them and
- *      verify with the public key; this probe is the whole cause.
- *   2. crypto.diffieHellman was undefined, so ssh2's curve25519Supported probe
- *      was false and curve25519-sha256 key exchange was not offered.
- *   3. generateKeyPairSync('x25519') threw: what curve25519 key exchange
- *      would need next, once 2 is closed.
- *   4. signing with a SEC1 ("EC PRIVATE KEY") PEM threw, and that is the form
- *      ssh2 converts an ECDSA key file to before signing.
- * Measured then against the same local server: fine on Node 22, failing on oam
- * 0.20.2 --
- *   - an ed25519 private key file: connect() threw "Cannot parse privateKey:
- *     Unsupported OpenSSH private key type: ssh-ed25519", agent or not;
- *   - an ECDSA private key file: "Error signing data with key: SEC1 EC private
- *     key format not supported; use PKCS#8";
- *   - a server whose only host key is ed25519: "Handshake failed: no matching
- *     host key format" (ssh-ed25519 absent from ssh2's host key list there).
- * As of oam 0.21.1 all four are fixed and all four cases pass, matching Node 22
- * (measured), and ssh2's own probes report eddsaSupported = true and
- * curve25519Supported = true. That is what allowed AUTO_PREFERS_OAM to return to
- * true and the floor to move off 0.20.2 (to 0.21.1, at the time).
- *
- * Background, long before the current floor: before 0.9.0
- * `child_process.execFile` ran its arguments through a SHELL, `exec` accepted
- * `timeout` and ignored it, `spawnSync` truncated at `maxBuffer` while
- * reporting success, and `stdio: 'inherit'`/`'ignore'` both behaved as
- * `'pipe'`. This server shells out to ssh, ssh-add and ssh-keygen on its main
- * paths, so those were reachable bugs rather than theoretical ones.
+ * The release-by-release notes on what each floor bump changed (or did not)
+ * here, and the four node:crypto gaps of oam 0.20.2 that once made `auto`
+ * Node-only (YawLabs/oam#489, closed in 0.21.1), live in CHANGELOG.md and the
+ * git history of this file, not in this header.
  *
  * SELECTION
  *   SSH_MCP_RUNTIME=auto   the default: newest usable oam, else Node. An oam
@@ -212,14 +137,15 @@
  *                          on PATH when THIS process is oam
  *   OAM_BIN=/path/to/oam   use this oam when it is usable, before discovery;
  *                          read only when oam is being looked for (`auto` or
- *                          `oam` on a Node host or a below-floor oam host)
+ *                          `oam` on a Node host or a below-floor oam host).
+ *                          A bare name (`oam`) is looked up on PATH.
  * The value is trimmed and case-insensitive; anything else behaves like `auto`.
  */
 
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, realpathSync, writeSync } from "node:fs";
 import { constants, homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -234,24 +160,13 @@ const OAM_MIN = [0, 23, 1];
 /**
  * Whether `auto` (the default mode) prefers a usable oam over Node.
  *
- * TRUE again as of oam 0.21.1, which closed all four node:crypto gaps that made
- * this false (YawLabs/oam#489). Re-measured on oam 0.23.1 against a local ssh2
- * server, identical to Node 26.14.0: an ed25519 key file, an ECDSA key file, a
- * server whose only host key is ed25519, and curve25519-sha256 key exchange all
- * complete an exec. ssh2's own probes report eddsaSupported = true and
- * curve25519Supported = true there. Also verified through this launcher on 0.23.1:
- * MCP initialize, tools/list (the same 21 tools) and tools/call on ssh_key_list,
- * ssh_config_lookup and ssh_agent_ensure (the last returning the same "agent
- * service not running" error result as on Node, the service being stopped there).
+ * TRUE as of oam 0.21.1, which closed the node:crypto gaps that made it false
+ * (YawLabs/oam#489); what was measured on the current floor is listed under
+ * MINIMUM OAM VERSION above.
  *
- * It was FALSE while 0.20.2 was the floor: crypto.verify threw on an Ed25519
- * private key, which turns off ssh2's ed25519 support, and signing with a SEC1 EC
- * private key threw, so ssh_exec failed for ed25519 and ECDSA key files and for
- * ed25519-only servers.
- *
- * Flip back to false only against a measured regression on the floor release --
- * and note that the "KNOWN LIMITS ON 0.20.2" block above no longer applies to the
- * current floor; 0.20.2 is now merely an older release the launcher passes over.
+ * Flip back to false only against a measured regression on the floor release.
+ * The false branch stays because src/tests/launcher.test.ts keeps it under test
+ * (runtimePlan with the flag forced), so flipping it is a one-line change.
  */
 const AUTO_PREFERS_OAM = true;
 
@@ -397,7 +312,11 @@ function errSync(message) {
 
 /**
  * Version text -> [major, minor, patch], or null when it holds no version.
- * A pre-release suffix (0.9.0-rc.1) truncates to its base version.
+ * A pre-release suffix (0.9.0-rc.1) is kept as the array's non-enumerable `pre`
+ * property ("-rc.1"), so the version still reads as its base -- [0, 9, 0] -- but
+ * atLeast ranks it BELOW that base, as semver does. It used to be dropped, so a
+ * release candidate of the floor release cleared the floor it precedes. Build
+ * metadata (`+...`) is not a pre-release and is ignored.
  *
  * Shared by the two places a version is read -- a discovered binary's
  * `oam --version` banner ("oam 0.15.1", via oamBanner) and the host's own
@@ -405,20 +324,28 @@ function errSync(message) {
  * version string means, or which floor it has to clear.
  */
 function parseVersion(text) {
-  const m = /(\d+)\.(\d+)\.(\d+)/.exec(text);
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  const m = /(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?/.exec(text);
+  if (!m) return null;
+  const version = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (m[4]) Object.defineProperty(version, "pre", { value: m[4] });
+  return version;
+}
+
+/** A parsed version back as text, its pre-release suffix included. */
+function showVersion(version) {
+  return `${version.join(".")}${version.pre ?? ""}`;
 }
 
 /**
  * `oam --version` output -> [major, minor, patch], or null unless it carries
- * oam's own banner ("oam 0.23.1" at the start of a line). Any x.y.z is NOT
+ * oam's own banner ("oam x.y.z" at the start of a line). Any x.y.z is NOT
  * enough: an OAM_BIN (or an oam.exe on disk) that is really another program --
  * node prints "v22.22.2" -- would clear the floor, and the launcher would then
  * spawn `<it> run dist/index.js`, which dies with no Node fallback because the
  * spawn itself succeeded. process.versions.oam needs no banner: only oam sets it.
  */
 function oamBanner(text) {
-  const m = /^oam\s+(\d+\.\d+\.\d+)/m.exec(text);
+  const m = /^oam\s+(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/m.exec(text);
   return m ? parseVersion(m[1]) : null;
 }
 
@@ -438,14 +365,18 @@ function oamVersion(cmd) {
   }
 }
 
-/** True when `v` is at least `min`, comparing major/minor/patch in order. */
+/**
+ * True when `v` is at least `min`, comparing major/minor/patch in order. On an
+ * equal base a pre-release (`pre`, see parseVersion) ranks below the release:
+ * with a floor of 1.2.3, 1.2.3-rc.1 does not clear it while 1.3.0-rc.1 does.
+ */
 function atLeast(v, min) {
   if (!v) return false;
   for (let i = 0; i < min.length; i++) {
     if (v[i] > min[i]) return true;
     if (v[i] < min[i]) return false;
   }
-  return true;
+  return !v.pre || Boolean(min.pre);
 }
 
 /**
@@ -518,6 +449,9 @@ function findOamShim() {
 /**
  * Oldest Node the server supports: package.json `engines.node` (">=18"). A
  * stale Node earlier on PATH must not be the one an oam host hands off to.
+ * @hono/node-server, under the MCP SDK, declares node >=20, but it serves the
+ * SDK's HTTP transports and this stdio server never loads it, so it does not
+ * set this floor (launcher-path.test.ts pins that reasoning).
  */
 const NODE_MIN = [18, 0, 0];
 
@@ -587,8 +521,33 @@ function findNodeOnPath() {
 function unusableReason(path, version, label = path) {
   const min = OAM_MIN.join(".");
   return version
-    ? `${label} is oam ${version.join(".")}, older than ${min}`
+    ? `${label} is oam ${showVersion(version)}, older than ${min}`
     : `${label} could not be run, or did not report a version this launcher understands`;
+}
+
+/** True for a command name with no directory (or, on Windows, drive) part. */
+function isBareName(value) {
+  return !(isWin ? /[\\/:]/ : /\//).test(value);
+}
+
+/**
+ * OAM_BIN as the path of an existing file, or null.
+ *
+ * A value with a directory part is a path, taken as given (relative to the cwd).
+ * A bare name ("oam", "oam.exe") is looked up on PATH as a shell would -- on
+ * Windows with `.exe` added when it has no extension, the one form this
+ * launcher can spawn (see discoverOamPaths) -- and only then in the cwd. It used
+ * to be checked against the cwd alone, so OAM_BIN=oam with oam on PATH was
+ * reported as "does not exist".
+ */
+function resolveOamBin(value) {
+  if (!isBareName(value)) return existsSync(value) ? value : null;
+  const name = isWin && !/\.[^.]+$/.test(value) ? `${value}.exe` : value;
+  for (const dir of pathEntries(process.env.PATH ?? "", isWin)) {
+    const candidate = join(dir, name);
+    if (existsSync(candidate)) return candidate;
+  }
+  return existsSync(name) ? resolve(name) : null;
 }
 
 /**
@@ -605,20 +564,24 @@ function chooseOam() {
   let overrideNote = null;
   let overrideMissing = false;
   const passedOver = [];
+  const overridePath = override ? resolveOamBin(override) : null;
   if (override) {
-    if (!existsSync(override)) {
-      overrideNote = `OAM_BIN=${override} does not exist`;
+    if (!overridePath) {
+      overrideNote = isBareName(override)
+        ? `OAM_BIN=${override} was not found on PATH (give the full path to the oam binary)`
+        : `OAM_BIN=${override} does not exist`;
       overrideMissing = true;
     } else {
-      const version = oamVersion(override);
+      const version = oamVersion(overridePath);
       if (atLeast(version, OAM_MIN)) {
-        return { chosen: { path: override, version }, overrideNote, skipped: [], passedOver, overrideMissing };
+        return { chosen: { path: overridePath, version }, overrideNote, skipped: [], passedOver, overrideMissing };
       }
-      overrideNote = unusableReason(override, version, `OAM_BIN=${override}`);
+      const label = overridePath === override ? `OAM_BIN=${override}` : `OAM_BIN=${override} (${overridePath})`;
+      overrideNote = unusableReason(overridePath, version, label);
       passedOver.push(version);
     }
   }
-  const overrideKey = override ? pathKey(override) : null;
+  const overrideKey = overridePath ? pathKey(overridePath) : null;
   const candidates = discoverOamPaths()
     .filter((path) => pathKey(path) !== overrideKey)
     .map((path) => ({ path, version: oamVersion(path) }));
@@ -918,6 +881,10 @@ async function launchChild(cmd, args, onLaunchFailed) {
   child.on("spawn", () => {
     spawned = true;
     if (piped) {
+      // A host that has closed its end makes these writes fail (EPIPE). Unheard,
+      // that error is an uncaught exception and the launcher exits 1 instead of
+      // with the child's status; the child's own exit is what decides it.
+      ignoreStreamErrors();
       process.stdin.pipe(child.stdin);
       child.stdout.pipe(process.stdout);
       child.stderr.pipe(process.stderr);
@@ -939,20 +906,63 @@ async function launchChild(cmd, args, onLaunchFailed) {
   // resulting EPIPE is not worth crashing over.
   child.stdin?.on("error", () => {});
 
-  // Piped: wait for 'close', so the child's last stdout bytes are copied out
-  // before this process exits. Inherited: 'exit' is enough, the fds were never
-  // ours to drain. Either way, only for a child that actually ran -- see the
-  // 'spawn' handler above.
+  // Piped: wait for 'close', so the child's stdout has reached EOF and every
+  // chunk has been handed to process.stdout -- and then for process.stdout and
+  // stderr to FLUSH them (exitAfterFlush): 'close' does not mean they were
+  // written, an async pipe can still hold them queued, and process.exit drops
+  // that queue. Inherited: 'exit' is enough, the fds were never ours to drain.
+  // Either way, only for a child that actually ran -- see the 'spawn' handler
+  // above.
   child.on(piped ? "close" : "exit", (code, signal) => {
     if (!spawned) return;
     relay.settled();
     // Mirror the child's fate: a signal death becomes 128+n so callers see a
     // conventional shell exit status rather than a bare 0.
-    if (signal) {
-      process.exit(128 + (constants.signals[signal] ?? 15));
-    }
-    process.exit(code ?? 0);
+    const status = signal ? 128 + (constants.signals[signal] ?? 15) : (code ?? 0);
+    if (piped) exitAfterFlush(status);
+    else process.exit(status);
   });
+}
+
+/**
+ * Keep a write error on this process's stdout/stderr (EPIPE from a host that has
+ * stopped reading) from becoming an uncaught exception. Idempotent.
+ */
+function ignoreStreamErrors() {
+  for (const stream of [process.stdout, process.stderr]) {
+    if (!stream.listeners("error").includes(swallow)) stream.on("error", swallow);
+  }
+}
+function swallow() {}
+
+/**
+ * Bound on waiting for piped output to flush before exiting: a host that has
+ * stopped reading its pipe must not keep this process alive forever.
+ */
+const FLUSH_TIMEOUT_MS = 5_000;
+
+/**
+ * process.exit(status) once everything already queued on stdout and stderr has
+ * been written. An empty write's callback runs after every write queued before
+ * it (a stream completes its writes in order), and runs with an error on a
+ * broken pipe, so either way the wait ends.
+ */
+function exitAfterFlush(status) {
+  ignoreStreamErrors();
+  let pending = 2;
+  const done = () => {
+    pending -= 1;
+    if (pending === 0) process.exit(status);
+  };
+  // Not unref'd: the loop must not run dry and exit 0 before the status is set.
+  setTimeout(() => process.exit(status), FLUSH_TIMEOUT_MS);
+  for (const stream of [process.stdout, process.stderr]) {
+    try {
+      stream.write("", done);
+    } catch {
+      done();
+    }
+  }
 }
 
 /**
@@ -1008,7 +1018,7 @@ async function discoverAndServe() {
   const { chosen, overrideNote, skipped, passedOver, overrideMissing } = chooseOam();
 
   if (chosen) {
-    if (overrideNote) errSync(`ssh-mcp: ${overrideNote}; using ${chosen.path} (oam ${chosen.version.join(".")}).\n`);
+    if (overrideNote) errSync(`ssh-mcp: ${overrideNote}; using ${chosen.path} (oam ${showVersion(chosen.version)}).\n`);
     // `--` separates oam's own flags from the script's argv, so `ssh-mcp
     // --version` and any host-supplied flags survive the hop unchanged.
     await launchChild(chosen.path, ["run", SERVER_ENTRY, "--", ...process.argv.slice(2)], async (err) => {
