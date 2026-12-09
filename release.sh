@@ -31,7 +31,18 @@
 # =============================================================================
 
 set -euo pipefail
-trap 'echo -e "\n\033[0;31m  x Release failed at line $LINENO (exit code $?)\033[0m"' ERR
+# The failure banner. The ERR trap names the line of a failure at the top
+# level; functions do not inherit it, so a failure inside one (a hook refusing
+# the step-3 commit, a rejected step-4 push) used to end the run with only the
+# tool's own message. The EXIT trap covers that: any non-zero exit nothing has
+# reported yet gets a banner. Not `set -E`: bash clears -e inside $(...), so an
+# inherited ERR trap printed a false "Release failed" banner INTO the captured
+# value whenever a substitution tolerated a failing command, and the run went
+# on. fail() and the usage exit set RELEASE_FAIL_REPORTED, having said what is
+# wrong already. Both banners go to stderr, never into a captured value.
+RELEASE_FAIL_REPORTED=""
+trap 'RELEASE_EXIT=$?; RELEASE_FAIL_REPORTED=1; echo -e "\n\033[0;31m  x Release failed at line $LINENO (exit code $RELEASE_EXIT)\033[0m" >&2' ERR
+trap 'RELEASE_EXIT=$?; if [ "$RELEASE_EXIT" -ne 0 ] && [ -z "$RELEASE_FAIL_REPORTED" ]; then echo -e "\n\033[0;31m  x Release aborted (exit code $RELEASE_EXIT) -- see the error above\033[0m" >&2; fi' EXIT
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -42,7 +53,7 @@ NC='\033[0m'
 step() { echo -e "\n${CYAN}=== [$1/$TOTAL_STEPS] $2 ===${NC}"; }
 info() { echo -e "${GREEN}  + $1${NC}"; }
 warn() { echo -e "${YELLOW}  ! $1${NC}"; }
-fail() { echo -e "${RED}  x $1${NC}"; exit 1; }
+fail() { echo -e "${RED}  x $1${NC}"; RELEASE_FAIL_REPORTED=1; exit 1; }
 
 # --- CHANGELOG promotion (ported from aws-mcp, originally ctxlint) ----------
 # This script had no changelog handling at all: it never promoted the
@@ -142,8 +153,10 @@ promote_changelog() {
   if changelog_nonempty "$(changelog_section "Unreleased")"; then
     # Rewrite only the FIRST [Unreleased] heading: a stray later mention (a link
     # reference, a quoted example) must not become a second, bogus heading.
-    awk -v repl="$heading" '
-      !promoted && index($0, "## [Unreleased]") == 1 { print "## [Unreleased]"; print ""; print repl; promoted=1; next }
+    # Text goes in through ENVIRON, never awk -v: -v runs escape processing on
+    # its value, so a backslash in it would be mangled.
+    HEADING="$heading" awk '
+      !promoted && index($0, "## [Unreleased]") == 1 { print "## [Unreleased]"; print ""; print ENVIRON["HEADING"]; promoted=1; next }
       { print }
     ' CHANGELOG.md > "$tmp" || { rm -f "$tmp"; fail "CHANGELOG.md promotion failed"; }
     info "CHANGELOG.md: promoted [Unreleased] -> [${VERSION}] ${dash} ${today}"
@@ -152,7 +165,11 @@ promote_changelog() {
     warn "CHANGELOG.md has no [Unreleased] content -- writing [${VERSION}] from the commit subjects since ${prev:-the first commit}; edit it if they undersell the release"
     # Insert below an empty [Unreleased] heading, else above the first version
     # heading, else at the end of the file.
-    awk -v heading="$heading" -v body="$body" '
+    # ENVIRON, not awk -v: -v runs escape processing on its value, and this
+    # repo's subjects name Windows paths -- `\\.\pipe\x` came out as `\.pipex`
+    # in CHANGELOG.md and so in the step-6 release notes.
+    HEADING="$heading" BODY="$body" awk '
+      BEGIN { heading = ENVIRON["HEADING"]; body = ENVIRON["BODY"] }
       !done && index($0, "## [Unreleased]") == 1 { print; print ""; print heading; print ""; print body; done=1; next }
       !done && /^## \[/ { print heading; print ""; print body; print ""; done=1 }
       { print }
@@ -863,6 +880,58 @@ if [ "${SKIP_LINT:-}" = "1" ]; then
   }
 fi
 
+# sync_server_json: step 2. server.json is published to the MCP Registry in
+# step 7 and carries the version on the top level AND on every package entry;
+# assert_release_state refuses at step 4 unless both match. It runs on every
+# run, not only when package.json was bumped, so a resume whose package.json
+# was bumped by an earlier invocation still syncs it -- otherwise
+# mcp-publisher re-publishes the previous version and gets 400 "cannot
+# publish duplicate version". Idempotent: a server.json already in sync on
+# every field is not rewritten, so a clean re-run leaves no working-tree dirt.
+#
+# The skip used to read only the top-level .version, and the rewrite set only
+# packages[0]: a stale package version sailed through here and was refused
+# at step 4, after the commit and tag. And jq's output goes through tr: the
+# native Windows jq writes CRLF, which left a CRLF server.json in the tree and
+# a git warning on every bump commit.
+sync_server_json() {
+  [ -f server.json ] || return 0
+  if jq -e --arg v "$VERSION" '.version == $v and all(.packages[]?; .version == $v)' server.json >/dev/null 2>&1; then
+    return 0
+  fi
+  jq --arg v "$VERSION" '.version = $v | if .packages then .packages |= map(.version = $v) else . end' server.json \
+    | tr -d '\r' > server.tmp || { rm -f server.tmp; fail "server.json sync failed -- is it valid JSON?"; }
+  mv server.tmp server.json
+  info "server.json synced to $VERSION"
+}
+
+# assert_packed_files: step 5, before the publish. The tarball is the dist/
+# step 1 built, linted, tested and graded -- `npm publish --ignore-scripts`
+# keeps prepublishOnly from rebuilding it into a second, unchecked build --
+# so this checks that build's file list: every bin, exports and main/types
+# target in package.json, plus dist/index.js (the CLI the bin launcher runs),
+# must be in it. dist/server.js is the package's only exports entry and
+# nothing else in the release looks at it.
+assert_packed_files() {
+  local listing missing
+  listing=$(npm pack --dry-run --json --ignore-scripts) \
+    || fail "npm pack --dry-run failed -- cannot check what the npm tarball would ship"
+  missing=$(printf '%s' "$listing" | node -e '
+    const fs = require("fs");
+    const packed = new Set(JSON.parse(fs.readFileSync(0, "utf8")).flatMap((p) => p.files.map((f) => f.path.replace(/\\/g, "/"))));
+    const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+    const want = new Set(["dist/index.js"]);
+    const walk = (v) => {
+      if (typeof v === "string") want.add(v.replace(/^\.\//, ""));
+      else if (v && typeof v === "object") Object.values(v).forEach(walk);
+    };
+    [pkg.bin, pkg.exports, pkg.main, pkg.types].forEach(walk);
+    console.log([...want].filter((f) => !packed.has(f)).join(" "));
+  ') || fail "Could not read the npm pack --dry-run listing"
+  [ -z "$missing" ] || fail "The npm tarball would ship without: $missing -- run 'npm run build' and re-run the release"
+  info "npm tarball carries every entry point package.json names"
+}
+
 TOTAL_STEPS=8
 
 VERSION="${1:-}"
@@ -870,6 +939,7 @@ VERSION="${1:-}"
 if [ -z "$VERSION" ]; then
   echo "Usage: ./release.sh <version>"
   echo "  e.g. ./release.sh 0.9.1"
+  RELEASE_FAIL_REPORTED=1
   exit 1
 fi
 
@@ -904,10 +974,12 @@ if [ "$CURRENT_VERSION" != "$VERSION" ]; then
   echo ""
   echo -e "${YELLOW}About to release v${VERSION}. This will:${NC}"
   echo "  1. Run lint, typecheck, build, tests, the MCP compliance gate and the oam and Yaw MCP floor checks"
-  echo "  2. Bump version in package.json"
+  echo "  2. Bump the version in package.json and server.json, and add the CHANGELOG.md entry"
   echo "  3. Commit, tag, and push"
-  echo "  4. Publish to npm"
-  echo "  5. Create GitHub release"
+  echo "  4. Publish to npm (the build from step 1)"
+  echo "  5. Create the GitHub release"
+  echo "  6. Publish to the MCP Registry (needs MCP_REGISTRY_TOKEN)"
+  echo "  7. Verify that npm serves the version and the GitHub release exists"
   echo ""
   if [ -t 0 ]; then
     read -p "Continue? (y/N) " -n 1 -r
@@ -962,10 +1034,9 @@ info "All checks passed"
 # Step 2: Bump version
 step 2 "Bump version to $VERSION"
 
-# Re-read CURRENT_VERSION from disk here, not the value captured at script-start:
-# `npm version` below mutates package.json, and a stale cached value would make
-# the skip-logic here disagree with the file's actual state on a resume run.
-# Matches the discipline in mcp-hosting's release.sh (dafdc9f).
+# Re-read the version from disk here, not the value captured at script-start:
+# on a resume an earlier run may already have bumped package.json, and the
+# skip check below must agree with the file's actual state.
 CURRENT_VERSION=$(node -p "require('./package.json').version")
 
 if [ "$CURRENT_VERSION" = "$VERSION" ]; then
@@ -973,26 +1044,10 @@ if [ "$CURRENT_VERSION" = "$VERSION" ]; then
 else
   npm version "$VERSION" --no-git-tag-version
   info "package.json updated"
-  # Reflect the post-bump value so the display below ("v${VERSION} released")
-  # and any later steps that consult CURRENT_VERSION see the truth on disk.
-  CURRENT_VERSION="$VERSION"
 fi
 
-# server.json is published to the MCP Registry in step 7 and must match the
-# tag's version. This runs UNCONDITIONALLY (not inside the bump else above)
-# so a resume run where package.json was bumped in a prior invocation still
-# syncs server.json -- otherwise mcp-publisher tries to re-publish the
-# previous version and gets 400 "cannot publish duplicate version".
-# Idempotent: the inner if skips the write when server.json is already in
-# sync, so a clean re-run produces no working-tree dirt.
-if [ -f server.json ]; then
-  CURRENT_SERVER_VERSION=$(jq -r '.version' server.json 2>/dev/null || echo "")
-  if [ "$CURRENT_SERVER_VERSION" != "$VERSION" ]; then
-    jq --arg v "$VERSION" '.version = $v | .packages[0].version = $v' server.json > server.tmp
-    mv server.tmp server.json
-    info "server.json synced to $VERSION"
-  fi
-fi
+# UNCONDITIONALLY, not inside the bump else above -- see sync_server_json.
+sync_server_json
 
 # Promote the heading BEFORE the bump commit, so the rewrite is committed
 # with the version bump rather than left dirty in the working tree.
@@ -1021,6 +1076,10 @@ if npm_version_live; then NPM_VERSION="$VERSION"; else NPM_VERSION=""; fi
 if [ "$NPM_VERSION" = "$VERSION" ]; then
   info "Already published to npm -- skipping"
 else
+  # Publish the dist/ step 1 checked, not a rebuild: --ignore-scripts below
+  # skips prepublishOnly's `npm run build` (package.json defines no other
+  # publish lifecycle script), and this checks that build's file list first.
+  assert_packed_files
   # Retry only on EOTP/EAUTH/OTP for fresh WebAuthn sessions; npm's E403
   # "cannot publish over" means the version is already there; fail fast on
   # everything else.
@@ -1029,7 +1088,7 @@ else
   NPM_ALREADY_THERE=false
   while true; do
     PUBLISH_LOG=$(mktemp)
-    if npm publish --access public 2>&1 | tee "$PUBLISH_LOG"; then
+    if npm publish --access public --ignore-scripts 2>&1 | tee "$PUBLISH_LOG"; then
       rm -f "$PUBLISH_LOG"
       break
     fi
@@ -1096,7 +1155,10 @@ else
   # mcp-compliance hit it at 62kB. A file has no such limit anywhere.
   NOTES_FILE=$(mktemp)
   printf '%s\n' "$NOTES" > "$NOTES_FILE"
+  # --verify-tag: refuse rather than let gh mint a missing tag at the default
+  # branch's tip, which need not be the commit npm published.
   gh release create "v${VERSION}" \
+    --verify-tag \
     --title "v${VERSION}" \
     --notes-file "$NOTES_FILE"
   rm -f "$NOTES_FILE"
