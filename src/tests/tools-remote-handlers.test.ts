@@ -1225,7 +1225,7 @@ describe("the zod numeric boundaries are the only guard between 'omitted' and an
     }
   });
 
-  it("every tool taking a timeout shares ONE schema: a positive integer", () => {
+  it("every tool taking a timeout shares ONE schema: a positive integer no larger than 2^31-1", () => {
     const named = toolsDeclaring("timeout");
     expect(named).toEqual(expect.arrayContaining(["ssh_exec", "ssh_multi_exec", "ssh_find", "ssh_tail"]));
     for (const tool of named) {
@@ -1233,12 +1233,17 @@ describe("the zod numeric boundaries are the only guard between 'omitted' and an
       for (const good of [1, 5000, 600000]) {
         expect(timeout.safeParse(good).success, `${tool} should accept timeout ${good}`).toBe(true);
       }
-      for (const bad of [0, -1, 1.5, "5000"]) {
+      // 2_147_483_648 and up: Node's setTimeout turns any delay above 2^31-1 into 1 ms
+      // (TimeoutOverflowWarning), so exec() tore the channel down at once and reported
+      // "Command timed out after 3000000000ms" for a caller meaning "effectively no limit".
+      for (const bad of [0, -1, 1.5, "5000", 2_147_483_648, 3_000_000_000, 999_999_999_999]) {
         expect(timeout.safeParse(bad).success, `${tool} should reject timeout ${String(bad)}`).toBe(false);
       }
       expect(timeout.safeParse(undefined).success).toBe(true);
-      // No upper bound, deliberately: a long-running command is a legitimate use.
+      // A long-running command is a legitimate use: anything up to the timer ceiling
+      // (about 24.8 days) is accepted.
       expect(timeout.safeParse(86_400_000).success).toBe(true);
+      expect(timeout.safeParse(2_147_483_647).success).toBe(true);
     }
   });
 

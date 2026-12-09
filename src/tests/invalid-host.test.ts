@@ -132,6 +132,17 @@ function expectNothingTouched(): void {
 // The diagnostic / env tools (ssh_diagnose, ssh_test, ssh_config_lookup,
 // ssh_known_hosts_fix, ssh_git_check) validate their host themselves and never dial
 // through the pool, so they are not this file's subject.
+// The agent tools (ssh_agent_ensure, ssh_key_list, ssh_key_load) take an OPTIONAL host
+// only to pick the agent its ssh_config IdentityAgent names; they never dial either.
+const AGENT_TOOLS = ["ssh_agent_ensure", "ssh_key_list", "ssh_key_load"];
+const LOCAL_HOST_TOOLS = [
+  "ssh_diagnose",
+  "ssh_test",
+  "ssh_config_lookup",
+  "ssh_known_hosts_fix",
+  "ssh_git_check",
+  ...AGENT_TOOLS,
+];
 const REMOTE_TOOLS: Record<string, Record<string, unknown>> = {
   ssh_exec: { command: "uptime" },
   ssh_read_file: { path: "/etc/hostname" },
@@ -163,8 +174,9 @@ describe("a remote tool refuses an invalid host before any lookup or dial", () =
   it("covers every pool-backed tool, not only ssh_exec", async () => {
     const tools = (await mcp.listTools()).tools;
     const withHost = tools.filter((t) => t.inputSchema.properties && "host" in t.inputSchema.properties);
-    // Guard against a new remote tool escaping this list unnoticed.
-    const localTools = ["ssh_diagnose", "ssh_test", "ssh_config_lookup", "ssh_known_hosts_fix", "ssh_git_check"];
+    // Guard against a new remote tool escaping this list unnoticed. LOCAL_HOST_TOOLS take
+    // a `host` too but never dial through the pool (pinned below).
+    const localTools = LOCAL_HOST_TOOLS;
     expect(withHost.map((t) => t.name).filter((n) => !localTools.includes(n))).toEqual(
       expect.arrayContaining(Object.keys(REMOTE_TOOLS)),
     );
@@ -175,6 +187,16 @@ describe("a remote tool refuses an invalid host before any lookup or dial", () =
       expect(result.isError, name).toBe(true);
       expect(textOf(result), name).toContain('Invalid SSH host "-oProxyCommand=x"');
     }
+    expectNothingTouched();
+  });
+
+  it.each(AGENT_TOOLS)("%s validates its optional host itself, before any spawn or dial", async (name) => {
+    // The agent tools' `host` only names whose ssh_config IdentityAgent applies; it goes
+    // to `ssh -G` argv, so the argv gate (isValidHostname) refuses it, not the pool.
+    const args = name === "ssh_key_load" ? { keyPath: "/tmp/does-not-matter" } : {};
+    const result = await call(name, { host: "-oProxyCommand=x", ...args });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('Invalid hostname: "-oProxyCommand=x"');
     expectNothingTouched();
   });
 

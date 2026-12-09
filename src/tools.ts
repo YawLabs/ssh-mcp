@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { diagnose } from "./diagnose.js";
+import { diagnose, isValidSshHost, type SshGTarget } from "./diagnose.js";
 import {
   checkGitSsh,
   configLookup,
@@ -56,13 +56,19 @@ const PasswordSchema = z
   .describe(
     "SSH password. STRONGLY prefer key-based auth (privateKeyPath or ssh-agent). Passwords pass through MCP protocol frames as plaintext and may be logged by the transport or host process.",
   );
+// Node's timers hold a signed 32-bit delay: anything above 2^31-1 ms (about 24.8 days)
+// becomes 1 ms with a TimeoutOverflowWarning, so exec() tore a command down at once and
+// reported "Command timed out after 3000000000ms" to a caller meaning "no real limit".
+// Refused here, with a clear schema error, rather than clamped silently.
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const TimeoutSchema = z
   .number()
   .int()
   .positive()
+  .max(MAX_TIMEOUT_MS)
   .optional()
   .describe(
-    "Command timeout in milliseconds (default: 30000). Also the longest the call waits for a free connection-pool slot (SSH_MCP_MAX_POOL_SIZE, default 100) before the command starts; the wait and the command are bounded separately.",
+    "Command timeout in milliseconds (default: 30000). Also the longest the call waits for a free connection-pool slot (SSH_MCP_MAX_POOL_SIZE, default 100) before the command starts; the wait and the command are bounded separately. At most 2147483647 (about 24.8 days), the largest delay a Node timer can hold.",
   );
 
 const EnvSchema = z
@@ -79,6 +85,65 @@ const connectionParams = {
   privateKeyPath: KeyPathSchema,
   password: PasswordSchema,
 };
+
+// The agent tools' optional `host`: the host the caller is about to connect to. When its
+// ssh_config IdentityAgent (from `ssh -G`, resolved as ssh_exec resolves it) names a
+// socket that answers, that is the agent checked, loaded into, or listed against: the
+// connection path offers that agent INSTEAD of $SSH_AUTH_SOCK, never as well
+// (resolveAgentSocket, ssh.ts). `username` / `port` are the login and port ssh_exec will
+// use, which a `Match user` block or %r / %p in IdentityAgent depends on.
+const AgentHostSchema = z
+  .string()
+  .optional()
+  .describe(
+    "The host you are about to connect to (optional). If its ~/.ssh/config sets IdentityAgent, that is the only agent SSH connections to it offer (none for `IdentityAgent none`), so that agent is used here; if it does not answer, the SSH_AUTH_SOCK agent (on Windows, the OpenSSH agent service) is used instead and the result notes that connections will not see that agent's keys. Without host, the SSH_AUTH_SOCK agent (on Windows, the OpenSSH agent service) is used.",
+  );
+const AgentUsernameSchema = z
+  .string()
+  .optional()
+  .describe(
+    "With host: the username you will connect as, since a `Match user` block in ~/.ssh/config can set IdentityAgent. Omit it when the connection will give no username.",
+  );
+const AgentPortSchema = PortSchema.describe(
+  "With host: the port you will connect to, since %p in IdentityAgent and a `Match` on it depend on it. Omit it when the connection will give no port.",
+);
+const agentParams = { host: AgentHostSchema, username: AgentUsernameSchema, port: AgentPortSchema };
+
+type AgentToolError = { content: { type: "text"; text: string }[]; isError: true };
+const agentToolError = (text: string): AgentToolError => ({ content: [{ type: "text", text }], isError: true });
+
+/**
+ * Validates an agent tool's host / username / port and returns the arguments for
+ * ensureAgent / listSshKeysDetailed / loadKey: `[]` with no host, `[host]` with no login
+ * or port, else `[host, target]` (the sshGArgs target ssh_exec's resolution uses). Hosts
+ * are gated as the connection path gates them (isValidSshHost: a bare IPv6 literal and an
+ * IDN connect, so they are accepted), and a leading-dash login is refused as
+ * resolveConfig refuses it.
+ */
+function agentToolArgs(params: {
+  host?: string;
+  username?: string;
+  port?: number;
+}): { error: AgentToolError } | { args: [host?: string, target?: SshGTarget] } {
+  const { host, username, port } = params;
+  if (host === undefined) {
+    if (username !== undefined || port !== undefined) {
+      return {
+        error: agentToolError(
+          "`username` and `port` apply only with `host`: they pick the IdentityAgent ~/.ssh/config sets for that host.",
+        ),
+      };
+    }
+    return { args: [] };
+  }
+  if (!isValidSshHost(host)) return { error: agentToolError(`Invalid hostname: "${host}"`) };
+  if (username?.startsWith("-")) return { error: agentToolError(`Invalid username: "${username}"`) };
+  const target: SshGTarget = {
+    ...(username !== undefined ? { user: username } : {}),
+    ...(port !== undefined ? { port } : {}),
+  };
+  return { args: Object.keys(target).length > 0 ? [host, target] : [host] };
+}
 
 // The `timeout` default every command-running tool falls back to (see TimeoutSchema).
 const DEFAULT_TIMEOUT_MS = 30000;
@@ -531,10 +596,12 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
 
   server.tool(
     "ssh_agent_ensure",
-    "Ensure ssh-agent is running and reachable. Starts a new agent if needed and sets environment variables so subsequent SSH operations work. Use this FIRST when SSH operations fail with agent-related errors.",
-    {},
-    async () => {
-      const result = await ensureAgent();
+    "Ensure an ssh-agent is running and reachable. On Unix, if none answers, starts an ssh-agent scoped to this server (stopped when the server shuts down normally) and points this server's SSH_AUTH_SOCK at it. On Windows nothing is started: it reports how to start the OpenSSH agent service. Pass `host` (and the username / port you will connect with) when ~/.ssh/config may set an IdentityAgent for it, so the agent SSH connections to it actually offer is the one checked. Use this FIRST when SSH operations fail with agent-related errors.",
+    agentParams,
+    async (params) => {
+      const resolved = agentToolArgs(params);
+      if ("error" in resolved) return resolved.error;
+      const result = await ensureAgent(...resolved.args);
       const lines: string[] = [];
       lines.push(result.message);
       if (result.socket) lines.push(`Socket: ${result.socket}`);
@@ -553,21 +620,28 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
 
   server.tool(
     "ssh_key_list",
-    "List all SSH private keys in ~/.ssh/ with their type, fingerprint, and whether they are loaded in the agent. Use this to find which keys are available and which ones need to be loaded. Reports isError only when ~/.ssh exists but could not be read -- an absent or empty ~/.ssh is a successful answer with a ssh-keygen hint.",
-    {},
+    'List all SSH private keys in ~/.ssh/ with their type, fingerprint, and whether they are loaded in the agent. Pass `host` (and the username / port you will connect with) when ~/.ssh/config may set an IdentityAgent for it, so "loaded" means loaded in the agent SSH connections to it offer. Use this to find which keys are available and which ones need to be loaded. Reports isError only when ~/.ssh exists but could not be read -- an absent or empty ~/.ssh is a successful answer with a ssh-keygen hint.',
+    agentParams,
     READ_ONLY_LOCAL,
-    async () => {
+    async (params) => {
+      const resolved = agentToolArgs(params);
+      if ("error" in resolved) return resolved.error;
       // Three different situations all produce zero keys and only one of them is fixed by
       // running ssh-keygen, so each gets its own message and its own isError. Telling an
       // operator whose ~/.ssh is unreadable to "generate a key" sends them the wrong way.
-      const listing = await listSshKeysDetailed();
+      const listing = await listSshKeysDetailed(...resolved.args);
 
       if (listing.status === "unreadable") {
+        // On Windows the cause is an NTFS ACL, which ls / chmod cannot show or change.
+        const check =
+          process.platform === "win32"
+            ? `Check that it is a directory and that your account can read it: icacls "${listing.dir}"`
+            : `Check that it is a directory and that you own it: ls -ld ${listing.dir}, then chmod 700 ${listing.dir}`;
         return {
           content: [
             {
               type: "text",
-              text: `Could not read ${listing.dir}: ${listing.reason}. This is NOT "no keys" -- the directory exists but could not be listed. Check that it is a directory and that you own it: ls -ld ${listing.dir}, then chmod 700 ${listing.dir}.`,
+              text: `Could not read ${listing.dir}: ${listing.reason}. This is NOT "no keys" -- the directory exists but could not be listed. ${check}.`,
             },
           ],
           isError: true,
@@ -587,12 +661,15 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
       }
 
       const keys = listing.keys;
+      // ssh_config's IdentityAgent for `host` names an agent that did not answer (or none),
+      // so the LOADED column below is not about the agent ssh_exec offers.
+      const caveat = listing.caveat === undefined ? "" : `\n${listing.caveat}`;
       if (keys.length === 0) {
         return {
           content: [
             {
               type: "text",
-              text: 'No SSH private keys found in ~/.ssh/. Generate one: ssh-keygen -t ed25519 -C "your@email.com"',
+              text: `No SSH private keys found in ~/.ssh/. Generate one: ssh-keygen -t ed25519 -C "your@email.com"${caveat}`,
             },
           ],
           isError: false,
@@ -607,36 +684,53 @@ export function registerTools(server: McpServer, pool?: ConnectionPool) {
         if (key.fingerprint) lines.push(`  Fingerprint: ${key.fingerprint}`);
         lines.push("");
       }
+      if (listing.caveat !== undefined) lines.push(listing.caveat);
       return { content: [{ type: "text", text: lines.join("\n") }], isError: false };
     },
   );
 
   server.tool(
     "ssh_key_load",
-    "Load an SSH private key into the running agent. Ensures the agent is running first. Use this after listing local keys shows one that is not loaded.",
+    "Load an SSH private key into the running agent. Ensures the agent is running first. Pass `host` (and the username / port you will connect with) when ~/.ssh/config may set an IdentityAgent for it, so the key goes into the agent SSH connections to it offer. Use this after listing local keys shows one that is not loaded.",
     {
       keyPath: z.string().describe("Path to the SSH private key to load (e.g. ~/.ssh/id_ed25519)"),
+      ...agentParams,
     },
-    async ({ keyPath }) => {
-      const result = await loadKey(keyPath);
+    async ({ keyPath, ...params }) => {
+      const resolved = agentToolArgs(params);
+      if ("error" in resolved) return resolved.error;
+      const result = await loadKey(keyPath, ...resolved.args);
       return { content: [{ type: "text", text: result.message }], isError: result.status === "error" };
     },
   );
 
   server.tool(
     "ssh_config_lookup",
-    "Resolve the effective SSH configuration for a host. Shows hostname, user, port, identity files, proxy settings, and every value of the repeatable options (LocalForward, RemoteForward, DynamicForward, CertificateFile, SendEnv, SetEnv) from ~/.ssh/config. Use this to understand how SSH will connect to a host.",
+    "Resolve the effective SSH configuration for a host. Shows hostname, user, port, identity files, proxy settings, and every value of the repeatable options (LocalForward, RemoteForward, DynamicForward, CertificateFile, SendEnv, SetEnv) from ~/.ssh/config. Use this to understand how SSH will connect to a host; pass the username and port the connection will use, since a `Match user` block and %r / %p in ~/.ssh/config resolve against them.",
     {
       host: HostSchema,
+      username: UsernameSchema,
+      port: PortSchema,
     },
     READ_ONLY_LOCAL,
-    async ({ host }) => {
-      const result = await configLookup(host);
+    async ({ host, username, port }) => {
+      // `ssh -G -l <user> -p <port>`, as ssh_exec's own resolution runs it, so a `Match
+      // user` block and %r / %p resolve for the login and port that will actually be used.
+      // Neither given: the bare `ssh -G <host>`.
+      const target = {
+        ...(username !== undefined ? { user: username } : {}),
+        ...(port !== undefined ? { port } : {}),
+      };
+      const given = Object.keys(target).length > 0;
+      const result = given ? await configLookup(host, target) : await configLookup(host);
       if ("error" in result) {
         return { content: [{ type: "text", text: result.error }], isError: true };
       }
 
-      const lines: string[] = [`SSH config for "${host}":`, ""];
+      const as = [username !== undefined ? `as user ${username}` : "", port !== undefined ? `port ${port}` : ""]
+        .filter(Boolean)
+        .join(", ");
+      const lines: string[] = [`SSH config for "${host}"${as ? ` (${as})` : ""}:`, ""];
       // Labels in ssh_config(5) spelling (canonicalSshKeyword), as the caller writes
       // them in ~/.ssh/config; `ssh -G` itself prints every keyword lowercase.
       lines.push(`  ${canonicalSshKeyword("hostname")}: ${result.hostname}`);

@@ -805,29 +805,29 @@ describe("command policy fails CLOSED when any pattern in a configured list is m
 
 describe("ssh_multi_exec surfaces the signal that killed a remote command", () => {
   // A signal-killed command comes back as `code: -1` -- the same sentinel exec() uses for
-  // "channel closed with no exit code". ssh_exec prints `[signal: TERM]` to disambiguate;
+  // "channel closed with no exit code". ssh_exec prints `[signal: SIGTERM]` to disambiguate;
   // ssh_multi_exec dropped it twice over (MultiExecResult had no field, the formatter had
   // no line), leaving a bare `[exit code: -1]`.
   it("prints [signal: ...] above the exit code", async () => {
     execSpy.mockImplementationOnce(async (_c: unknown, command: string) => {
       recorder.commands.push(command);
-      return { stdout: "", stderr: "", code: -1, signal: "TERM" };
+      return { stdout: "", stderr: "", code: -1, signal: "SIGTERM" };
     });
     const { handler } = getTool("ssh_multi_exec");
     const result = await handler({ hosts: ["a.test"], command: "sleep 60" });
     const text = result.content[0].text;
-    expect(text).toContain("[signal: TERM]");
-    expect(text.indexOf("[signal: TERM]")).toBeLessThan(text.indexOf("[exit code: -1]"));
+    expect(text).toContain("[signal: SIGTERM]");
+    expect(text.indexOf("[signal: SIGTERM]")).toBeLessThan(text.indexOf("[exit code: -1]"));
   });
 
   it("uses the same wording as ssh_exec for the same result", async () => {
-    const killed = { stdout: "", stderr: "", code: -1, signal: "KILL" };
+    const killed = { stdout: "", stderr: "", code: -1, signal: "SIGKILL" };
     execSpy.mockImplementationOnce(async () => killed);
     const single = await getTool("ssh_exec").handler({ ...baseConn, command: "sleep 60" });
     execSpy.mockImplementationOnce(async () => killed);
     const multi = await getTool("ssh_multi_exec").handler({ hosts: ["a.test"], command: "sleep 60" });
     for (const text of [single.content[0].text, multi.content[0].text]) {
-      expect(text).toContain("[signal: KILL]");
+      expect(text).toContain("[signal: SIGKILL]");
       expect(text).toContain("[exit code: -1]");
     }
   });
@@ -842,20 +842,20 @@ describe("ssh_multi_exec surfaces the signal that killed a remote command", () =
   it("reports per host, not once for the batch", async () => {
     execSpy
       .mockImplementationOnce(async () => ({ stdout: "fine", stderr: "", code: 0 }))
-      .mockImplementationOnce(async () => ({ stdout: "", stderr: "", code: -1, signal: "TERM" }));
+      .mockImplementationOnce(async () => ({ stdout: "", stderr: "", code: -1, signal: "SIGTERM" }));
     const { handler } = getTool("ssh_multi_exec");
     const text = (await handler({ hosts: ["ok.test", "killed.test"] as string[], command: "sleep 60" })).content[0]
       .text;
     const okBlock = text.slice(text.indexOf("--- ok.test ---"), text.indexOf("--- killed.test ---"));
     const killedBlock = text.slice(text.indexOf("--- killed.test ---"));
     expect(okBlock).not.toContain("[signal:");
-    expect(killedBlock).toContain("[signal: TERM]");
+    expect(killedBlock).toContain("[signal: SIGTERM]");
   });
 
   it("multiExec itself carries signal through to MultiExecResult", async () => {
-    execSpy.mockImplementationOnce(async () => ({ stdout: "", stderr: "", code: -1, signal: "TERM" }));
+    execSpy.mockImplementationOnce(async () => ({ stdout: "", stderr: "", code: -1, signal: "SIGTERM" }));
     const results = await multiExec(new RecordingPool(), [{ host: "a.test" }], "sleep 60");
-    expect(results[0].signal).toBe("TERM");
+    expect(results[0].signal).toBe("SIGTERM");
     expect(results[0].code).toBe(-1);
   });
 

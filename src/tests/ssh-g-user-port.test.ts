@@ -97,14 +97,20 @@ const { clearSshConfigCache, connectWithProxy, isInvalidHostError, resolveConfig
 const { configLookup, resolveScanTarget } = await import("../diagnose.js");
 
 const realAuthSock = process.env.SSH_AUTH_SOCK;
+const realPlatform = Object.getOwnPropertyDescriptor(process, "platform");
 beforeEach(() => {
   clearSshConfigCache();
   stubs.calls = [];
   stubs.mode = "fake";
   // No agent: the key walk then loads whatever it finds, so keyFile is a direct readout.
+  // SSH_AUTH_SOCK="" alone is not "no agent" on Windows -- resolveAgentSocket treats ""
+  // as unset and offers the OpenSSH named pipe, which turns on the unparsable-key skip --
+  // so the platform is pinned to linux as well (as ssh-auth.test.ts does).
   process.env.SSH_AUTH_SOCK = "";
+  Object.defineProperty(process, "platform", { value: "linux", configurable: true });
 });
 afterEach(() => {
+  if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
   if (realAuthSock === undefined) delete process.env.SSH_AUTH_SOCK;
   else process.env.SSH_AUTH_SOCK = realAuthSock;
 });

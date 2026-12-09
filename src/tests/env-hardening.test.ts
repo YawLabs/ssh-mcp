@@ -23,8 +23,11 @@ vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return withAsyncExecFile({
     ...actual,
-    execFileSync: (cmd: string, args: string[], ...rest: unknown[]) => {
-      if (!execHandler) return (actual.execFileSync as (...a: unknown[]) => unknown)(cmd, args, ...rest);
+    execFileSync: (cmd: string, args: string[]) => {
+      // No fakeExec() in this test: refuse rather than fall through to the REAL
+      // execFileSync, which would spawn the machine's own ssh / ssh-add / ssh-keygen and
+      // make the result depend on the host.
+      if (!execHandler) throw new Error(`unexpected subprocess: ${cmd} ${args.join(" ")} (call fakeExec first)`);
       const r = execHandler(cmd, args);
       if (r.fail) {
         // Shape matches what execFileSync throws: an Error carrying stdout/stderr
@@ -569,10 +572,6 @@ describe("SSH_NON_KEY_FILES is the single skip-list", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Finding 18 -- checkSshConfig host-pattern matching.
-// ---------------------------------------------------------------------------
-
 describe("checkSshAgent does not report an unreachable agent as healthy", () => {
   // The old code recognised only the literal "Could not open a connection" and
   // otherwise fell through to `return { status: "ok" }` -- so any other ssh-add
@@ -587,6 +586,10 @@ describe("checkSshAgent does not report an unreachable agent as healthy", () => 
   });
   afterEach(() => {
     if (realPlatform) Object.defineProperty(process, "platform", realPlatform);
+    // Here, not as each test's last line: a failing expect skipped an inline unstub and
+    // left SSH_AUTH_SOCK stubbed for every later test in the file, burying the real
+    // failure under follow-on ones.
+    vi.unstubAllEnvs();
   });
 
   it("reports an unrecognised ssh-add failure as an error, not ok", async () => {
@@ -597,7 +600,6 @@ describe("checkSshAgent does not report an unreachable agent as healthy", () => 
 
     expect(result.status).toBe("error");
     expect(result.message).not.toMatch(/ssh-agent running with keys/);
-    vi.unstubAllEnvs();
   });
 
   it("keeps the classic wording for the known unreachable phrasing", async () => {
@@ -608,7 +610,6 @@ describe("checkSshAgent does not report an unreachable agent as healthy", () => 
 
     expect(result.status).toBe("error");
     expect(result.message).toMatch(/agent is not reachable/);
-    vi.unstubAllEnvs();
   });
 
   it("still treats 'no identities' as a running agent, even on a non-zero exit", async () => {
@@ -619,7 +620,6 @@ describe("checkSshAgent does not report an unreachable agent as healthy", () => 
     const result = await checkSshAgent();
 
     expect(result.status).toBe("warning");
-    vi.unstubAllEnvs();
   });
 
   it("still reports a healthy agent as ok", async () => {
@@ -630,9 +630,12 @@ describe("checkSshAgent does not report an unreachable agent as healthy", () => 
 
     expect(result.status).toBe("ok");
     expect(result.message).toContain("SHA256:abc123");
-    vi.unstubAllEnvs();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Finding 18 -- checkSshConfig host-pattern matching.
+// ---------------------------------------------------------------------------
 
 describe("checkSshConfig host-pattern matching", () => {
   it("honours a negated pattern instead of matching through the wildcard", () => {
@@ -992,8 +995,13 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
   // substring tests in the source and any one of them can be dropped without the
   // others noticing. Each is therefore pinned on a fixture that isolates it.
 
-  describe("too-open permissions -> chmod", () => {
-    const chmodMessage = `Key ${KEY_RESOLVED} has too-open permissions. Fix: chmod 600 ${KEY_RESOLVED}`;
+  describe("too-open permissions -> chmod (icacls on Windows)", () => {
+    // Win32-OpenSSH's "too open" is an NTFS ACL check chmod cannot change, so the remedy
+    // follows the platform (env-agent-channel.test.ts pins the win32 wording on its own).
+    const chmodMessage =
+      process.platform === "win32"
+        ? `Key ${KEY_RESOLVED} has too-open permissions. Fix: icacls "${KEY_RESOLVED}" /inheritance:r /grant:r "$($env:USERNAME):(R)" (in PowerShell)`
+        : `Key ${KEY_RESOLVED} has too-open permissions. Fix: chmod 600 ${KEY_RESOLVED}`;
 
     it("classifies on UNPROTECTED PRIVATE KEY alone", async () => {
       agentUp({
@@ -1081,7 +1089,7 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
   describe("check order is load-bearing", () => {
     it("prefers the permissions fix when an output carries BOTH sets of markers", async () => {
       // The permissions check runs FIRST in the source, and this is why: a
-      // too-open key needs `chmod 600`, and telling the operator to re-run
+      // too-open key needs `chmod 600` (icacls on Windows), and telling the operator to re-run
       // `ssh-add` by hand sends them to a command that fails exactly the same
       // way. The reverse ordering is silently wrong on any output that mentions
       // a passphrase alongside the permissions complaint.
@@ -1094,7 +1102,7 @@ describe("loadKey classifies ssh-add failures into the right operator fix", () =
 
       const result = await loadKey(KEY_ARG);
 
-      expect(result.message).toBe(`Key ${KEY_RESOLVED} has too-open permissions. Fix: chmod 600 ${KEY_RESOLVED}`);
+      expect(result.message).toMatch(/^Key .* has too-open permissions\. Fix: (chmod 600|icacls) /);
       expect(result.message).not.toContain("requires a passphrase");
     });
 

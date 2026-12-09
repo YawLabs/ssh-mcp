@@ -522,7 +522,10 @@ describe("resolveConfig auth block -- the agent-AND-key invariant", () => {
 });
 
 describe("resolveConfig identity-file walk", () => {
-  it("stops at the FIRST existing key -- there is no walk of the whole list", () => {
+  it("stops at the first USABLE key: a later usable key is not offered", () => {
+    // The walk does skip candidates -- a non-key file always, an unparsable key when an
+    // agent is configured (pinned above) -- but once a usable key is found it stops: ONE
+    // on-disk key is offered beside the agent, as OpenSSH does.
     stubIdentityFiles([fixtures.ed25519Plain, fixtures.rsaPlain]);
     setEnvironment({ platform: "linux", authSock: FAKE_SOCK });
 
