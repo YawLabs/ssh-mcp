@@ -5,17 +5,20 @@ import {
   agentChildEnv,
   aliasOnlyPinNote,
   classifySshProbe,
+  firstUserKnownHostsFile,
   isValidHostname,
   type KnownHostsFile,
-  keyscanCommand,
   knownHostsAliasName,
+  otherHostKeyChange,
   otherHostKeyChangeNote,
   otherHostRefusalNote,
-  PROBE_PIN_FILES,
   type PrivateKeyCandidate,
+  pinHostKeyCommand,
   portPinnedOnlyAt22Note,
   probeIsolationArgs,
   probeSshConnection,
+  removeEntrySteps,
+  replaceHostKeyAliasCommand,
   replaceHostKeyCommand,
   resolveScanTarget,
   runArgsAsync,
@@ -23,6 +26,8 @@ import {
   type ScanTarget,
   type SshProbeOutcome,
   scanPrivateKeyFiles,
+  staleEntryFiles,
+  staleKeyFiles,
   WINDOWS_AGENT_PIPE,
   WINDOWS_AGENT_START_COMMAND,
   withProbeNote,
@@ -464,6 +469,33 @@ function describeRemoval(target: string, removal: KnownHostRemoval): string {
   }
 }
 
+// The stale `entry` in every file AFTER the first UserKnownHostsFile (the one
+// fixKnownHosts already edited). OpenSSH and the verifier accept a match from ANY file,
+// so a stale line left in a later user file stayed trusted beside the fresh key, and
+// the fix disagreed with the per-file removal diagnose() / ssh_git_check print
+// (staleEntryFiles). A later USER file is edited here; a GlobalKnownHostsFile is never
+// written by this tool (it needs root), so its line is reported with the privileged
+// removal instead. Nothing (no ssh -G file list) -> no extra lines, as before.
+async function removeFromLaterFiles(entry: string, target: ScanTarget): Promise<string[]> {
+  const files = target.knownHostsFiles;
+  if (files === undefined) return [];
+  const found = await staleEntryFiles(entry, { user: files.user.slice(1), global: files.global });
+  const actions: string[] = [];
+  for (const file of found.filter((f) => f.global !== true)) {
+    const removal = await removeKnownHostEntry(entry, file);
+    if (removal.result !== "absent") actions.push(`${describeRemoval(entry, removal)} from ${file.path}`);
+  }
+  const global = found.filter((f) => f.global === true);
+  if (global.length > 0) {
+    const { global: steps } = removeEntrySteps(entry, process.platform, undefined, global);
+    const how = process.platform === "win32" ? "from an elevated PowerShell" : "as root";
+    actions.push(
+      `${entry} is also pinned in the system-wide known_hosts file ${global.map((f) => f.path).join(", ")}, which this tool does not edit; that key stays trusted until it is removed ${how}: ${steps}`,
+    );
+  }
+  return actions;
+}
+
 export async function fixKnownHosts(
   host: string,
   port?: number,
@@ -541,6 +573,7 @@ export async function fixKnownHosts(
   // drop port 22's pin with no replacement.
   const [entry] = alias !== undefined ? [alias] : knownHostsTargets(target.host, target.port);
   actions.push(describeRemoval(entry, await removeKnownHostEntry(entry, writeFile)));
+  actions.push(...(await removeFromLaterFiles(entry, target)));
 
   // The alias's entry for the same port, when ssh_config renamed the host. ssh_exec's
   // verifier consults the alias as well as the resolved name and accepts a key that
@@ -556,6 +589,9 @@ export async function fixKnownHosts(
       actions.push(
         `${describeRemoval(aliasEntry, removal)}${removal.result === "removed" ? " (the ssh_config alias)" : ""}`,
       );
+    }
+    if (aliasEntry !== undefined && aliasEntry !== entry) {
+      actions.push(...(await removeFromLaterFiles(aliasEntry, target)));
     }
   }
 
@@ -611,21 +647,32 @@ export async function checkGitSsh(
   //
   // Run with the diagnostic probe's known_hosts isolation (runIsolatedSsh, diagnose.ts):
   // its options (ConnectTimeout=5, BatchMode, StrictHostKeyChecking accept-new -- yes
-  // under SSH_MCP_STRICT_HOSTKEYS -- a /dev/null-first UserKnownHostsFile,
-  // GlobalKnownHostsFile=/dev/null, UpdateHostKeys=no) plus the generated -F file that
+  // under SSH_MCP_STRICT_HOSTKEYS -- a /dev/null-first UserKnownHostsFile and the
+  // target's global files (probeKnownHostsFiles), UpdateHostKeys=no) plus the generated -F file that
   // carries them to a ProxyJump hop. A plain `ssh -T` ran under the operator's
   // ssh_config, where `StrictHostKeyChecking accept-new` pinned github.com into
   // ~/.ssh/known_hosts and a default UpdateHostKeys could rewrite entries;
   // ssh_known_hosts_fix is the only tool that writes the file.
+  //
+  // The target is resolved first (one `ssh -G`, carrying the probe's login so a `Match
+  // user git` block resolves as it does for the probe): ssh verifies against the
+  // known_hosts files ssh -G names for it, the files the advice below works on.
+  const target = await resolveScanTarget(host, undefined, user);
   const { stdout: text, note } = await runIsolatedSsh(
     host,
-    (strict, cfg) => ["-T", ...probeIsolationArgs(PROBE_PIN_FILES, strict, cfg), "--", `${user}@${host}`],
+    (strict, cfg, known) => [
+      "-T",
+      ...probeIsolationArgs(known.user, strict, cfg, known.global),
+      "--",
+      `${user}@${host}`,
+    ],
     configDirs,
+    target.knownHostsFiles,
   );
-  return withProbeNote(await gitSshResult(host, user, text), note);
+  return withProbeNote(await gitSshResult(host, text, target), note);
 }
 
-async function gitSshResult(host: string, user: string, text: string): Promise<GitSshResult> {
+async function gitSshResult(host: string, text: string, target: ScanTarget): Promise<GitSshResult> {
   // GitHub: "Hi username! You've successfully authenticated..."
   // GitLab: "Welcome to GitLab, @username!"
   // Bitbucket: "logged in as username."
@@ -649,36 +696,49 @@ async function gitSshResult(host: string, user: string, text: string): Promise<G
   // the three probes cannot drift apart; only the wording here is git-specific.
   // The known_hosts advice needs the name and port ssh actually dialed (an ssh_config
   // alias such as `Host github.com / HostName ssh.github.com / Port 443`), which
-  // ssh-keyscan and ssh-keygen do not resolve themselves. Spawns `ssh -G`, so only on
-  // the two host-key branches. The lookup carries the probe's login (`user@host`), so a
-  // `Match user git` block resolves here exactly as it did for the probe.
+  // ssh-keyscan and ssh-keygen do not resolve themselves: `target`, which checkGitSsh
+  // resolved with the probe's login before probing.
   switch (classifySshProbe(false, text)) {
     case "host-key-unknown": {
       // With accept-new an unknown host is accepted (and the key discarded), so this is
       // SSH_MCP_STRICT_HOSTKEYS refusing an unpinned host -- the target, or a name
       // OpenSSH looked up instead (a ProxyJump hop, a HostKeyAlias). Same notes as
-      // ssh_test (connectionResult below).
-      const target = await resolveScanTarget(host, undefined, user);
-      const other = otherHostRefusalNote(host, target.host, target.port, text);
+      // ssh_test (connectionResult below) and diagnose's connectivity check.
+      const files = target.knownHostsFiles;
+      const alias = target.hostKeyAlias;
+      const other = otherHostRefusalNote(host, target.host, target.port, text, alias, firstUserKnownHostsFile(files));
       if (other) return { status: "error", message: other };
+      // The files ssh -G named for this host: the notes look the entries up there, and
+      // the advice appends to the first (the file ssh_known_hosts_fix writes). Both notes
+      // are about HostName spellings, which a HostKeyAlias replaces outright.
       const pinNote =
-        (await portPinnedOnlyAt22Note(target.host, target.port, text)) ??
-        (await aliasOnlyPinNote(host, target.host, target.port, text));
+        alias !== undefined
+          ? null
+          : ((await portPinnedOnlyAt22Note(target.host, target.port, text, files)) ??
+            (await aliasOnlyPinNote(host, target.host, target.port, text, files)));
       if (pinNote) return { status: "error", message: pinNote };
       return {
         status: "error",
-        message: `Host key verification failed for ${host}: it is not in known_hosts and SSH_MCP_STRICT_HOSTKEYS is on, so it is refused. To pin it: ${keyscanCommand(target.host, target.port)}`,
+        message: `Host key verification failed for ${host}: it is not in known_hosts and SSH_MCP_STRICT_HOSTKEYS is on, so it is refused. To pin it: ${pinHostKeyCommand(target, host)}`,
       };
     }
     case "host-key-mismatch": {
       // accept-new refuses a key that differs from the pinned one; nothing was written.
       // The refusal may name a ProxyJump hop or a HostKeyAlias rather than the target.
-      const target = await resolveScanTarget(host, undefined, user);
-      const other = otherHostKeyChangeNote(host, target.host, target.port, text);
+      // Pin into the first UserKnownHostsFile; remove from the file(s) the stale entry is in.
+      const file = firstUserKnownHostsFile(target.knownHostsFiles);
+      const alias = target.hostKeyAlias;
+      const removeFrom = await staleKeyFiles(target.host, target.port, text, alias, target.knownHostsFiles);
+      const other = otherHostKeyChangeNote(host, target.host, target.port, text, undefined, alias, file, removeFrom);
       if (other) return { status: "error", message: other };
+      // The target's own entry: under a HostKeyAlias that is the alias (see diagnose.ts).
+      const fix =
+        alias !== undefined
+          ? replaceHostKeyAliasCommand(alias, target.host, target.port, host, undefined, file, removeFrom)
+          : replaceHostKeyCommand(target.host, target.port, undefined, file, removeFrom);
       return {
         status: "error",
-        message: `Host key verification failed for ${host}: the key it presented does not match the one pinned in known_hosts (the key changed, or something is intercepting the connection). Nothing was written to known_hosts. If the change is expected: ${replaceHostKeyCommand(target.host, target.port)}`,
+        message: `Host key verification failed for ${host}: the key it presented does not match the one pinned in known_hosts (the key changed, or something is intercepting the connection). Nothing was written to known_hosts. If the change is expected: ${fix}`,
       };
     }
     case "permission-denied":
@@ -714,12 +774,19 @@ export async function testConnection(
   // specific to this tool.
   //
   // The probe gets only the caller's port (none -> ssh applies ssh_config's Port);
-  // `port` below is the effective one, for the wording, and `target()` is what the
-  // known_hosts lookup needs, since ssh-keygen does not read ssh_config. Resolving
-  // spawns `ssh -G`, so it happens only when no explicit port settles the wording, or
-  // on the one branch that needs the resolved HostName.
-  const { outcome, output, elapsedMs, note } = await probeSshConnection(host, explicitPort);
-  return withProbeNote(await connectionResult(host, explicitPort, outcome, output, elapsedMs), note);
+  // `port` below is the effective one, for the wording, and `target` is what the
+  // known_hosts lookup needs, since ssh-keygen does not read ssh_config. It is resolved
+  // (one `ssh -G`) BEFORE the probe: ssh verifies against the known_hosts files ssh -G
+  // names for the host, the same files the verifier reads and the advice works on.
+  // Only the elapsed time is the probe's own.
+  const target = await resolveScanTarget(host, explicitPort);
+  const { outcome, output, elapsedMs, note } = await probeSshConnection(
+    host,
+    explicitPort,
+    undefined,
+    target.knownHostsFiles,
+  );
+  return withProbeNote(await connectionResult(host, explicitPort, outcome, output, elapsedMs, target), note);
 }
 
 async function connectionResult(
@@ -728,13 +795,9 @@ async function connectionResult(
   outcome: SshProbeOutcome,
   output: string,
   elapsedMs: number,
+  resolved: ScanTarget,
 ): Promise<{ status: "ok" | "warning" | "error"; message: string }> {
-  let resolved: Promise<ScanTarget> | undefined;
-  const target = () => {
-    resolved ??= resolveScanTarget(host, explicitPort);
-    return resolved;
-  };
-  const port = explicitPort ?? (await target()).port;
+  const port = explicitPort ?? resolved.port;
 
   switch (outcome) {
     case "ok":
@@ -757,12 +820,22 @@ async function connectionResult(
       // Then an alias pinned under the alias only (aliasOnlyPinNote, diagnose.ts). First,
       // a refusal that names another host (a ProxyJump hop, a HostKeyAlias) is about
       // that host, so neither note -- nor "pin <host>" -- applies.
-      const { host: resolvedHost } = await target();
-      const other = otherHostRefusalNote(host, resolvedHost, port, output);
+      const { host: resolvedHost, knownHostsFiles, hostKeyAlias } = resolved;
+      const other = otherHostRefusalNote(
+        host,
+        resolvedHost,
+        port,
+        output,
+        hostKeyAlias,
+        firstUserKnownHostsFile(knownHostsFiles),
+      );
       if (other) return { status: "error", message: other };
+      // Both notes are about HostName spellings, which a HostKeyAlias replaces outright.
       const note =
-        (await portPinnedOnlyAt22Note(resolvedHost, port, output)) ??
-        (await aliasOnlyPinNote(host, resolvedHost, port, output));
+        hostKeyAlias !== undefined
+          ? null
+          : ((await portPinnedOnlyAt22Note(resolvedHost, port, output, knownHostsFiles)) ??
+            (await aliasOnlyPinNote(host, resolvedHost, port, output, knownHostsFiles)));
       if (note) return { status: "error", message: note };
       return {
         status: "error",
@@ -772,7 +845,25 @@ async function connectionResult(
     case "host-key-mismatch": {
       // A changed key on a ProxyJump hop or under a HostKeyAlias is about that name, and
       // ssh_known_hosts_fix on the target would not touch it.
-      const other = otherHostKeyChangeNote(host, (await target()).host, port, output);
+      // The target's own changed key -- its HostKeyAlias included, the one name OpenSSH
+      // looks it up under -- keeps the ssh_known_hosts_fix wording: that tool replaces
+      // the alias entry too.
+      const { host: resolvedHost, knownHostsFiles, hostKeyAlias } = resolved;
+      // The lookup only feeds the hop note's removal, so it runs only for a hop's key.
+      const removeFrom =
+        otherHostKeyChange(resolvedHost, port, output, hostKeyAlias) !== undefined
+          ? await staleKeyFiles(resolvedHost, port, output, hostKeyAlias, knownHostsFiles)
+          : [];
+      const other = otherHostKeyChangeNote(
+        host,
+        resolvedHost,
+        port,
+        output,
+        undefined,
+        hostKeyAlias,
+        firstUserKnownHostsFile(knownHostsFiles),
+        removeFrom,
+      );
       if (other) return { status: "error", message: other };
       return {
         status: "error",

@@ -10,11 +10,12 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { isIP } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, dirname, join, posix, win32 } from "node:path";
 import { domainToASCII } from "node:url";
 import { parseSshConfigOutput } from "./ssh-config.js";
 
@@ -203,6 +204,12 @@ export interface RunArgsOptions {
 export interface RunArgsResult {
   stdout: string;
   ok: boolean;
+  /**
+   * The child's exit status when it ran and exited non-zero; absent on success, a spawn
+   * failure, a timeout or a signal. `stdout` alone cannot tell "exited 1 silently" apart
+   * from a failure: with both streams empty it carries the error's own message.
+   */
+  exitCode?: number;
 }
 
 // The child env for an `env` override: a copy of process.env with the overrides applied
@@ -254,7 +261,7 @@ export function runArgs(cmd: string, args: string[], options: RunArgsOptions = {
     return { stdout: stdout.trim(), ok: true };
   } catch (e: unknown) {
     // Capture both stdout and stderr — many SSH commands (ssh -T, ssh-add) output to stderr
-    const err = e as { stdout?: Buffer; stderr?: Buffer; message?: string; code?: string };
+    const err = e as { stdout?: Buffer; stderr?: Buffer; message?: string; code?: string; status?: unknown };
     const stdout = err.stdout?.toString().trim() || "";
     const stderr = err.stderr?.toString().trim() || "";
     // A child killed by our own timeout throws with code ETIMEDOUT, usually empty
@@ -265,7 +272,7 @@ export function runArgs(cmd: string, args: string[], options: RunArgsOptions = {
       return { stdout: [stdout, stderr, timedOutNote(cmd, timeoutMs)].filter(Boolean).join("\n"), ok: false };
     }
     const output = [stdout, stderr].filter(Boolean).join("\n") || err.message || "";
-    return { stdout: output, ok: false };
+    return { stdout: output, ok: false, ...(typeof err.status === "number" ? { exitCode: err.status } : {}) };
   }
 }
 
@@ -298,7 +305,12 @@ export function runArgsAsync(cmd: string, args: string[], options: RunArgsOption
         resolve({ stdout: [stdout, stderr, timedOutNote(cmd, timeoutMs)].filter(Boolean).join("\n"), ok: false });
         return;
       }
-      resolve({ stdout: [stdout, stderr].filter(Boolean).join("\n") || err.message || "", ok: false });
+      // execFile puts a non-zero exit status in `code` (a number); a spawn error's is a string.
+      resolve({
+        stdout: [stdout, stderr].filter(Boolean).join("\n") || err.message || "",
+        ok: false,
+        ...(typeof err.code === "number" ? { exitCode: err.code } : {}),
+      });
     };
     try {
       const child = execFile(
@@ -667,6 +679,12 @@ export async function resolveScanTarget(host: string, port?: number, user?: stri
 export interface KnownHostsFile {
   path: string;
   implicit?: boolean;
+  /**
+   * A GlobalKnownHostsFile. Editing one needs root (an elevated shell on Windows), so
+   * the removal advice splits it out of the user-file chain, and ssh_known_hosts_fix
+   * reports it rather than edits it.
+   */
+  global?: boolean;
 }
 
 /** The known_hosts files one lookup consults, in OpenSSH's order: user, then global. */
@@ -698,7 +716,10 @@ export function defaultKnownHostsFiles(
   const global = (name: string) => (platform === "win32" ? join(programData(), "ssh", name) : `/etc/ssh/${name}`);
   return {
     user: [{ path: join(home, ".ssh", "known_hosts"), implicit: true }, { path: join(home, ".ssh", "known_hosts2") }],
-    global: [{ path: global("ssh_known_hosts") }, { path: global("ssh_known_hosts2") }],
+    global: [
+      { path: global("ssh_known_hosts"), global: true },
+      { path: global("ssh_known_hosts2"), global: true },
+    ],
   };
 }
 
@@ -709,7 +730,8 @@ function programData(): string {
 /**
  * The files from `ssh -G`'s `userknownhostsfile` / `globalknownhostsfile` lines. Both
  * builds always print both lines (measured, OpenSSH_10.6p2 MSYS and
- * OpenSSH_for_Windows_9.5p2), tokens and `~` already expanded; a keyword that is
+ * OpenSSH_for_Windows_9.5p2), a user file's tokens and `~` already expanded (a global
+ * file's never are: knownHostsFilePath); a keyword that is
  * absent anyway (a stubbed or exotic ssh) keeps its default half.
  */
 export function knownHostsFilesFromSshG(
@@ -718,11 +740,18 @@ export function knownHostsFilesFromSshG(
   home: string = homedir(),
 ): KnownHostsFiles {
   const defaults = defaultKnownHostsFiles(platform, home);
-  const list = (value: string | undefined, fallback: KnownHostsFile[]) =>
+  const user = (value: string | undefined) =>
     value === undefined
-      ? fallback
+      ? defaults.user
       : splitKnownHostsFileList(value).map((raw) => ({ path: knownHostsFilePath(raw, platform, home) }));
-  return { user: list(all.userknownhostsfile, defaults.user), global: list(all.globalknownhostsfile, defaults.global) };
+  const global = (value: string | undefined) =>
+    value === undefined
+      ? defaults.global
+      : splitKnownHostsFileList(value).map((raw) => ({
+          path: knownHostsFilePath(raw, platform, home, true),
+          global: true,
+        }));
+  return { user: user(all.userknownhostsfile), global: global(all.globalknownhostsfile) };
 }
 
 /**
@@ -736,12 +765,17 @@ export async function knownHostsFilesFromSshGAsync(
   home: string = homedir(),
 ): Promise<KnownHostsFiles> {
   if (platform === "win32") {
-    const raws = [all.userknownhostsfile, all.globalknownhostsfile].flatMap((v) =>
-      v === undefined ? [] : splitKnownHostsFileList(v),
-    );
+    const raws = [
+      ...(all.userknownhostsfile === undefined ? [] : splitKnownHostsFileList(all.userknownhostsfile)).map(
+        (raw) => [raw, false] as const,
+      ),
+      ...(all.globalknownhostsfile === undefined ? [] : splitKnownHostsFileList(all.globalknownhostsfile)).map(
+        (raw) => [raw, true] as const,
+      ),
+    ];
     await Promise.all(
-      raws.map((raw) => {
-        const { path, msysRoot } = knownHostsFilePathParts(raw, platform, home);
+      raws.map(([raw, global]) => {
+        const { path, msysRoot } = knownHostsFilePathParts(raw, platform, home, global);
         return msysRoot ? warmMsysRootPath(path) : undefined;
       }),
     );
@@ -767,18 +801,22 @@ export function splitKnownHostsFileList(value: string): string[] {
 /**
  * A path as `ssh -G` printed it, in the spelling Node and ssh-keygen can both open:
  * Win32-OpenSSH's literal `__PROGRAMDATA__` placeholder (it substitutes it only when it
- * opens the file) becomes %PROGRAMDATA%; a leading `~` the current user's home (an
- * older ssh prints it unexpanded); and on Windows an MSYS drive path (`/c/Users/...`,
- * what Git for Windows' ssh prints) becomes `C:/Users/...`. An MSYS-root path such as
- * `/etc/ssh/ssh_known_hosts` is asked of `cygpath` once per process; without one it
- * stays as printed, and Node sees no such file there, so it is skipped.
+ * opens the file) becomes %PROGRAMDATA%; a leading `~` of a USER file the current
+ * user's home (an older ssh prints it unexpanded); and on Windows an MSYS drive path
+ * (`/c/Users/...`, what Git for Windows' ssh prints) becomes `C:/Users/...`. An
+ * MSYS-root path such as `/etc/ssh/ssh_known_hosts` is asked of `cygpath` once per
+ * process; without one it stays as printed, and Node sees no such file there, so it is
+ * skipped. A `global` file's `~` is left alone: OpenSSH tilde-expands only
+ * UserKnownHostsFile (`ssh -G -o GlobalKnownHostsFile=~/g` prints `~/g`, measured on
+ * OpenSSH_10.6p2 MSYS and OpenSSH_for_Windows_9.5p2) and opens that literal path.
  */
 export function knownHostsFilePath(
   raw: string,
   platform: NodeJS.Platform = process.platform,
   home: string = homedir(),
+  global = false,
 ): string {
-  const { path, msysRoot } = knownHostsFilePathParts(raw, platform, home);
+  const { path, msysRoot } = knownHostsFilePathParts(raw, platform, home, global);
   return msysRoot ? (msysRootPath(path) ?? path) : path;
 }
 
@@ -789,11 +827,14 @@ function knownHostsFilePathParts(
   raw: string,
   platform: NodeJS.Platform,
   home: string,
+  global: boolean,
 ): { path: string; msysRoot: boolean } {
   let path = raw;
   if (path.startsWith("__PROGRAMDATA__")) path = programData() + path.slice("__PROGRAMDATA__".length);
-  if (path === "~") return { path: home, msysRoot: false };
-  if (path.startsWith("~/") || (platform === "win32" && path.startsWith("~\\"))) path = join(home, path.slice(2));
+  if (!global) {
+    if (path === "~") return { path: home, msysRoot: false };
+    if (path.startsWith("~/") || (platform === "win32" && path.startsWith("~\\"))) path = join(home, path.slice(2));
+  }
   if (platform === "win32") {
     const drive = /^\/([a-zA-Z])\//.exec(path);
     if (drive) return { path: `${drive[1].toUpperCase()}:/${path.slice(3)}`, msysRoot: false };
@@ -802,6 +843,8 @@ function knownHostsFilePathParts(
   return { path, msysRoot: false };
 }
 
+// Keyed `<ssh.exe>\0<path>`: the answer belongs to the install whose ssh printed the
+// path, so a PATH change that picks a different ssh asks again.
 const msysRootPaths = new Map<string, string | null>();
 const msysRootPathsInFlight = new Map<string, Promise<void>>();
 
@@ -810,28 +853,87 @@ function msysRootAnswer({ stdout, ok }: RunArgsResult): string | null {
   return ok && /^[A-Za-z]:\//.test(line) ? line : null;
 }
 
+/**
+ * How to map an MSYS-root path for the ssh that printed it: the `cygpath.exe` beside
+ * that ssh, else the install root read off its location, else nothing.
+ *
+ * The cygpath must be the SAME install's. Each MSYS/Cygwin install has its own `/`, and
+ * running whichever cygpath came first on PATH (MSYS2's C:/msys64/usr/bin ahead of Git
+ * for Windows' ssh, or scoop git vs Program Files git) answered under the wrong root: the
+ * global known_hosts file the real ssh reads was skipped, or an unrelated one read.
+ * Without a cygpath beside it, the root is the layout's: MSYS2 and Git for Windows keep
+ * ssh at `<root>/usr/bin`, Cygwin at `<root>/bin` (measured: scoop git's
+ * `apps/git/<ver>/usr/bin/ssh.exe`, whose `/etc/ssh/ssh_known_hosts` cygpath maps to
+ * `apps/git/<ver>/etc/ssh/ssh_known_hosts`). The ssh is found by the PATH scan
+ * windowsSshIsPosixBuild uses; a non-MSYS ssh (Win32-OpenSSH never prints such a path)
+ * or none at all maps nothing, and the path is then skipped as before.
+ */
+type MsysRootMapper = { ssh: string; cygpath?: string; root?: string } | null;
+// Memoized per PATH value: the lookup is a PATH-wide stat scan, run twice per dial (warm,
+// then the sync parse) and per global file. A changed PATH scans afresh; an install
+// added or removed under an unchanged PATH is seen on the next process.
+const msysRootMappers = new Map<string, MsysRootMapper>();
+
+function msysRootMapper(): MsysRootMapper {
+  const pathValue = process.env.PATH ?? process.env.Path ?? "";
+  let mapper = msysRootMappers.get(pathValue);
+  if (mapper === undefined) {
+    if (msysRootMappers.size >= 16) msysRootMappers.clear();
+    mapper = findMsysRootMapper();
+    msysRootMappers.set(pathValue, mapper);
+  }
+  return mapper;
+}
+
+function findMsysRootMapper(): MsysRootMapper {
+  const ssh = windowsSshPath();
+  if (!ssh) return null;
+  const dir = dirname(ssh);
+  if (!isPosixRuntimeDir(dir)) return null;
+  const cygpath = join(dir, "cygpath.exe");
+  if (existsSync(cygpath)) return { ssh, cygpath };
+  const lower = (p: string) => basename(p).toLowerCase();
+  if (lower(dir) !== "bin") return null;
+  const parent = dirname(dir);
+  const root = lower(parent) === "usr" ? dirname(parent) : parent;
+  return { ssh, root };
+}
+
+function derivedMsysRootPath(root: string, path: string): string {
+  return root.replaceAll("\\", "/").replace(/\/+$/, "") + path;
+}
+
 // SYNC on purpose, and reached in practice only on a memo miss: knownHostsFilePath is
 // part of the synchronous `ssh -G` parse that resolveConfig (ssh.ts) must stay able to
 // run, and every async caller warms the memo first (knownHostsFilesFromSshGAsync). One
-// spawn per distinct path per process, win32 only.
+// spawn per distinct (ssh, path) per process, win32 only.
 function msysRootPath(path: string): string | null {
-  const hit = msysRootPaths.get(path);
+  const mapper = msysRootMapper();
+  if (!mapper) return null;
+  const key = `${mapper.ssh}\0${path}`;
+  const hit = msysRootPaths.get(key);
   if (hit !== undefined) return hit;
-  const resolved = msysRootAnswer(runArgs("cygpath", ["-m", "--", path]));
-  msysRootPaths.set(path, resolved);
+  const resolved = mapper.cygpath
+    ? msysRootAnswer(runArgs(mapper.cygpath, ["-m", "--", path]))
+    : derivedMsysRootPath(mapper.root as string, path);
+  msysRootPaths.set(key, resolved);
   return resolved;
 }
 
-// msysRootPath's memo, filled without blocking. Concurrent warms of one path share a spawn.
+// msysRootPath's memo, filled without blocking. Concurrent warms of one (ssh, path) share
+// a spawn.
 function warmMsysRootPath(path: string): Promise<void> | undefined {
-  if (msysRootPaths.has(path)) return undefined;
-  let inFlight = msysRootPathsInFlight.get(path);
+  const mapper = msysRootMapper();
+  if (!mapper?.cygpath) return undefined; // nothing to spawn: the sync path answers at once
+  const key = `${mapper.ssh}\0${path}`;
+  if (msysRootPaths.has(key)) return undefined;
+  let inFlight = msysRootPathsInFlight.get(key);
   if (!inFlight) {
-    inFlight = runArgsAsync("cygpath", ["-m", "--", path]).then((r) => {
-      msysRootPaths.set(path, msysRootAnswer(r));
-      msysRootPathsInFlight.delete(path);
+    inFlight = runArgsAsync(mapper.cygpath, ["-m", "--", path]).then((r) => {
+      msysRootPaths.set(key, msysRootAnswer(r));
+      msysRootPathsInFlight.delete(key);
     });
-    msysRootPathsInFlight.set(path, inFlight);
+    msysRootPathsInFlight.set(key, inFlight);
   }
   return inFlight;
 }
@@ -893,9 +995,79 @@ export function knownHostsLookupArgs(name: string, file: KnownHostsFile): string
   return file.implicit ? ["-F", name] : ["-F", name, "-f", file.path];
 }
 
-/** The ` -f "<file>"` an `ssh-keygen -R` line needs to reach this file ("" for the default). */
-export function knownHostsFileFlag(file: KnownHostsFile | undefined): string {
-  return file === undefined || file.implicit ? "" : ` -f "${file.path}"`;
+/**
+ * Whether advice about `file` keeps naming the default ~/.ssh/known_hosts: no file
+ * (absent when ssh -G was unusable, or said `UserKnownHostsFile none` -- see
+ * knownHostsFileTarget), the implicit one, or ssh -G's explicit spelling of it
+ * (`/c/Users/x/.ssh/known_hosts` from MSYS ssh and `C:\Users\x/.ssh/known_hosts` from
+ * Win32-OpenSSH, both mapped by knownHostsFilePath). Case-insensitive on win32.
+ */
+export function isDefaultUserKnownHostsFile(
+  file: KnownHostsFile | undefined,
+  platform: NodeJS.Platform = process.platform,
+  home: string = homedir(),
+): boolean {
+  if (file === undefined || file.implicit) return true;
+  return samePath(file.path, join(home, ".ssh", "known_hosts"), platform);
+}
+
+/** Whether two paths name one file: normalized, and case-insensitive on win32. */
+function samePath(a: string, b: string, platform: NodeJS.Platform): boolean {
+  const norm = (p: string) => (platform === "win32" ? win32.normalize(p).toLowerCase() : posix.normalize(p));
+  return norm(a) === norm(b);
+}
+
+/**
+ * A known_hosts path as one word of the shell the advice is for: double-quoted unless
+ * that shell would expand something inside (`$`, a backtick, `"`, and on POSIX a
+ * backslash or a `!`, which interactive bash history-expands inside double quotes),
+ * then single-quoted with the quote itself escaped (`'\''` POSIX, `''` PowerShell).
+ */
+function shellQuotePath(path: string, platform: NodeJS.Platform): string {
+  if (platform === "win32") return /[$`"]/.test(path) ? `'${path.replace(/'/g, "''")}'` : `"${path}"`;
+  return /["$`\\!]/.test(path) ? `'${path.replace(/'/g, "'\\''")}'` : `"${path}"`;
+}
+
+/**
+ * The file known_hosts advice works on: the FIRST UserKnownHostsFile ssh -G named (the
+ * file OpenSSH records new keys in, the one ssh_known_hosts_fix writes, and one the
+ * verifier reads). `undefined` when no files are known (no usable ssh -G): the advice
+ * keeps its default ~/.ssh/known_hosts text. `null` for `UserKnownHostsFile none`.
+ */
+export function firstUserKnownHostsFile(files: KnownHostsFiles | undefined): KnownHostsFile | null | undefined {
+  if (files === undefined) return undefined;
+  return files.user[0] ?? null;
+}
+
+/**
+ * The advice for a host whose ssh_config says `UserKnownHostsFile none` (a `null` file,
+ * firstUserKnownHostsFile). There is no user file to pin into or remove from: OpenSSH
+ * and the verifier read only the GlobalKnownHostsFile then, which nothing here writes,
+ * and ssh_known_hosts_fix refuses such a host. Telling the user to append to
+ * ~/.ssh/known_hosts (the old fallback) named a file nothing reads for this host.
+ */
+export const NO_USER_KNOWN_HOSTS_FILE_ADVICE =
+  "there is no user known_hosts file to pin it in: ssh_config sets `UserKnownHostsFile none` for this host, so OpenSSH and ssh_exec read only its GlobalKnownHostsFile. Name a UserKnownHostsFile for it in ssh_config, or edit the global file yourself";
+
+/**
+ * The file pin advice appends to, quoted for `platform`'s shell -- or undefined when the
+ * advice keeps its default ~/.ssh/known_hosts text (isDefaultUserKnownHostsFile).
+ * Callers pass firstUserKnownHostsFile; its `null` (`UserKnownHostsFile none`) is
+ * handled before this, by NO_USER_KNOWN_HOSTS_FILE_ADVICE.
+ */
+function knownHostsFileTarget(file: KnownHostsFile | undefined, platform: NodeJS.Platform): string | undefined {
+  return file === undefined || isDefaultUserKnownHostsFile(file, platform)
+    ? undefined
+    : shellQuotePath(file.path, platform);
+}
+
+/** The ` -f <file>` an `ssh-keygen -R` line needs to reach this file ("" for the default). */
+export function knownHostsFileFlag(
+  file: KnownHostsFile | undefined,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const target = knownHostsFileTarget(file, platform);
+  return target === undefined ? "" : ` -f ${target}`;
 }
 
 /**
@@ -917,9 +1089,14 @@ export function knownHostsFileMayExist(file: KnownHostsFile): boolean {
  */
 export function interpretKnownHostsLookup(
   file: KnownHostsFile,
-  result: { stdout: string; ok: boolean },
+  result: { stdout: string; ok: boolean; exitCode?: number },
 ): { output: string; problem?: string } {
   if (result.ok) return { output: result.stdout };
+  // Exit 1 is ssh-keygen -F's "not found" (both builds, measured); a file it cannot read
+  // is fatal(), exit 255. Without this, a miss in any explicitly named file -- with both
+  // streams empty, runArgsAsync hands back the error's "Command failed: ..." -- was
+  // reported as a file that could not be read.
+  if (result.exitCode === 1) return { output: "" };
   const text = result.stdout.trim();
   if (file.implicit || text === "" || /Cannot stat .*No such file or directory/s.test(text)) return { output: "" };
   return { output: "", problem: `${file.path}: ${text.split(/\r?\n/)[0]}` };
@@ -949,23 +1126,128 @@ function knownHostsEntryName(host: string, port: number): string {
  * RESOLVED hostname, never an ssh_config alias: ssh-keyscan does not read
  * ssh_config, and without `-p` it scans port 22. The host goes in bare, because
  * ssh-keyscan and `ssh-keygen -R` share `-F`'s bracket sensitivity.
+ *
+ * `file` is the first UserKnownHostsFile ssh -G named (knownHostsFileTarget): the line
+ * appends there, so a host configured with another file is not told to pin into a
+ * ~/.ssh/known_hosts that neither OpenSSH nor the verifier reads for it. The default
+ * file keeps the exact old text.
  */
-export function keyscanCommand(host: string, port = 22, platform: NodeJS.Platform = process.platform): string {
-  const scan = keyscanShellCommand(host, port, platform);
+export function keyscanCommand(
+  host: string,
+  port = 22,
+  platform: NodeJS.Platform = process.platform,
+  file?: KnownHostsFile | null,
+): string {
+  if (file === null) return NO_USER_KNOWN_HOSTS_FILE_ADVICE;
+  const scan = keyscanShellCommand(host, port, platform, file);
   return platform === "win32" ? `${knownHostsFixHint(host, port)}, or in PowerShell: ${scan}` : scan;
 }
 
 /**
  * The remedy for a CHANGED host key: drop the stale entry, then pin the current key.
  * On win32 the tool comes first, and the shell fallback joins the two steps with `;`
- * because Windows PowerShell 5.1 has no `&&`.
+ * because Windows PowerShell 5.1 has no `&&`. `file` as in keyscanCommand: both steps
+ * work on it (`ssh-keygen -R ... -f <file>`); the default file keeps the old text.
  */
-export function replaceHostKeyCommand(host: string, port = 22, platform: NodeJS.Platform = process.platform): string {
-  const remove = `ssh-keygen -R "${knownHostsEntryName(host, port)}"`;
-  const scan = keyscanShellCommand(host, port, platform);
-  return platform === "win32"
-    ? `${knownHostsFixHint(host, port)} (it removes the stale key and pins the current one), or in PowerShell: ${remove}; ${scan}`
-    : `${remove} && ${scan}`;
+export function replaceHostKeyCommand(
+  host: string,
+  port = 22,
+  platform: NodeJS.Platform = process.platform,
+  file?: KnownHostsFile | null,
+  removeFrom?: readonly KnownHostsFile[],
+): string {
+  if (file === null) return NO_USER_KNOWN_HOSTS_FILE_ADVICE;
+  const { user, global } = removeEntrySteps(knownHostsEntryName(host, port), platform, file, removeFrom);
+  const scan = keyscanShellCommand(host, port, platform, file);
+  const chain = user === "" ? scan : `${user}${platform === "win32" ? "; " : " && "}${scan}`;
+  const replace =
+    platform === "win32"
+      ? `${knownHostsFixHint(host, port)} (it removes the stale key and pins the current one), or in PowerShell: ${chain}`
+      : chain;
+  return withSystemWideStep(replace, global, platform);
+}
+
+/**
+ * `ssh-keygen -R` of this host and port's entry. `removeFrom` is the file(s) the stale
+ * entry was FOUND in (staleEntryFiles) -- one `-R` per file, as the verifier names each
+ * entry's own file -- since `-R -f <first file>` leaves an entry in a later
+ * UserKnownHostsFile (or a global file) in place. Empty or absent: `file`, the first
+ * UserKnownHostsFile (no `-f` for the default one).
+ */
+export function removeHostKeyCommand(
+  host: string,
+  port = 22,
+  platform: NodeJS.Platform = process.platform,
+  file?: KnownHostsFile | null,
+  removeFrom?: readonly KnownHostsFile[],
+): string {
+  if (file === null) return NO_USER_KNOWN_HOSTS_FILE_ADVICE;
+  const { user, global } = removeEntrySteps(knownHostsEntryName(host, port), platform, file, removeFrom);
+  if (user !== "") return withSystemWideStep(user, global, platform);
+  return `${global} (a system-wide known_hosts file: run it ${systemWideHow(platform)})`;
+}
+
+// The `ssh-keygen -R "<entry>"` steps for removeHostKeyCommand, replaceHostKeyCommand and
+// replaceHostKeyAliasCommand: one per removeFrom file (deduped by its text, so the
+// implicit default and ssh -G's spelling of it collapse), joined the way the platform's
+// shell runs them in order (PowerShell 5.1 has no `&&`). A GlobalKnownHostsFile's steps
+// come back SEPARATELY (`sudo`-prefixed off Windows): editing one needs root, and chained
+// into the user steps with `&&` a permission failure there would skip the re-pin too.
+// That pin is the working fix on its own -- OpenSSH (and the verifier) accept a match
+// from any file -- so the global removal is a privileged follow-up, not a precondition.
+// `user` is "" when the stale entry is only in a global file.
+export function removeEntrySteps(
+  entry: string,
+  platform: NodeJS.Platform,
+  file: KnownHostsFile | undefined,
+  removeFrom: readonly KnownHostsFile[] | undefined,
+): { user: string; global: string } {
+  const targets = removeFrom !== undefined && removeFrom.length > 0 ? removeFrom : [file];
+  const sep = platform === "win32" ? "; " : " && ";
+  const steps = (files: Array<KnownHostsFile | undefined>, prefix: string) =>
+    [...new Set(files.map((f) => `${prefix}ssh-keygen -R "${entry}"${knownHostsFileFlag(f, platform)}`))].join(sep);
+  return {
+    user: steps(
+      targets.filter((f) => f?.global !== true),
+      "",
+    ),
+    global: steps(
+      targets.filter((f) => f?.global === true),
+      platform === "win32" ? "" : "sudo ",
+    ),
+  };
+}
+
+function systemWideHow(platform: NodeJS.Platform): string {
+  return platform === "win32" ? "from an elevated PowerShell" : "as root";
+}
+
+// `cmd`, then removeEntrySteps' privileged global steps as a separate follow-up.
+function withSystemWideStep(cmd: string, global: string, platform: NodeJS.Platform): string {
+  if (global === "") return cmd;
+  return `${cmd} -- then, ${systemWideHow(platform)}, retire the stale key from the system-wide known_hosts file too: ${global}`;
+}
+
+/**
+ * Every known_hosts file (user, then global) that holds `entry` -- a knownHostsSpellings
+ * spelling: `[host]:port`, a bare host, or a HostKeyAlias -- for the changed-key advice
+ * to remove it from (removeHostKeyCommand's removeFrom). Empty when `files` is unknown
+ * (no usable ssh -G: the advice keeps its default-file text) or nothing matched (the
+ * advice falls back to the first UserKnownHostsFile). Unlike knownHostsFind it does not
+ * stop at the first hit: a stale line left in any file still fails the check.
+ */
+export async function staleEntryFiles(entry: string, files: KnownHostsFiles | undefined): Promise<KnownHostsFile[]> {
+  if (files === undefined) return [];
+  const found: KnownHostsFile[] = [];
+  for (const file of knownHostsFileList(files)) {
+    if (!knownHostsFileMayExist(file)) continue;
+    const { output } = interpretKnownHostsLookup(
+      file,
+      await runArgsAsync("ssh-keygen", knownHostsLookupArgs(entry, file)),
+    );
+    if (output.trim() !== "") found.push(file);
+  }
+  return found;
 }
 
 // The ssh_known_hosts_fix tool does the scan-and-append in-process, so it has no shell
@@ -998,11 +1280,12 @@ export function hostKeyAliasPinCommand(
   port = 22,
   callerHost?: string,
   platform: NodeJS.Platform = process.platform,
-  file?: KnownHostsFile,
+  file?: KnownHostsFile | null,
 ): string {
+  if (file === null) return NO_USER_KNOWN_HOSTS_FILE_ADVICE;
   const portFlag = port !== 22 ? ` -p ${port}` : "";
   const scan = `ssh-keyscan${portFlag} "${knownHostsLookupName(host) ?? unbracket(host)}"`;
-  const configured = file !== undefined && !file.implicit ? `"${file.path}"` : undefined;
+  const configured = knownHostsFileTarget(file, platform);
   if (platform !== "win32") {
     const sedAlias = alias.replace(/[\\/&]/g, "\\$&").replace(/'/g, "'\\''");
     return `${scan} | sed 's/^[^ ]*/${sedAlias}/' >> ${configured ?? "~/.ssh/known_hosts"}`;
@@ -1019,13 +1302,16 @@ export function replaceHostKeyAliasCommand(
   port = 22,
   callerHost?: string,
   platform: NodeJS.Platform = process.platform,
-  file?: KnownHostsFile,
+  file?: KnownHostsFile | null,
+  removeFrom?: readonly KnownHostsFile[],
 ): string {
-  const remove = `ssh-keygen -R "${alias}"${knownHostsFileFlag(file)}`;
+  if (file === null) return NO_USER_KNOWN_HOSTS_FILE_ADVICE;
+  const { user, global } = removeEntrySteps(alias, platform, file, removeFrom);
   const pin = hostKeyAliasPinCommand(alias, host, port, undefined, platform, file);
-  if (platform !== "win32") return `${remove} && ${pin}`;
+  const chain = user === "" ? pin : `${user}${platform === "win32" ? "; " : " && "}${pin}`;
+  if (platform !== "win32") return withSystemWideStep(chain, global, platform);
   const tool = callerHost ? `run ssh_known_hosts_fix with host "${callerHost}" (it replaces the alias entry), or ` : "";
-  return `${tool}in PowerShell: ${remove}; ${pin}`;
+  return withSystemWideStep(`${tool}in PowerShell: ${chain}`, global, platform);
 }
 
 /**
@@ -1040,12 +1326,12 @@ export function pinHostKeyCommand(target: ScanTarget, callerHost?: string): stri
         target.port,
         callerHost,
         undefined,
-        target.knownHostsFiles?.user[0],
+        firstUserKnownHostsFile(target.knownHostsFiles),
       )
-    : keyscanCommand(target.host, target.port);
+    : keyscanCommand(target.host, target.port, undefined, firstUserKnownHostsFile(target.knownHostsFiles));
 }
 
-// The shell half. POSIX appends with `>>` to `~/.ssh/known_hosts`. Windows cannot use
+// The shell half. POSIX appends with `>>` to `~/.ssh/known_hosts` (or `file`). Windows cannot use
 // that line: Windows PowerShell 5.1's `>>` writes UTF-16LE, which OpenSSH cannot read
 // back (the appended entry is invisible, and a mixed-encoding file can hide the ones
 // after it), and cmd.exe never expands `~`. `Out-File -Encoding ascii` writes the
@@ -1053,12 +1339,18 @@ export function pinHostKeyCommand(target: ScanTarget, callerHost?: string): stri
 // OpenSSH_for_Windows_9.5p2, a known_hosts written this way verified github.com under
 // StrictHostKeyChecking=yes. ssh-keyscan output is base64 and ASCII hostnames (or
 // hashed with -H), so `ascii` loses nothing.
-function keyscanShellCommand(host: string, port: number, platform: NodeJS.Platform): string {
+function keyscanShellCommand(
+  host: string,
+  port: number,
+  platform: NodeJS.Platform,
+  file: KnownHostsFile | undefined,
+): string {
   const portFlag = port !== 22 ? ` -p ${port}` : "";
   const scan = `ssh-keyscan -H${portFlag} "${knownHostsLookupName(host) ?? unbracket(host)}"`;
+  const configured = knownHostsFileTarget(file, platform);
   return platform === "win32"
-    ? `${scan} | Out-File -Append -Encoding ascii "$env:USERPROFILE\\.ssh\\known_hosts"`
-    : `${scan} >> ~/.ssh/known_hosts`;
+    ? `${scan} | Out-File -Append -Encoding ascii ${configured ?? '"$env:USERPROFILE\\.ssh\\known_hosts"'}`
+    : `${scan} >> ${configured ?? "~/.ssh/known_hosts"}`;
 }
 
 // What happens to a host that is not pinned, stated the way this server actually
@@ -1116,7 +1408,7 @@ export async function portPinnedOnlyAt22Note(
   if (!refusalNamesEntry(output, knownHostsEntryName(host, port))) return null;
   const bare = knownHostsLookupTargets(host, port)[1];
   if (bare === undefined || !(await knownHostsHas(bare, files))) return null;
-  return `${host} is pinned in known_hosts only for port 22 (its bare "${bare}" entry), not for port ${port}. With SSH_MCP_STRICT_HOSTKEYS on, OpenSSH's strict checking looks up only "${knownHostsEntryName(host, port)}" and refuses it; ssh_exec accepts it only if the key matches the port-22 entry. To pin port ${port}: ${keyscanCommand(host, port)}`;
+  return `${host} is pinned in known_hosts only for port 22 (its bare "${bare}" entry), not for port ${port}. With SSH_MCP_STRICT_HOSTKEYS on, OpenSSH's strict checking looks up only "${knownHostsEntryName(host, port)}" and refuses it; ssh_exec accepts it only if the key matches the port-22 entry. To pin port ${port}: ${keyscanCommand(host, port, undefined, firstUserKnownHostsFile(files))}`;
 }
 
 /**
@@ -1143,7 +1435,7 @@ export async function aliasOnlyPinNote(
   if (!refusalNamesEntry(output, hostEntry)) return null;
   const aliasEntry = knownHostsEntryName(alias, port);
   if (!(await knownHostsHas(aliasEntry, files)) || (await knownHostsHas(hostEntry, files))) return null;
-  return `${alias} is pinned under the alias only; OpenSSH looks up the HostName, "${hostEntry}", not "${aliasEntry}", so with SSH_MCP_STRICT_HOSTKEYS on its strict checking refuses it, while ssh_exec accepts a key that matches the alias entry. To pin the HostName: ${keyscanCommand(resolvedHost, port)}`;
+  return `${alias} is pinned under the alias only; OpenSSH looks up the HostName, "${hostEntry}", not "${aliasEntry}", so with SSH_MCP_STRICT_HOSTKEYS on its strict checking refuses it, while ssh_exec accepts a key that matches the alias entry. To pin the HostName: ${keyscanCommand(resolvedHost, port, undefined, firstUserKnownHostsFile(files))}`;
 }
 
 /**
@@ -1175,7 +1467,8 @@ function refusalNamesEntry(output: string, entry: string): boolean {
  * one. Then that alias IS the target's entry: a refusal naming it gets its own note
  * (scan the HostName, record under the alias -- ssh-keyscan cannot resolve an alias),
  * where the generic wording called it "a ProxyJump hop, or the HostKeyAlias" and
- * pointed at ssh-keyscan of the alias.
+ * pointed at ssh-keyscan of the alias. `file` is the target's first UserKnownHostsFile,
+ * where that pin advice appends (hostKeyAliasPinCommand).
  */
 export function otherHostRefusalNote(
   host: string,
@@ -1183,11 +1476,12 @@ export function otherHostRefusalNote(
   port: number,
   output: string,
   hostKeyAlias?: string,
+  file?: KnownHostsFile | null,
 ): string | null {
   const refused = strictRefusedName(output);
   if (refused === undefined) return null;
   if (hostKeyAlias !== undefined && refused.toLowerCase() === hostKeyAlias.toLowerCase()) {
-    return `Strict host-key checking (SSH_MCP_STRICT_HOSTKEYS) refused "${refused}", ${host}'s own HostKeyAlias: OpenSSH (and ssh_exec) look ${host} up in known_hosts under that name only, whatever the port, and it has no entry there -- an entry under the HostName does not count. To pin it: ${hostKeyAliasPinCommand(hostKeyAlias, resolvedHost, port, host)}`;
+    return `Strict host-key checking (SSH_MCP_STRICT_HOSTKEYS) refused "${refused}", ${host}'s own HostKeyAlias: OpenSSH (and ssh_exec) look ${host} up in known_hosts under that name only, whatever the port, and it has no entry there -- an entry under the HostName does not count. To pin it: ${hostKeyAliasPinCommand(hostKeyAlias, resolvedHost, port, host, undefined, file)}`;
   }
   if (refused.toLowerCase() === knownHostsEntryName(resolvedHost, port).toLowerCase()) return null;
   return `Strict host-key checking (SSH_MCP_STRICT_HOSTKEYS) refused "${refused}", which has no known_hosts entry, on the way to ${host}: a ProxyJump hop, or the HostKeyAlias OpenSSH looks up instead of the HostName. Pin "${refused}" (ssh_known_hosts_fix with that host, or ssh-keyscan against the host it names) and retry.`;
@@ -1252,6 +1546,11 @@ export function otherHostKeyChange(
  * Replacing the target's key, the old advice, left the stale entry that actually failed
  * in place. Null when the refusal is about the target (or cannot be read). Shared by
  * diagnose()'s connectivity check, ssh_test and ssh_git_check.
+ *
+ * `file` is the TARGET's first UserKnownHostsFile, which the replace command pins into.
+ * A hop's own ssh_config could name another; the target's is the best file in hand (a
+ * `Host *` UserKnownHostsFile, the usual way to set one, covers both). `removeFrom` is
+ * the file(s) the stale entry is in (staleKeyFiles), which the removal names.
  */
 export function otherHostKeyChangeNote(
   host: string,
@@ -1260,6 +1559,8 @@ export function otherHostKeyChangeNote(
   output: string,
   platform: NodeJS.Platform = process.platform,
   hostKeyAlias?: string,
+  file?: KnownHostsFile | null,
+  removeFrom?: readonly KnownHostsFile[],
 ): string | null {
   const changed = otherHostKeyChange(resolvedHost, port, output, hostKeyAlias);
   if (changed === undefined) return null;
@@ -1277,7 +1578,33 @@ export function otherHostKeyChangeNote(
     hostKeyAlias !== undefined
       ? `it belongs to a ProxyJump hop (that hop's HostName or its own HostKeyAlias)`
       : `it is a ProxyJump hop's, or a HostKeyAlias OpenSSH looks up instead of the HostName`;
-  return `Host key verification failed for "${changed.name}" on the way to ${host}: the key it presented does not match the one pinned in known_hosts${where} (the key changed, or something is intercepting the connection). "${changed.name}" is not the entry ${host} is looked up under ("${own}"): ${whose}, so replacing "${own}" would not clear it. Nothing was written to known_hosts.${aliasCaveat} If the change is expected: ${replaceHostKeyCommand(changed.host, changed.port, platform)}`;
+  return `Host key verification failed for "${changed.name}" on the way to ${host}: the key it presented does not match the one pinned in known_hosts${where} (the key changed, or something is intercepting the connection). "${changed.name}" is not the entry ${host} is looked up under ("${own}"): ${whose}, so replacing "${own}" would not clear it. Nothing was written to known_hosts.${aliasCaveat} If the change is expected: ${replaceHostKeyCommand(changed.host, changed.port, platform, file, removeFrom)}`;
+}
+
+/**
+ * The files holding the entry a changed-key refusal is about (staleEntryFiles): the
+ * name it names when that is not the target's own entry (otherHostKeyChange: a
+ * ProxyJump hop), else the target's own -- its HostKeyAlias, or `[HostName]:port`.
+ * Looked up in the target's files, the ones the advice works on. Shared by diagnose()'s
+ * connectivity check and suggestions, ssh_test and ssh_git_check, so the removal they
+ * print names the file the stale line is actually in.
+ */
+export async function staleKeyFiles(
+  resolvedHost: string,
+  port: number,
+  output: string,
+  hostKeyAlias: string | undefined,
+  files: KnownHostsFiles | undefined,
+): Promise<KnownHostsFile[]> {
+  if (files === undefined) return [];
+  const other = otherHostKeyChange(resolvedHost, port, output, hostKeyAlias);
+  const entry =
+    other !== undefined
+      ? knownHostsEntryName(other.host, other.port)
+      : hostKeyAlias !== undefined
+        ? knownHostsAliasName(hostKeyAlias)
+        : knownHostsEntryName(resolvedHost, port);
+  return entry === null ? [] : staleEntryFiles(entry, files);
 }
 
 /** Where checkKnownHosts looks: the target's files and HostKeyAlias (a ScanTarget's). */
@@ -1355,7 +1682,7 @@ export async function checkKnownHosts(
     }
     return done({
       status: "warning",
-      message: `${who}'s HostKeyAlias "${alias}" is not in known_hosts. OpenSSH and ssh-mcp look ${who} up under that name only, whatever the port, so an entry under its HostName does not count. ${UNPINNED_BEHAVIOUR}. To pin it: ${hostKeyAliasPinCommand(alias, host, port, sources.callerHost, undefined, files.user[0])}`,
+      message: `${who}'s HostKeyAlias "${alias}" is not in known_hosts. OpenSSH and ssh-mcp look ${who} up under that name only, whatever the port, so an entry under its HostName does not count. ${UNPINNED_BEHAVIOUR}. To pin it: ${hostKeyAliasPinCommand(alias, host, port, sources.callerHost, undefined, firstUserKnownHostsFile(files))}`,
     });
   }
 
@@ -1376,14 +1703,14 @@ export async function checkKnownHosts(
     if (bareTarget !== undefined && (await knownHostsFind(bareTarget, files, problems))) {
       return done({
         status: "warning",
-        message: `Host ${quote(name)} is pinned in known_hosts only for port 22 (its bare "${bareTarget}" entry), not for port ${port}. That entry can accept but never reject a key on port ${port}, so a different key there is accepted unverified (or refused when SSH_MCP_STRICT_HOSTKEYS=1). To pin port ${port}: ${keyscanCommand(host, port)}`,
+        message: `Host ${quote(name)} is pinned in known_hosts only for port 22 (its bare "${bareTarget}" entry), not for port ${port}. That entry can accept but never reject a key on port ${port}, so a different key there is accepted unverified (or refused when SSH_MCP_STRICT_HOSTKEYS=1). To pin port ${port}: ${keyscanCommand(host, port, undefined, firstUserKnownHostsFile(files))}`,
       });
     }
   }
 
   return done({
     status: "warning",
-    message: `Host ${quoted} is not in known_hosts. ${UNPINNED_BEHAVIOUR}. To pin it: ${keyscanCommand(host, port)}`,
+    message: `Host ${quoted} is not in known_hosts. ${UNPINNED_BEHAVIOUR}. To pin it: ${keyscanCommand(host, port, undefined, firstUserKnownHostsFile(files))}`,
   });
 }
 
@@ -1480,9 +1807,64 @@ export function isStrictHostKeyMode(env: NodeJS.ProcessEnv = process.env): boole
 // it and Windows' OpenSSH_for_Windows_9.5p2 map `/dev/null` to the null device (the
 // accepted key was discarded, the listed files unchanged). `~` is expanded by ssh
 // itself, which sidesteps a home directory containing spaces (the list is
-// whitespace-separated). These two files are OpenSSH's own default list.
+// whitespace-separated). These two files are OpenSSH's own default list, and the probe's
+// list only when no `ssh -G` named the host's files (probeKnownHostsFiles).
 export const PROBE_PIN_FILES: readonly string[] = ["~/.ssh/known_hosts", "~/.ssh/known_hosts2"];
 const PROBE_NULL_DEVICE = "/dev/null";
+
+/** The known_hosts files a probe reads, as ssh_config option words (probeKnownHostsFiles). */
+export interface ProbeKnownHosts {
+  /** After the null device in UserKnownHostsFile. */
+  user: readonly string[];
+  /** GlobalKnownHostsFile; empty means the null device. */
+  global: readonly string[];
+}
+
+/** No `ssh -G` answer: OpenSSH's default user files, and no global file (the old probe). */
+export const PROBE_DEFAULT_KNOWN_HOSTS: ProbeKnownHosts = { user: PROBE_PIN_FILES, global: [] };
+
+/**
+ * The files `ssh -G` named for the target (ScanTarget.knownHostsFiles), as the probe's
+ * option words -- undefined when none were named, and the probe keeps
+ * PROBE_DEFAULT_KNOWN_HOSTS.
+ *
+ * WHY the probe reads the target's files: the known_hosts advice (keyscanCommand,
+ * replaceHostKeyCommand) works on the first UserKnownHostsFile ssh -G names, the file
+ * the verifier and ssh_known_hosts_fix use. A probe that read only ~/.ssh/known_hosts{,2}
+ * kept refusing after the advice was followed: a changed key in a default file was never
+ * removed by `ssh-keygen -R ... -f <custom>`, and under strict mode a key pinned into the
+ * custom file was never seen. Reading the same files (user ones still after the null
+ * device, which takes every new key; global ones, which ssh never writes) makes the
+ * probe agree with ssh_exec. The -F file carries the same list to a ProxyJump hop: a
+ * hop's own ssh_config could name others, but the target's are the ones the advice for a
+ * hop's changed key works on (otherHostKeyChangeNote), so the two still agree.
+ *
+ * Spelling: OpenSSH's two default user files stay `~/.ssh/known_hosts{,2}`, exactly as
+ * before; anything else is the absolute path with forward slashes (both Windows ssh
+ * builds open `C:/...`), double-quoted when it has whitespace (ssh_config splits on it,
+ * and quoting works in a -o value as in a file). In a USER file `%` is doubled: ssh
+ * tilde- and percent-expands UserKnownHostsFile (ssh.c, its options.user_hostfiles
+ * loop) and ssh -G printed the expanded path. GlobalKnownHostsFile gets neither
+ * expansion, so a global path keeps its `%` and is never respelled with `~`. A path
+ * holding a `"` cannot be quoted in ssh_config, so it is left out (the probe then cannot
+ * see that file; a path like that is not a realistic configuration).
+ */
+export function probeKnownHostsFiles(
+  files: KnownHostsFiles | undefined,
+  platform: NodeJS.Platform = process.platform,
+  home: string = homedir(),
+): ProbeKnownHosts | undefined {
+  if (files === undefined) return undefined;
+  const word = (file: KnownHostsFile, user: boolean): string[] => {
+    if (user && isDefaultUserKnownHostsFile(file, platform, home)) return ["~/.ssh/known_hosts"];
+    if (user && samePath(file.path, join(home, ".ssh", "known_hosts2"), platform)) return ["~/.ssh/known_hosts2"];
+    const slashed = platform === "win32" ? file.path.replaceAll("\\", "/") : file.path;
+    const path = user ? slashed.replaceAll("%", "%%") : slashed;
+    if (path.includes('"')) return [];
+    return [/\s/.test(path) ? `"${path}"` : path];
+  };
+  return { user: files.user.flatMap((f) => word(f, true)), global: files.global.flatMap((f) => word(f, false)) };
+}
 
 /** The probe's UserKnownHostsFile list: the null device first (see above), then `pinFiles`. */
 function probeUserKnownHosts(pinFiles: readonly string[]): string {
@@ -1497,13 +1879,17 @@ export const PROBE_USER_KNOWN_HOSTS = probeUserKnownHosts(PROBE_PIN_FILES);
  * line's `-o Key=Value` (probeSshArgs) and the generated -F file's `Key Value`
  * (probeConfigText). Exported so a test can pin that neither spells a value itself.
  */
-export function probeOptions(pinFiles: readonly string[], strict: boolean): Array<[string, string]> {
+export function probeOptions(
+  pinFiles: readonly string[],
+  strict: boolean,
+  globalFiles: readonly string[] = [],
+): Array<[string, string]> {
   return [
     ["ConnectTimeout", "5"],
     ["BatchMode", "yes"],
     ["StrictHostKeyChecking", strict ? "yes" : "accept-new"],
     ["UserKnownHostsFile", probeUserKnownHosts(pinFiles)],
-    ["GlobalKnownHostsFile", PROBE_NULL_DEVICE],
+    ["GlobalKnownHostsFile", globalFiles.length > 0 ? globalFiles.join(" ") : PROBE_NULL_DEVICE],
     ["UpdateHostKeys", "no"],
   ];
 }
@@ -1513,17 +1899,22 @@ export function probeOptions(pinFiles: readonly string[], strict: boolean): Arra
  * the part of the argv every known_hosts-isolated ssh run shares (the probe below and
  * checkGitSsh in env.ts).
  */
-export function probeIsolationArgs(pinFiles: readonly string[], strict: boolean, configFile?: string): string[] {
+export function probeIsolationArgs(
+  pinFiles: readonly string[],
+  strict: boolean,
+  configFile?: string,
+  globalFiles: readonly string[] = [],
+): string[] {
   return [
-    ...probeOptions(pinFiles, strict).flatMap(([k, v]) => ["-o", `${k}=${v}`]),
+    ...probeOptions(pinFiles, strict, globalFiles).flatMap(([k, v]) => ["-o", `${k}=${v}`]),
     ...(configFile !== undefined ? ["-F", configFile] : []),
   ];
 }
 
 /**
- * The probe's ssh argv. `pinFiles` replaces the operator's known_hosts files ONLY so a
- * test can run the real client against scratch files; production always passes the
- * default. Everything else -- the null-device-first list, the strict switch -- is the
+ * The probe's ssh argv. `pinFiles` / `globalFiles` are the known_hosts files it reads
+ * (probeKnownHostsFiles: the target's, or PROBE_DEFAULT_KNOWN_HOSTS); a test passes
+ * scratch files to run the real client against them. Everything else -- the null-device-first list, the strict switch -- is the
  * same code path either way. `configFile` is the generated -F file (probeConfigText),
  * when withProbeConfigFile could make one.
  */
@@ -1533,9 +1924,10 @@ export function probeSshArgs(
   pinFiles: readonly string[] = PROBE_PIN_FILES,
   strict: boolean = isStrictHostKeyMode(),
   configFile?: string,
+  globalFiles: readonly string[] = [],
 ): string[] {
   return [
-    ...probeIsolationArgs(pinFiles, strict, configFile),
+    ...probeIsolationArgs(pinFiles, strict, configFile, globalFiles),
     // Only an explicit port. A command-line -p beats ssh_config's Port, so forcing
     // -p 22 when the caller gave none probed :22 for a host ssh_exec dials elsewhere.
     ...(port !== undefined ? ["-p", String(port)] : []),
@@ -1574,11 +1966,57 @@ export function probeSshArgs(
 
 /** Whether the `ssh` Node would spawn on Windows is an MSYS/Cygwin build, not Windows' own. */
 export function windowsSshIsPosixBuild(env: NodeJS.ProcessEnv = process.env): boolean {
-  for (const dir of (env.PATH ?? env.Path ?? "").split(delimiter)) {
-    if (!dir || !existsSync(join(dir, "ssh.exe"))) continue;
-    return existsSync(join(dir, "msys-2.0.dll")) || existsSync(join(dir, "cygwin1.dll"));
+  const ssh = windowsSshPath(env);
+  return ssh !== null && isPosixRuntimeDir(dirname(ssh));
+}
+
+/**
+ * The file a PATH spawn of `ssh` runs on Windows, or null. Mirrors libuv's search_path
+ * (src/win/process.c), which Node's spawn uses: each dir is tried for `ssh.com`, then
+ * `ssh.exe`; the current directory is NOT searched first (probed). A relative PATH entry
+ * stays relative, resolving against our cwd exactly as libuv resolves it.
+ */
+export function windowsSshPath(env: NodeJS.ProcessEnv = process.env): string | null {
+  for (const dir of windowsPathDirs(env.PATH ?? env.Path ?? "")) {
+    for (const name of ["ssh.com", "ssh.exe"]) {
+      // A file, not merely an entry: libuv skips a DIRECTORY named ssh.exe.
+      if (statSync(join(dir, name), { throwIfNoEntry: false })?.isFile()) return join(dir, name);
+    }
   }
-  return false;
+  return null;
+}
+
+/**
+ * A Windows PATH value split the way libuv splits it: an entry opening with `"` or `'`
+ * runs to the matching quote (so it may hold a `;`; unclosed, to the end of the value),
+ * then to the next `;`, and one surrounding quote is stripped from each end. A plain
+ * `split(";")` kept the quotes, so a quoted dir never matched while the real spawn ran
+ * the ssh inside it, and the next install's ssh answered for the wrong root.
+ */
+export function windowsPathDirs(value: string): string[] {
+  const dirs: string[] = [];
+  let start = 0;
+  while (start <= value.length) {
+    let end = start;
+    const quote = value[start];
+    if (quote === '"' || quote === "'") {
+      const close = value.indexOf(quote, start + 1);
+      end = close === -1 ? value.length : close;
+    }
+    const semi = value.indexOf(";", end);
+    end = semi === -1 ? value.length : semi;
+    let dir = value.slice(start, end);
+    if (dir.startsWith('"') || dir.startsWith("'")) dir = dir.slice(1);
+    if (dir.endsWith('"') || dir.endsWith("'")) dir = dir.slice(0, -1);
+    if (dir) dirs.push(dir);
+    start = end + 1;
+  }
+  return dirs;
+}
+
+// An MSYS2 / Git for Windows or Cygwin runtime sits beside the binaries it serves.
+function isPosixRuntimeDir(dir: string): boolean {
+  return existsSync(join(dir, "msys-2.0.dll")) || existsSync(join(dir, "cygwin1.dll"));
 }
 
 /**
@@ -1603,8 +2041,9 @@ export function probeConfigText(
   includes: readonly string[],
   pinFiles: readonly string[] = PROBE_PIN_FILES,
   strict: boolean = isStrictHostKeyMode(),
+  globalFiles: readonly string[] = [],
 ): string {
-  const lines = probeOptions(pinFiles, strict).map(([k, v]) => `${k} ${v}`);
+  const lines = probeOptions(pinFiles, strict, globalFiles).map(([k, v]) => `${k} ${v}`);
   for (const path of includes) {
     // ssh_config has no escape for a double quote inside a quoted argument.
     if (path.includes('"')) continue;
@@ -1737,10 +2176,12 @@ async function unisolatedHopNote(host: string): Promise<string | undefined> {
 //     =yes instead, so ssh_test refuses an unpinned host exactly as ssh_exec does), and a CHANGED key is refused with
 //     "Host key verification failed." (=no tolerated it and went on to pubkey auth,
 //     so a changed key surfaced as Permission denied, or as ok).
-//   - the accepted key goes to /dev/null (see PROBE_USER_KNOWN_HOSTS);
-//     GlobalKnownHostsFile=/dev/null because the connection path's verifier reads
-//     only the user file; UpdateHostKeys=no stops the hostkeys-update extension from
-//     rewriting known_hosts when the server offers extra keys.
+//   - the accepted key goes to /dev/null (see PROBE_USER_KNOWN_HOSTS); the files it
+//     verifies against are the ones `ssh -G` named for the target, user and global,
+//     as the connection path's verifier reads them (probeKnownHostsFiles) -- or,
+//     without them, ~/.ssh/known_hosts{,2} and GlobalKnownHostsFile=/dev/null;
+//     UpdateHostKeys=no stops the hostkeys-update extension from rewriting
+//     known_hosts when the server offers extra keys.
 //   - all of the above also reach every ProxyJump hop, through the generated -F file
 //     (see withProbeConfigFile); the -o flags alone stop at the outer ssh.
 // Measured with both ssh builds above against github.com: an empty scratch file
@@ -1756,12 +2197,14 @@ export async function probeSshConnection(
   host: string,
   port?: number,
   configDirs: readonly string[] = probeConfigDirCandidates(),
+  knownHostsFiles?: KnownHostsFiles,
 ): Promise<SshProbeResult> {
   const start = Date.now();
   const { ok, stdout, note } = await runIsolatedSsh(
     host,
-    (strict, cfg) => probeSshArgs(host, port, PROBE_PIN_FILES, strict, cfg),
+    (strict, cfg, known) => probeSshArgs(host, port, known.user, strict, cfg, known.global),
     configDirs,
+    knownHostsFiles,
   );
   const elapsedMs = Date.now() - start;
   return { outcome: classifySshProbe(ok, stdout), output: stdout, elapsedMs, ...(note ? { note } : {}) };
@@ -1773,21 +2216,25 @@ export async function probeSshConnection(
  * expected to start it with probeIsolationArgs. Shared by probeSshConnection and
  * checkGitSsh (env.ts), so no ssh this server runs for a diagnostic can pin or rewrite
  * a known_hosts entry. `note` is the unisolated-hop caveat (unisolatedHopNote) when no
- * -F file could be made. Callers validate `host`.
+ * -F file could be made. Callers validate `host`. `knownHostsFiles` is the target's
+ * (ScanTarget.knownHostsFiles): the files ssh verifies against, passed to `argsFor` as
+ * option words and written into the -F file (probeKnownHostsFiles).
  */
 export async function runIsolatedSsh(
   host: string,
-  argsFor: (strict: boolean, configFile: string | undefined) => string[],
+  argsFor: (strict: boolean, configFile: string | undefined, known: ProbeKnownHosts) => string[],
   configDirs: readonly string[] = probeConfigDirCandidates(),
+  knownHostsFiles?: KnownHostsFiles,
 ): Promise<{ ok: boolean; stdout: string; note?: string }> {
   const strict = isStrictHostKeyMode();
-  const text = probeConfigText(probeConfigIncludes(), PROBE_PIN_FILES, strict);
+  const known = probeKnownHostsFiles(knownHostsFiles) ?? PROBE_DEFAULT_KNOWN_HOSTS;
+  const text = probeConfigText(probeConfigIncludes(), known.user, strict, known.global);
   let isolated = false;
   const { ok, stdout } = await withProbeConfigFile(
     text,
     (cfg) => {
       isolated = cfg !== undefined;
-      return runArgsAsync("ssh", argsFor(strict, cfg));
+      return runArgsAsync("ssh", argsFor(strict, cfg, known));
     },
     configDirs,
   );
@@ -1827,7 +2274,7 @@ async function connectivityCheck(
   explicitPort: number | undefined,
   target: ScanTarget,
 ): Promise<{ result: DiagnosticResult; output: string }> {
-  const { outcome, output, note } = await probeSshConnection(host, explicitPort);
+  const { outcome, output, note } = await probeSshConnection(host, explicitPort, undefined, target.knownHostsFiles);
   return { result: withProbeNote(await connectivityResult(host, target, outcome, output), note), output };
 }
 
@@ -1859,21 +2306,40 @@ async function connectivityResult(
     case "host-key-mismatch": {
       // A changed key on a ProxyJump hop or under a HostKeyAlias is about that name.
       const alias = target.hostKeyAlias;
-      const other = otherHostKeyChangeNote(host, target.host, port, output, process.platform, alias);
+      // Pin into the first UserKnownHostsFile; remove from the file(s) the stale entry is in.
+      const knownHostsFile = firstUserKnownHostsFile(target.knownHostsFiles);
+      const removeFrom = await staleKeyFiles(target.host, port, output, alias, target.knownHostsFiles);
+      const other = otherHostKeyChangeNote(
+        host,
+        target.host,
+        port,
+        output,
+        process.platform,
+        alias,
+        knownHostsFile,
+        removeFrom,
+      );
       if (other) return { status: "error", message: other };
       // The target's own entry: under a HostKeyAlias that is the alias, which
       // ssh-keyscan cannot resolve, so the fix scans the HostName and records the alias.
       const fix =
         alias !== undefined
-          ? replaceHostKeyAliasCommand(alias, target.host, port, host, undefined, target.knownHostsFiles?.user[0])
-          : replaceHostKeyCommand(target.host, port);
+          ? replaceHostKeyAliasCommand(alias, target.host, port, host, undefined, knownHostsFile, removeFrom)
+          : replaceHostKeyCommand(target.host, port, undefined, knownHostsFile, removeFrom);
       return {
         status: "error",
         message: `Host key verification failed for ${host}. The host key changed (instance recreated?). Fix: ${fix}`,
       };
     }
     case "host-key-unknown": {
-      const other = otherHostRefusalNote(host, target.host, port, output, target.hostKeyAlias);
+      const other = otherHostRefusalNote(
+        host,
+        target.host,
+        port,
+        output,
+        target.hostKeyAlias,
+        firstUserKnownHostsFile(target.knownHostsFiles),
+      );
       if (other) return { status: "error", message: other };
       // Both notes are about the HostName / caller-alias spellings, which a HostKeyAlias
       // replaces outright, so they cannot explain an aliased target's refusal.
@@ -2085,19 +2551,35 @@ export async function diagnose(host: string, port?: number): Promise<DiagnosticR
     // HostKeyAlias's when it is not the target's own.
     const other = otherHostKeyChange(target.host, target.port, connOutput, target.hostKeyAlias);
     const stale = other ?? target;
+    // The new key is pinned into the first UserKnownHostsFile (a hop's is taken to be the
+    // target's, see otherHostKeyChangeNote); the stale entry is dropped from the file(s)
+    // it is actually in (staleKeyFiles), falling back to that first file.
+    const knownHostsFile = firstUserKnownHostsFile(target.knownHostsFiles);
+    const removeFrom = await staleKeyFiles(
+      target.host,
+      target.port,
+      connOutput,
+      target.hostKeyAlias,
+      target.knownHostsFiles,
+    );
     if (other === undefined && target.hostKeyAlias !== undefined) {
       // The target's own HostKeyAlias entry: never `ssh-keyscan -H <alias>`, which cannot
       // resolve. One line on every platform; it already drops the stale entry first.
       suggestions.push(
-        `Replace stale host key: ${replaceHostKeyAliasCommand(target.hostKeyAlias, target.host, target.port, host, undefined, target.knownHostsFiles?.user[0])}`,
+        `Replace stale host key: ${replaceHostKeyAliasCommand(target.hostKeyAlias, target.host, target.port, host, undefined, knownHostsFile, removeFrom)}`,
       );
-    } else if (process.platform === "win32") {
+    } else if (process.platform === "win32" || knownHostsFile === null) {
       // One line: the win32 remedy leads with ssh_known_hosts_fix, which removes the
       // stale key itself, so a separate `ssh-keygen -R` step ahead of it is redundant.
-      suggestions.push(`Replace stale host key: ${replaceHostKeyCommand(stale.host, stale.port)}`);
+      // With `UserKnownHostsFile none` there is no user file to do either step in.
+      suggestions.push(
+        `Replace stale host key: ${replaceHostKeyCommand(stale.host, stale.port, undefined, knownHostsFile, removeFrom)}`,
+      );
     } else {
-      suggestions.push(`Remove stale host key: ssh-keygen -R "${knownHostsEntryName(stale.host, stale.port)}"`);
-      suggestions.push(`Re-add host key: ${keyscanCommand(stale.host, stale.port)}`);
+      suggestions.push(
+        `Remove stale host key: ${removeHostKeyCommand(stale.host, stale.port, undefined, knownHostsFile, removeFrom)}`,
+      );
+      suggestions.push(`Re-add host key: ${keyscanCommand(stale.host, stale.port, undefined, knownHostsFile)}`);
     }
   }
   if (conn.status === "error" && conn.message.includes("Permission denied")) {

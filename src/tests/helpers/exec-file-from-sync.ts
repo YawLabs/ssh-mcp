@@ -9,7 +9,8 @@
  * The translation mirrors what Node's execFile reports for the same outcomes:
  *   - a return value     -> callback(null, stdout, "")
  *   - a thrown error     -> callback(error, stdout, stderr), the streams decoded from the
- *                           error's buffers, the error itself (message, code) passed through
+ *                           error's buffers, the error itself (message, code) passed through;
+ *                           an exit `status` with no `code` becomes the numeric `code`
  *   - code "ETIMEDOUT"   -> how execFile reports its OWN timeout kill: `killed: true`, no
  *                           exit code, signal SIGTERM (execFileSync says ETIMEDOUT instead)
  *
@@ -40,6 +41,11 @@ export function execFileFromSync(fake: SyncExecFake) {
           });
           callback?.(killed, text(err.stdout), text(err.stderr));
           return;
+        }
+        // execFileSync reports a non-zero exit as `status`; execFile as a numeric `code`.
+        const status = (err as { status?: unknown } | null)?.status;
+        if (err && typeof err === "object" && err.code === undefined && typeof status === "number") {
+          err.code = status;
         }
         callback?.(err, text(err?.stdout), text(err?.stderr));
         return;

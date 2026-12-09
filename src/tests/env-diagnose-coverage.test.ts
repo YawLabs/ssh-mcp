@@ -157,8 +157,10 @@ import {
   checkSshAgent,
   checkSshConfig,
   checkSshKeys,
+  defaultKnownHostsFiles,
   diagnose,
   keyscanCommand,
+  probeKnownHostsFiles,
   probeSshConnection,
   replaceHostKeyCommand,
   runArgs,
@@ -424,13 +426,19 @@ describe("checkGitSsh classifies each provider's real transcript", () => {
   });
 
   describe("invocation", () => {
-    it("runs `ssh -T <probe isolation -o flags> -F <cfg> -- <user>@<host>`", async () => {
+    // checkGitSsh resolves the target with `ssh -G` (carrying the probe's login) BEFORE
+    // the probe: ssh verifies against the known_hosts files ssh -G names for the host,
+    // the files the host-key advice works on. So the probe is the SECOND spawn.
+    const probe = () => calls.find((c) => c.cmd === "ssh" && c.args[0] !== "-G");
+
+    it("runs `ssh -G -l <user> -- <host>`, then `ssh -T <probe isolation -o flags> -F <cfg> -- <user>@<host>`", async () => {
       // The probe's known_hosts isolation, pinned in full by gitcheck-isolation.test.ts.
       sshSays(GITHUB);
       await checkGitSsh("github.com");
-      expect(calls).toHaveLength(1);
-      expect(calls[0].cmd).toBe("ssh");
-      const args = calls[0].args;
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toMatchObject({ cmd: "ssh", args: ["-G", "-l", "git", "--", "github.com"] });
+      expect(calls[1].cmd).toBe("ssh");
+      const args = calls[1].args;
       expect(args[0]).toBe("-T");
       expect(args).toEqual(expect.arrayContaining(["ConnectTimeout=5", "BatchMode=yes", "UpdateHostKeys=no", "-F"]));
       expect(args.slice(-2)).toEqual(["--", "git@github.com"]);
@@ -453,13 +461,13 @@ describe("checkGitSsh classifies each provider's real transcript", () => {
     it("still accepts ordinary users with dots, underscores and inner hyphens", async () => {
       sshSays(GITLAB);
       await checkGitSsh("gitlab.example.test", "git_lab-user.1");
-      expect(calls[0].args.at(-1)).toBe("git_lab-user.1@gitlab.example.test");
+      expect(probe()?.args.at(-1)).toBe("git_lab-user.1@gitlab.example.test");
     });
 
     it("passes a non-default user and host through to the ssh target", async () => {
       sshSays(GITLAB);
       await checkGitSsh("gitlab.example.test", "gitolite");
-      expect(calls[0].args.at(-1)).toBe("gitolite@gitlab.example.test");
+      expect(probe()?.args.at(-1)).toBe("gitolite@gitlab.example.test");
     });
 
     it("rejects an invalid hostname BEFORE spawning ssh", async () => {
@@ -1406,7 +1414,7 @@ describe("checkSshAgent -- both platform branches", () => {
 describe("probeSshConnection builds the ssh argv it claims to", () => {
   // `-F <temp file>` carries the same options to ProxyJump hops (probe-proxyjump.test.ts);
   // its path is random, so only its shape is pinned here.
-  const expectedArgs = (host: string, port: string) => [
+  const expectedArgs = (host: string, port: string, globalKnownHosts = "/dev/null") => [
     "-o",
     "ConnectTimeout=5",
     "-o",
@@ -1416,7 +1424,7 @@ describe("probeSshConnection builds the ssh argv it claims to", () => {
     "-o",
     "UserKnownHostsFile=/dev/null ~/.ssh/known_hosts ~/.ssh/known_hosts2",
     "-o",
-    "GlobalKnownHostsFile=/dev/null",
+    `GlobalKnownHostsFile=${globalKnownHosts}`,
     "-o",
     "UpdateHostKeys=no",
     "-F",
@@ -1699,8 +1707,16 @@ describe("probeSshConnection builds the ssh argv it claims to", () => {
     const r = await testConnection("box.example.test", 2222);
     expect(r.status).toBe("ok");
     expect(r.message).toContain("box.example.test:2222");
-    // calls[0] is the `ssh -G` that resolves the known_hosts target.
-    expect(calls.find((c) => c.args[0] !== "-G")?.args).toEqual(expectedArgs("box.example.test", "2222"));
+    // calls[0] is the `ssh -G` that resolves the known_hosts target, run before the probe
+    // so the probe verifies against the files it names. This stub's `ssh -G` names none,
+    // so they are OpenSSH's defaults: ~/.ssh/known_hosts{,2} after the null device, and
+    // the default GlobalKnownHostsFile pair READ in place of the null device. Reading a
+    // global file cannot pin anything: OpenSSH writes new and updated keys only to the
+    // first UserKnownHostsFile (here /dev/null), never to a GlobalKnownHostsFile.
+    expect(calls[0].args[0]).toBe("-G");
+    const global = probeKnownHostsFiles(defaultKnownHostsFiles())?.global.join(" ");
+    expect(global).not.toContain("/dev/null");
+    expect(calls.find((c) => c.args[0] !== "-G")?.args).toEqual(expectedArgs("box.example.test", "2222", global));
   });
 
   it("carries the port into the diagnose() connectivity check too", async () => {

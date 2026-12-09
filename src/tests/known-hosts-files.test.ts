@@ -1,6 +1,6 @@
 import { generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { asyncVerifier } from "./helpers/exec-file-from-sync.js";
@@ -80,15 +80,21 @@ const {
   checkKnownHosts,
   diagnose,
   hostKeyAliasPinCommand,
+  keyscanCommand,
   knownHostsFilePath,
+  NO_USER_KNOWN_HOSTS_FILE_ADVICE,
+  PROBE_USER_KNOWN_HOSTS,
+  probeKnownHostsFiles,
+  removeHostKeyCommand,
   replaceHostKeyAliasCommand,
+  replaceHostKeyCommand,
   knownHostsFilesFromSshG,
   resolveScanTarget,
   splitKnownHostsFileList,
 } = await import("../diagnose.js");
 const { clearKnownHostTypeCache, clearSshConfigCache, formatDiagnostics, readKnownHostsEntries, resolveConfig } =
   await import("../ssh.js");
-const { fixKnownHosts } = await import("../env.js");
+const { checkGitSsh, fixKnownHosts, testConnection } = await import("../env.js");
 
 /** A fresh ed25519 host key: the wire blob and its base64. */
 function hostKey(): { blob: Buffer; b64: string } {
@@ -424,6 +430,27 @@ describe.skipIf(!hasKeygen)("ssh_known_hosts_fix writes the FIRST UserKnownHosts
     expect(await verifierFor("web").verify(A.blob)).toBe(true);
   });
 
+  // OpenSSH accepts a match from ANY file, so a stale key left in a later file stays
+  // trusted beside the fresh one. The fix removes it from every USER file that holds it
+  // (the files diagnose() / ssh_git_check name) and never edits a global file, which it
+  // reports with the root / elevated removal instead.
+  it("removes the stale key from a LATER user file too, and reports (not edits) a global one", async () => {
+    write(kh1, [`other.test ssh-ed25519 ${C.b64}`]);
+    write(kh2, [`10.9.8.7 ssh-ed25519 ${B.b64}`]);
+    write(g1, [`10.9.8.7 ssh-ed25519 ${B.b64}`]);
+    state.sshG.web = sshG({ hostname: "10.9.8.7", port: "22" });
+    state.keyscan = `10.9.8.7 ssh-ed25519 ${A.b64}\n`;
+    const r = await fixKnownHosts("web");
+    expect(r.status).toBe("ok");
+    expect(readFileSync(kh1, "utf8")).toContain(`10.9.8.7 ssh-ed25519 ${A.b64}`);
+    expect(readFileSync(kh2, "utf8")).not.toContain(B.b64);
+    expect(readFileSync(g1, "utf8")).toBe(`10.9.8.7 ssh-ed25519 ${B.b64}\n`);
+    expect(r.actions).toContain(`Removed old host key for 10.9.8.7 from ${kh2}`);
+    const note = r.actions.find((a) => a.includes(g1));
+    expect(note).toContain("system-wide");
+    expect(note).toContain(`ssh-keygen -R "10.9.8.7" -f "${g1}"`);
+  });
+
   it("refreshes a [host]:port HostKeyAlias the verifier reads, and refuses an unusable one", async () => {
     state.sshG.tun = sshG({ hostname: "127.0.0.1", port: "22", hostkeyalias: "[ex.com]:2222" });
     state.keyscan = `127.0.0.1 ssh-ed25519 ${A.b64}\n`;
@@ -508,6 +535,430 @@ describe("hostKeyAliasPinCommand: display advice that survives the alias and the
   });
 });
 
+// The plain (no HostKeyAlias) pin / replace advice used to name ~/.ssh/known_hosts
+// whatever ssh -G said, so a host whose first UserKnownHostsFile is elsewhere was told
+// to pin into a file neither OpenSSH nor the verifier reads. It now names that file,
+// as the alias advice (above) and ssh_known_hosts_fix (which writes it) already did;
+// the default file keeps the exact old text.
+describe("keyscanCommand / replaceHostKeyCommand: the first UserKnownHostsFile", () => {
+  it("appends to a configured file, posix and win32, a path with a space", () => {
+    const posix = { path: "/srv/kh dir/hosts" };
+    expect(keyscanCommand("web1.test", 2222, "linux", posix)).toBe(
+      'ssh-keyscan -H -p 2222 "web1.test" >> "/srv/kh dir/hosts"',
+    );
+    expect(replaceHostKeyCommand("web1.test", 2222, "linux", posix)).toBe(
+      'ssh-keygen -R "[web1.test]:2222" -f "/srv/kh dir/hosts" && ssh-keyscan -H -p 2222 "web1.test" >> "/srv/kh dir/hosts"',
+    );
+    const win = { path: "D:\\kh dir\\hosts" };
+    expect(keyscanCommand("web1.test", 22, "win32", win)).toBe(
+      'run ssh_known_hosts_fix with host "web1.test" and port 22, or in PowerShell: ssh-keyscan -H "web1.test" | Out-File -Append -Encoding ascii "D:\\kh dir\\hosts"',
+    );
+    expect(replaceHostKeyCommand("web1.test", 22, "win32", win)).toContain(
+      'ssh-keygen -R "web1.test" -f "D:\\kh dir\\hosts"; ssh-keyscan -H "web1.test" | Out-File -Append -Encoding ascii "D:\\kh dir\\hosts"',
+    );
+  });
+
+  // The stale entry is removed from the file(s) it was FOUND in (removeFrom), which can
+  // be a later UserKnownHostsFile than the one the fresh key is pinned into.
+  it("removes from the files the stale entry is in, pins into the first file", () => {
+    const first = { path: "/srv/kh_work" };
+    const second = { path: "/srv/known_hosts" };
+    expect(replaceHostKeyCommand("web1.test", 22, "linux", first, [second])).toBe(
+      'ssh-keygen -R "web1.test" -f "/srv/known_hosts" && ssh-keyscan -H "web1.test" >> "/srv/kh_work"',
+    );
+    expect(replaceHostKeyCommand("web1.test", 22, "linux", first, [first, second])).toBe(
+      'ssh-keygen -R "web1.test" -f "/srv/kh_work" && ssh-keygen -R "web1.test" -f "/srv/known_hosts" && ssh-keyscan -H "web1.test" >> "/srv/kh_work"',
+    );
+    expect(replaceHostKeyCommand("web1.test", 22, "win32", first, [second])).toContain(
+      'in PowerShell: ssh-keygen -R "web1.test" -f "/srv/known_hosts"; ssh-keyscan -H "web1.test" | Out-File -Append -Encoding ascii "/srv/kh_work"',
+    );
+    // Nothing found: the first file, exactly as before.
+    expect(replaceHostKeyCommand("web1.test", 22, "linux", first, [])).toBe(
+      replaceHostKeyCommand("web1.test", 22, "linux", first),
+    );
+    expect(replaceHostKeyAliasCommand("k", "10.0.0.1", 22, undefined, "linux", first, [second])).toMatch(
+      /^ssh-keygen -R "k" -f "\/srv\/known_hosts" && ssh-keyscan[^\n]*>> "\/srv\/kh_work"$/,
+    );
+  });
+
+  // A GlobalKnownHostsFile needs root (an elevated shell on Windows) to edit. Chained
+  // with `&&`, a permission failure there also skipped the re-pin. OpenSSH accepts a
+  // match from any file, so the user-file removal plus the pin is the working fix; the
+  // global removal is split out as its own, privileged step.
+  it("splits a global file's removal out of the chain, as a root / elevated step", () => {
+    const first = { path: "/srv/kh_work" };
+    const second = { path: "/srv/known_hosts" };
+    const global = { path: "/etc/ssh/ssh_known_hosts", global: true as const };
+    expect(replaceHostKeyCommand("web1.test", 22, "linux", first, [second, global])).toBe(
+      'ssh-keygen -R "web1.test" -f "/srv/known_hosts" && ssh-keyscan -H "web1.test" >> "/srv/kh_work" -- then, as root, retire the stale key from the system-wide known_hosts file too: sudo ssh-keygen -R "web1.test" -f "/etc/ssh/ssh_known_hosts"',
+    );
+    // Only in the global file: pin into the first user file, then the root step.
+    expect(replaceHostKeyCommand("web1.test", 22, "linux", first, [global])).toBe(
+      'ssh-keyscan -H "web1.test" >> "/srv/kh_work" -- then, as root, retire the stale key from the system-wide known_hosts file too: sudo ssh-keygen -R "web1.test" -f "/etc/ssh/ssh_known_hosts"',
+    );
+    expect(removeHostKeyCommand("web1.test", 22, "linux", first, [global])).toBe(
+      'sudo ssh-keygen -R "web1.test" -f "/etc/ssh/ssh_known_hosts" (a system-wide known_hosts file: run it as root)',
+    );
+    const winGlobal = { path: "C:\\ProgramData\\ssh\\ssh_known_hosts", global: true as const };
+    const win = replaceHostKeyCommand("web1.test", 22, "win32", { path: "D:\\kh" }, [winGlobal]);
+    expect(win).toContain('in PowerShell: ssh-keyscan -H "web1.test" | Out-File -Append -Encoding ascii "D:\\kh"');
+    expect(win).toMatch(
+      /-- then, from an elevated PowerShell, retire the stale key from the system-wide known_hosts file too: ssh-keygen -R "web1\.test" -f "C:\\ProgramData\\ssh\\ssh_known_hosts"$/,
+    );
+    expect(win).not.toContain("sudo");
+    expect(replaceHostKeyAliasCommand("k", "10.0.0.1", 22, undefined, "linux", first, [second, global])).toMatch(
+      /^ssh-keygen -R "k" -f "\/srv\/known_hosts" && ssh-keyscan[^\n]*>> "\/srv\/kh_work" -- then, as root, [^\n]*: sudo ssh-keygen -R "k" -f "\/etc\/ssh\/ssh_known_hosts"$/,
+    );
+  });
+
+  it("single-quotes a path the shell's double quotes would expand", () => {
+    expect(keyscanCommand("h.test", 22, "linux", { path: "/srv/k$h/hosts" })).toBe(
+      "ssh-keyscan -H \"h.test\" >> '/srv/k$h/hosts'",
+    );
+    expect(keyscanCommand("h.test", 22, "win32", { path: "C:\\k$h\\it's" })).toContain(
+      "Out-File -Append -Encoding ascii 'C:\\k$h\\it''s'",
+    );
+    expect(replaceHostKeyCommand("h.test", 22, "linux", { path: "/srv/k$h/hosts" })).toContain(
+      "ssh-keygen -R \"h.test\" -f '/srv/k$h/hosts'",
+    );
+    // Interactive bash history-expands `!` inside double quotes.
+    expect(keyscanCommand("h.test", 22, "linux", { path: "/srv/k!h/hosts" })).toBe(
+      "ssh-keyscan -H \"h.test\" >> '/srv/k!h/hosts'",
+    );
+  });
+
+  it("the default file (implicit, ssh -G's explicit spelling, or none) keeps the exact old text", () => {
+    const home = join(homedir(), ".ssh", "known_hosts");
+    const defaults = [
+      undefined,
+      { path: home, implicit: true },
+      { path: home },
+      ...(process.platform === "win32"
+        ? [{ path: home.replace(/\\/g, "/") }, { path: home.toUpperCase() }] // MSYS ssh -G / case
+        : []),
+    ];
+    for (const file of defaults) {
+      expect(keyscanCommand("web1.test", 2222, process.platform, file)).toBe(keyscanCommand("web1.test", 2222));
+      expect(replaceHostKeyCommand("web1.test", 2222, process.platform, file)).toBe(
+        replaceHostKeyCommand("web1.test", 2222),
+      );
+      expect(hostKeyAliasPinCommand("k", "10.0.0.1", 22, undefined, process.platform, file)).toBe(
+        hostKeyAliasPinCommand("k", "10.0.0.1", 22),
+      );
+    }
+    expect(keyscanCommand("web1.test", 22, "linux")).toBe('ssh-keyscan -H "web1.test" >> ~/.ssh/known_hosts');
+  });
+});
+
+describe.skipIf(!hasKeygen)("pin advice names the configured first UserKnownHostsFile", () => {
+  let custom = "";
+  beforeEach(() => {
+    const spaced = join(dir, "kh dir").replace(/\\/g, "/");
+    mkdirSync(spaced);
+    custom = `${spaced}/hosts`;
+    write(custom, [`other.test ssh-ed25519 ${C.b64}`]);
+  });
+  const files = () => `${custom} ${kh2}`;
+
+  it("diagnose(): an unpinned host's Known Hosts message and suggestion", async () => {
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: files() });
+    const report = await diagnose("web");
+    const known = report.checks.find((c) => c.name === "Known Hosts");
+    expect(known?.status).toBe("warning");
+    expect(known?.message).toContain(`"${custom}"`);
+    expect(known?.message).not.toContain("~/.ssh/known_hosts");
+    expect(known?.message).not.toContain("USERPROFILE");
+    // A miss in a configured file is ssh-keygen -F's silent exit 1, not an unreadable file.
+    expect(known?.message).not.toContain("Could not read");
+    expect(report.suggestions.find((s) => s.startsWith("Add host key:"))).toContain(`"${custom}"`);
+  });
+
+  it("checkKnownHosts: a host pinned only bare, on port 2222", async () => {
+    write(custom, [`10.9.8.7 ssh-ed25519 ${A.b64}`]);
+    state.sshG.web = sshG({ hostname: "10.9.8.7", port: "2222", userknownhostsfile: files() });
+    const known = await knownCheck("web");
+    expect(known.message).toContain("only for port 22");
+    expect(known.message).toContain(`"${custom}"`);
+  });
+
+  it("the verifier: unknown host under strict mode", async () => {
+    vi.stubEnv("SSH_MCP_STRICT_HOSTKEYS", "1");
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: files() });
+    const { resolved, verify } = verifierFor("web");
+    expect(await verify(A.blob)).toBe(false);
+    expect(resolved.hostKeyRejection?.current?.reason).toBe("unknown-host-strict");
+    expect(resolved.hostKeyRejection?.current?.message).toContain(`"${custom}"`);
+  });
+
+  it("the verifier: a changed key names the file the entry is in", async () => {
+    write(custom, [`10.9.8.7 ssh-ed25519 ${A.b64}`]);
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: files() });
+    const { resolved, verify } = verifierFor("web");
+    expect(await verify(B.blob)).toBe(false);
+    expect(resolved.hostKeyRejection?.current?.reason).toBe("key-mismatch");
+    expect(resolved.hostKeyRejection?.current?.message).toContain(`ssh-keygen -R "10.9.8.7" -f "${custom}"`);
+  });
+
+  it("the auto-diagnose Known Hosts section", async () => {
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: files() });
+    const { resolved } = verifierFor("web");
+    const text = await formatDiagnostics("web", undefined, { kind: "unknown", resolved });
+    expect(text).toMatch(new RegExp(`Add host key: [^\\n]*"${custom.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`));
+  });
+
+  it("diagnose(): a changed key on the probe -- the fix removes from and pins into that file", async () => {
+    write(custom, [`10.9.8.7 ssh-ed25519 ${A.b64}`]);
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: files() });
+    state.probe =
+      "Host key for 10.9.8.7 has changed and you have requested strict checking.\nHost key verification failed.";
+    const report = await diagnose("web");
+    const conn = report.checks.find((c) => c.name === "Connectivity");
+    expect(conn?.message).toContain(`-f "${custom}"`);
+    const text = report.suggestions.join("\n");
+    expect(text).toContain(`ssh-keygen -R "10.9.8.7" -f "${custom}"`);
+    expect(text).toMatch(/ssh-keyscan -H "10\.9\.8\.7"[^\n]*"[^"\n]*kh dir\/hosts"/);
+  });
+
+  it("diagnose(): strict-mode refusal of an unpinned host on the probe", async () => {
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: files() });
+    state.probe =
+      "No ED25519 host key is known for 10.9.8.7 and you have requested strict checking.\nHost key verification failed.";
+    const report = await diagnose("web");
+    const conn = report.checks.find((c) => c.name === "Connectivity");
+    expect(conn?.message).toContain("To pin it:");
+    expect(conn?.message).toContain(`"${custom}"`);
+  });
+
+  // `UserKnownHostsFile ~/.ssh/kh_work ~/.ssh/known_hosts` with the stale key in the
+  // SECOND file (temp-dir stand-ins for both, so nothing under the real ~/.ssh is read).
+  // `ssh-keygen -R ... -f kh_work` would remove nothing and the probe would keep refusing.
+  describe("a stale key in a LATER UserKnownHostsFile", () => {
+    let work = "";
+    const changed =
+      "Host key for 10.9.8.7 has changed and you have requested strict checking.\nHost key verification failed.";
+    beforeEach(() => {
+      work = p("kh_work");
+      write(work, [`other.test ssh-ed25519 ${C.b64}`]);
+      write(kh1, [`10.9.8.7 ssh-ed25519 ${A.b64}`]);
+      state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: `${work} ${kh1}` });
+      state.probe = changed;
+    });
+
+    it("diagnose(): the check and the suggestions remove from that file, pin into the first", async () => {
+      const report = await diagnose("web");
+      const conn = report.checks.find((c) => c.name === "Connectivity");
+      const text = [conn?.message ?? "", ...report.suggestions].join("\n");
+      expect(conn?.message).toContain(`ssh-keygen -R "10.9.8.7" -f "${kh1}"`);
+      expect(report.suggestions.join("\n")).toContain(`ssh-keygen -R "10.9.8.7" -f "${kh1}"`);
+      expect(text).not.toContain(`ssh-keygen -R "10.9.8.7" -f "${work}"`);
+      expect(text).toMatch(
+        new RegExp(`ssh-keyscan -H "10\\.9\\.8\\.7"[^\\n]*"${work.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`),
+      );
+    });
+
+    it("ssh_git_check: the same files", async () => {
+      const r = await checkGitSsh("web");
+      expect(r.message).toContain(`ssh-keygen -R "10.9.8.7" -f "${kh1}"`);
+      expect(r.message).not.toContain(`ssh-keygen -R "10.9.8.7" -f "${work}"`);
+    });
+  });
+
+  it("diagnose(): a stale key in the GlobalKnownHostsFile gets a separate privileged step", async () => {
+    write(g1, [`10.9.8.7 ssh-ed25519 ${A.b64}`]);
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: files() });
+    state.probe =
+      "Host key for 10.9.8.7 has changed and you have requested strict checking.\nHost key verification failed.";
+    const text = (await diagnose("web")).suggestions.join("\n");
+    const how = process.platform === "win32" ? "from an elevated PowerShell" : "as root";
+    const sudo = process.platform === "win32" ? "" : "sudo ";
+    expect(text).toContain(`-- then, ${how}, retire the stale key`);
+    expect(text).toContain(`${sudo}ssh-keygen -R "10.9.8.7" -f "${g1}"`);
+    expect(text).not.toMatch(new RegExp(`-f "${g1.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}" (&&|;) ssh-keyscan`));
+  });
+
+  it("ssh_known_hosts_fix writes the same file the advice names", async () => {
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: files() });
+    state.keyscan = `10.9.8.7 ssh-ed25519 ${A.b64}\n`;
+    expect((await fixKnownHosts("web")).status).toBe("ok");
+    expect(readFileSync(custom, "utf8")).toContain(`10.9.8.7 ssh-ed25519 ${A.b64}`);
+  });
+
+  // There is no user file then: the old fallback (`>> ~/.ssh/known_hosts`) named a file
+  // that neither OpenSSH nor the verifier reads for this host.
+  it("UserKnownHostsFile none: the advice says there is no user file, not ~/.ssh/known_hosts", async () => {
+    write(g1, [`other.test ssh-ed25519 ${C.b64}`]);
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: "none" });
+    const known = await knownCheck("web");
+    expect(known.message).toContain(NO_USER_KNOWN_HOSTS_FILE_ADVICE);
+    expect(known.message).not.toContain("~/.ssh/known_hosts");
+    expect(known.message).not.toContain("USERPROFILE");
+    vi.stubEnv("SSH_MCP_STRICT_HOSTKEYS", "1");
+    const { resolved, verify } = verifierFor("web");
+    expect(await verify(A.blob)).toBe(false);
+    expect(resolved.hostKeyRejection?.current?.message).toContain(NO_USER_KNOWN_HOSTS_FILE_ADVICE);
+  });
+
+  it("UserKnownHostsFile none: every builder says so", () => {
+    for (const platform of ["linux", "win32"] as const) {
+      expect(keyscanCommand("h.test", 22, platform, null)).toBe(NO_USER_KNOWN_HOSTS_FILE_ADVICE);
+      expect(replaceHostKeyCommand("h.test", 22, platform, null)).toBe(NO_USER_KNOWN_HOSTS_FILE_ADVICE);
+      expect(hostKeyAliasPinCommand("k", "h.test", 22, "web", platform, null)).toBe(NO_USER_KNOWN_HOSTS_FILE_ADVICE);
+      expect(replaceHostKeyAliasCommand("k", "h.test", 22, "web", platform, null)).toBe(
+        NO_USER_KNOWN_HOSTS_FILE_ADVICE,
+      );
+    }
+  });
+});
+
+// The diagnostic probe (ssh_test, ssh_diagnose's connectivity check, ssh_git_check)
+// used to read only ~/.ssh/known_hosts{,2}, whatever ssh -G said. With a custom first
+// UserKnownHostsFile, the advice above then removed / pinned in a file the probe never
+// read: its refusal (a changed key in a default file, or an unpinned host under strict
+// mode) came back unchanged after following it. The probe now reads what ssh -G named.
+describe.skipIf(!hasKeygen)("the probe reads the known_hosts files ssh -G named", () => {
+  let custom = "";
+  beforeEach(() => {
+    const spaced = join(dir, "kh dir").replace(/\\/g, "/");
+    mkdirSync(spaced);
+    custom = `${spaced}/hosts`;
+  });
+  const probeCalls = () => state.calls.filter((c) => c.cmd === "ssh" && c.args[0] !== "-G");
+  const opt = (args: string[], key: string) =>
+    args.filter((a, i) => args[i - 1] === "-o" && a.startsWith(`${key}=`)).map((a) => a.slice(key.length + 1));
+  const expectReadsConfigured = () => {
+    const calls = probeCalls();
+    expect(calls.length).toBeGreaterThan(0);
+    for (const { args } of calls) {
+      expect(opt(args, "UserKnownHostsFile")).toEqual([`/dev/null "${custom}" ${kh2}`]);
+      expect(opt(args, "GlobalKnownHostsFile")).toEqual([`${g1} ${g2}`]);
+      expect(opt(args, "StrictHostKeyChecking")).toEqual(["accept-new"]);
+    }
+  };
+
+  it("diagnose()", async () => {
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: `${custom} ${kh2}` });
+    await diagnose("web");
+    expectReadsConfigured();
+  });
+
+  it("ssh_test (testConnection)", async () => {
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: `${custom} ${kh2}` });
+    await testConnection("web");
+    expectReadsConfigured();
+  });
+
+  it("ssh_git_check (checkGitSsh)", async () => {
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: `${custom} ${kh2}` });
+    await checkGitSsh("web");
+    expectReadsConfigured();
+  });
+
+  it("without a usable ssh -G it keeps the old isolation exactly", async () => {
+    await testConnection("noconfig.test");
+    for (const { args } of probeCalls()) {
+      expect(opt(args, "UserKnownHostsFile")).toEqual([PROBE_USER_KNOWN_HOSTS]);
+      expect(opt(args, "GlobalKnownHostsFile")).toEqual(["/dev/null"]);
+    }
+  });
+
+  it("UserKnownHostsFile none / GlobalKnownHostsFile none: the null device alone", async () => {
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: "none", globalknownhostsfile: "none" });
+    await testConnection("web");
+    for (const { args } of probeCalls()) {
+      expect(opt(args, "UserKnownHostsFile")).toEqual(["/dev/null"]);
+      expect(opt(args, "GlobalKnownHostsFile")).toEqual(["/dev/null"]);
+    }
+  });
+
+  it("a changed key refused by the probe: the advice targets a file the probe read", async () => {
+    write(custom, [`10.9.8.7 ssh-ed25519 ${A.b64}`]);
+    state.sshG.web = sshG({ hostname: "10.9.8.7", userknownhostsfile: `${custom} ${kh2}` });
+    state.probe =
+      "Host key for 10.9.8.7 has changed and you have requested strict checking.\nHost key verification failed.";
+    const report = await diagnose("web");
+    expect(report.suggestions.join("\n")).toContain(`-f "${custom}"`);
+    expectReadsConfigured();
+  });
+});
+
+// ssh_test and ssh_git_check passed no HostKeyAlias to otherHostRefusalNote, so a strict
+// refusal of the target's own alias got the generic "a ProxyJump hop, or the
+// HostKeyAlias" wording instead of the alias-pin advice diagnose() gives.
+describe("ssh_test / ssh_git_check: a strict refusal of the target's own HostKeyAlias", () => {
+  const refusal =
+    "No ED25519 host key is known for pinned.alias.test and you have requested strict checking.\nHost key verification failed.";
+  for (const [name, run] of [
+    ["ssh_test", () => testConnection("web")],
+    ["ssh_git_check", () => checkGitSsh("web")],
+  ] as const) {
+    it(`${name}: alias-pin advice into the configured first file`, async () => {
+      vi.stubEnv("SSH_MCP_STRICT_HOSTKEYS", "1");
+      state.sshG.web = sshG({ hostname: "10.9.8.7", hostkeyalias: "pinned.alias.test", userknownhostsfile: kh2 });
+      state.probe = refusal;
+      const r = await run();
+      expect(r.message).toContain("own HostKeyAlias");
+      expect(r.message).toContain(`"${kh2}"`);
+      expect(r.message).not.toContain("a ProxyJump hop, or the HostKeyAlias");
+    });
+  }
+});
+
+describe("probeKnownHostsFiles: the paths as ssh option words", () => {
+  const home = process.platform === "win32" ? "C:\\Users\\x" : "/home/x";
+  const at = (...parts: string[]) => join(home, ...parts);
+  it("spells OpenSSH's default user files as ~ (as before), anything else absolute", () => {
+    const r = probeKnownHostsFiles(
+      {
+        user: [{ path: at(".ssh", "known_hosts") }, { path: at(".ssh", "known_hosts2") }, { path: "/srv/kh" }],
+        global: [{ path: "/etc/ssh/ssh_known_hosts" }],
+      },
+      process.platform,
+      home,
+    );
+    expect(r).toEqual({
+      user: ["~/.ssh/known_hosts", "~/.ssh/known_hosts2", "/srv/kh"],
+      global: ["/etc/ssh/ssh_known_hosts"],
+    });
+  });
+
+  it("forward slashes on win32; a space quoted; % doubled (ssh percent-expands the option)", () => {
+    const r = probeKnownHostsFiles(
+      { user: [{ path: "D:\\kh dir\\50%\\hosts" }], global: [{ path: "C:\\ProgramData\\ssh\\ssh_known_hosts" }] },
+      "win32",
+      "C:\\Users\\x",
+    );
+    expect(r).toEqual({ user: ['"D:/kh dir/50%%/hosts"'], global: ["C:/ProgramData/ssh/ssh_known_hosts"] });
+  });
+
+  // OpenSSH percent-expands (and tilde-expands) UserKnownHostsFile only (ssh.c, the
+  // options.user_hostfiles loop); GlobalKnownHostsFile is opened as written. A doubled
+  // `%` there names a different file, and `~` would be taken literally.
+  it("a GlobalKnownHostsFile is written as-is: no %-doubling, no ~ spelling", () => {
+    const r = probeKnownHostsFiles(
+      {
+        user: [{ path: "/srv/50%/hosts" }],
+        global: [{ path: "/etc/ssh/50%/ssh_known_hosts" }, { path: at(".ssh", "known_hosts") }],
+      },
+      process.platform,
+      home,
+    );
+    const abs =
+      process.platform === "win32" ? at(".ssh", "known_hosts").replaceAll("\\", "/") : at(".ssh", "known_hosts");
+    expect(r).toEqual({ user: ["/srv/50%%/hosts"], global: ["/etc/ssh/50%/ssh_known_hosts", abs] });
+  });
+
+  it("drops a path ssh_config cannot quote (a double quote in it)", () => {
+    expect(probeKnownHostsFiles({ user: [{ path: '/srv/a"b' }], global: [] }, "linux", "/home/x")).toEqual({
+      user: [],
+      global: [],
+    });
+  });
+
+  it("no files known (no usable ssh -G): undefined, and the probe keeps its old options", () => {
+    expect(probeKnownHostsFiles(undefined)).toBeUndefined();
+  });
+});
+
 describe("ssh -G file-list lines, as both ssh builds print them", () => {
   it("splits on a space only where a new absolute path starts", () => {
     expect(splitKnownHostsFileList("/c/Users/jeff/.ssh/known_hosts /c/Users/jeff/.ssh/known_hosts2")).toEqual([
@@ -537,5 +988,19 @@ describe("ssh -G file-list lines, as both ssh builds print them", () => {
     expect(files.global.map((f) => f.path)).toEqual(["/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"]);
     const defaults = knownHostsFilesFromSshG({}, "linux", "/home/u");
     expect(defaults.user[0]).toEqual({ path: join("/home/u", ".ssh", "known_hosts"), implicit: true });
+    expect(defaults.global.every((f) => f.global === true)).toBe(true);
+  });
+
+  // OpenSSH tilde-expands UserKnownHostsFile only: `ssh -G -o GlobalKnownHostsFile=~/g`
+  // prints `~/g` raw (OpenSSH_10.6p2 MSYS, OpenSSH_for_Windows_9.5p2), and ssh opens
+  // that literal path. Expanding it read $HOME/g, a file ssh never reads.
+  it("expands ~ in a user file, not in a global one; global entries are marked", () => {
+    const files = knownHostsFilesFromSshG(
+      { userknownhostsfile: "~/u", globalknownhostsfile: "~/g" },
+      "linux",
+      "/home/u",
+    );
+    expect(files.user).toEqual([{ path: join("/home/u", "u") }]);
+    expect(files.global).toEqual([{ path: "~/g", global: true }]);
   });
 });

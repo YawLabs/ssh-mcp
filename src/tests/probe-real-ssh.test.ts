@@ -1,12 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { utils } from "ssh2";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { classifySshProbe, probeSshArgs, runArgs } from "../diagnose.js";
+import { classifySshProbe, probeKnownHostsFiles, probeSshArgs, runArgs } from "../diagnose.js";
 
 // ---------------------------------------------------------------------------
 // The probe against a REAL ssh client.
@@ -138,6 +138,77 @@ describe.skipIf(!hasSsh)(
 
       expect(r.outcome, r.stdout).toBe("permission-denied");
       expect(readFileSync(pinA, "latin1")).toBe(pinned);
+    });
+
+    // The probe reads the files ssh -G named for the target (probeKnownHostsFiles): a
+    // path with a space goes in double-quoted, and the GlobalKnownHostsFile list is read
+    // too. Both must reach the real client intact, or the probe and the advice disagree.
+    describe("the target's configured files, as probeKnownHostsFiles spells them", () => {
+      let spaced: string;
+      let global: string;
+      beforeEach(() => {
+        const sub = join(dir, "kh dir");
+        mkdirSync(sub);
+        spaced = join(sub, "hosts");
+        global = join(dir, "ssh_known_hosts");
+      });
+      const probeFiles = (strict: boolean) => {
+        const words = probeKnownHostsFiles({ user: [{ path: spaced }], global: [{ path: global }] });
+        if (!words) throw new Error("no words");
+        const args = probeSshArgs("127.0.0.1", port, words.user, strict, undefined, words.global);
+        const { ok, stdout } = runArgs("ssh", args);
+        return { ok, stdout, outcome: classifySshProbe(ok, stdout) };
+      };
+
+      it("a changed key in a file whose path has a space is a mismatch; that file is not rewritten", () => {
+        const stale = entry(OTHER_KEY.public);
+        writeFileSync(spaced, stale);
+        const r = probeFiles(false);
+        expect(r.outcome, r.stdout).toBe("host-key-mismatch");
+        expect(readFileSync(spaced, "latin1")).toBe(stale);
+      });
+
+      it("a key pinned there passes strict mode", () => {
+        writeFileSync(spaced, entry(HOST_KEY.public));
+        expect(probeFiles(true).outcome).toBe("permission-denied");
+      });
+
+      it("a key pinned only in the global file passes strict mode; nothing is written", () => {
+        writeFileSync(global, entry(HOST_KEY.public));
+        const r = probeFiles(true);
+        expect(r.outcome, r.stdout).toBe("permission-denied");
+        expect(existsSync(spaced)).toBe(false);
+      });
+
+      // The probe reads GlobalKnownHostsFile instead of pointing it at /dev/null. That is
+      // safe because OpenSSH writes new keys (accept-new) and hostkeys-update changes
+      // only to the FIRST UserKnownHostsFile (/dev/null here), never to a global file --
+      // measured here against an EXISTING global file, which must stay byte-identical.
+      it("accept-new against an existing global file without the host: the global file is not written", () => {
+        const unrelated =
+          "unrelated.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUnrelatedUnrelatedUnrelatedUnrelated00\n";
+        writeFileSync(global, unrelated);
+        const r = probeFiles(false);
+        expect(r.outcome, r.stdout).toBe("permission-denied");
+        expect(readFileSync(global, "latin1")).toBe(unrelated);
+        expect(existsSync(spaced)).toBe(false);
+      });
+
+      it("a changed key in the global file is a mismatch, and the global file is not rewritten", () => {
+        const stale = entry(OTHER_KEY.public);
+        writeFileSync(global, stale);
+        const r = probeFiles(false);
+        expect(r.outcome, r.stdout).toBe("host-key-mismatch");
+        expect(readFileSync(global, "latin1")).toBe(stale);
+        expect(existsSync(spaced)).toBe(false);
+      });
+
+      it("accept-new with no pin anywhere: accepted, and nothing is written to either file", () => {
+        const r = probeFiles(false);
+        expect(r.outcome, r.stdout).toBe("permission-denied");
+        expect(existsSync(spaced)).toBe(false);
+        expect(existsSync(global)).toBe(false);
+      });
     });
   },
 );

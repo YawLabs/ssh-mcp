@@ -260,10 +260,21 @@ for (const platform of ["linux", "win32"] as const) {
         expect(r.message).not.toContain(targetFix());
       });
 
-      it("a HostKeyAlias's changed key names the alias", async () => {
+      // `aliased` has `HostKeyAlias pinned.alias.test`, so OpenSSH looks it up under the
+      // alias ONLY (sshconnect.c: hostfile_hostname = host_key_alias): a changed key under
+      // the alias IS the target's own changed key, not another host's. ssh_test resolves
+      // the alias before the probe and keeps its own-target wording -- ssh_known_hosts_fix
+      // replaces the alias entry -- consistent with ssh_git_check and diagnose() below,
+      // which give the alias remedy (scan the HostName, record under the alias). It used
+      // to call this another host's key and advise `ssh-keyscan -H "pinned.alias.test"`,
+      // which cannot resolve.
+      it("a HostKeyAlias's changed key is the target's own: the ssh_known_hosts_fix wording", async () => {
         sshOutput = ALIAS;
         const r = await testConnection("aliased");
-        expect(r.message).toContain(replaceHostKeyCommand("pinned.alias.test", 22, platform));
+        expect(r.message).toBe(
+          "Host key mismatch for aliased. Instance was likely recreated. Fix with ssh_known_hosts_fix.",
+        );
+        expect(r.message).not.toContain("ProxyJump hop");
       });
 
       it.each([
@@ -288,10 +299,18 @@ for (const platform of ["linux", "win32"] as const) {
         expect(r.message).not.toContain(targetFix());
       });
 
-      it("a HostKeyAlias's changed key names the alias", async () => {
+      // As ssh_test above: the alias is the target's own entry, so the remedy is the
+      // same alias replacement diagnose() gives, never ssh-keyscan of the alias.
+      it("a HostKeyAlias's changed key is the target's own: the alias remedy diagnose() gives", async () => {
         sshOutput = ALIAS;
-        expect((await checkGitSsh("aliased")).message).toContain(
-          replaceHostKeyCommand("pinned.alias.test", 22, platform),
+        const r = await checkGitSsh("aliased");
+        expect(r.message).toBe(
+          `Host key verification failed for aliased: the key it presented does not match the one pinned in known_hosts (the key changed, or something is intercepting the connection). Nothing was written to known_hosts. If the change is expected: ${replaceHostKeyAliasCommand("pinned.alias.test", "127.0.0.1", 56809, "aliased", platform)}`,
+        );
+        expect(r.message).not.toMatch(/ssh-keyscan[^|;&\n]*"pinned\.alias\.test"/);
+        const report = await diagnose("aliased");
+        expect(report.checks.find((c) => c.name === "Connectivity")?.message).toContain(
+          replaceHostKeyAliasCommand("pinned.alias.test", "127.0.0.1", 56809, "aliased", platform),
         );
       });
 

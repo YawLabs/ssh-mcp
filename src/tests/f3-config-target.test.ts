@@ -256,10 +256,20 @@ describe("F3 follow-up -- ssh_known_hosts_fix retires a stale alias entry", () =
   });
 });
 
-describe("F3 follow-up -- ssh_test resolves ssh_config only when it needs to", () => {
-  it("skips `ssh -G` when the caller gave a port and the probe succeeded", async () => {
+// ssh_test used to skip `ssh -G` when the caller gave a port and the probe succeeded.
+// It now resolves the target ONCE, before the probe, on every call: the probe verifies
+// against the known_hosts files ssh -G names for the host (probeKnownHostsFiles), so a
+// probe run without them can disagree with ssh_exec and with the advice. Correctness
+// over one spawn. Reusing ssh.ts's sshConfigCache instead was rejected: ssh.ts imports
+// this module (a cycle), its key carries the dialing login that ssh_test does not have,
+// and a hit lives for the whole process -- ssh_test is the tool an operator re-runs right
+// after editing ssh_config, and would keep reporting the old files.
+describe("F3 follow-up -- ssh_test resolves ssh_config once, before the probe", () => {
+  it("spawns exactly one `ssh -G` (with the caller's port), ahead of the probe, even when the probe succeeds", async () => {
     machine();
     expect((await testConnection("web", 2200)).message).toMatch(/^Connected to web:2200 /);
-    expect(calls.some((c) => c.cmd === "ssh" && c.args[0] === "-G")).toBe(false);
+    const sshCalls = calls.filter((c) => c.cmd === "ssh");
+    expect(sshCalls.map((c) => c.args[0] === "-G")).toEqual([true, false]);
+    expect(sshCalls[0].args).toEqual(["-G", "-p", "2200", "--", "web"]);
   });
 });

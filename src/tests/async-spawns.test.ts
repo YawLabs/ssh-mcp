@@ -40,7 +40,9 @@ const SLOWED = new Set(["ssh", "ssh-keygen", "ssh-add", "ssh-keyscan", "ssh-agen
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   const redirect = (cmd: string, args: readonly string[]): [string, string[]] | null => {
-    if (!slow.active || !SLOWED.has(cmd)) return null;
+    // cygpath runs by full path (the one beside the ssh: msysRootMapper), so match the base name.
+    const name = (cmd.split(/[\\/]/).pop() ?? cmd).replace(/\.exe$/i, "");
+    if (!slow.active || !SLOWED.has(name)) return null;
     slow.calls.push(`${cmd} ${args.join(" ")}`);
     const real = cmd === "ssh" ? ["-F", slow.sshConfig, ...args] : [...args];
     return [process.execPath, [slow.script, String(slow.ms), slow.mode, cmd, ...real]];
@@ -336,7 +338,7 @@ describe("runArgsAsync", () => {
       cmd: string,
       args: string[],
       options?: { env?: Record<string, string | undefined>; timeoutMs?: number },
-    ) => Promise<{ stdout: string; ok: boolean }>;
+    ) => Promise<{ stdout: string; ok: boolean; exitCode?: number }>;
   };
   const node = process.execPath;
 
@@ -350,7 +352,15 @@ describe("runArgsAsync", () => {
       "-e",
       "process.stdout.write('out\\n'); process.stderr.write('err\\n'); process.exit(3)",
     ]);
-    expect(r).toEqual({ stdout: "out\nerr", ok: false });
+    expect(r).toEqual({ stdout: "out\nerr", ok: false, exitCode: 3 });
+  });
+
+  it("the sync runArgs reports the same exit status, and neither does on a spawn failure", async () => {
+    const script = "process.stdout.write('out\\n'); process.stderr.write('err\\n'); process.exit(3)";
+    expect(diagnoseModule.runArgs(node, ["-e", script])).toEqual({ stdout: "out\nerr", ok: false, exitCode: 3 });
+    const missing = "ssh-mcp-no-such-binary-for-test";
+    expect(diagnoseModule.runArgs(missing, [])).not.toHaveProperty("exitCode");
+    expect(await runArgsAsync(missing, [])).not.toHaveProperty("exitCode");
   });
 
   it("says 'timed out' in words when it kills a child at its timeout", async () => {

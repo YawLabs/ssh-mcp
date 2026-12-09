@@ -21,6 +21,7 @@ import {
   checkSshKeys,
   type DiagnosticResult,
   defaultKnownHostsFiles,
+  firstUserKnownHostsFile,
   hostKeyAliasPinCommand,
   INVALID_SSH_HOST_SUGGESTION,
   interpretKnownHostsLookup,
@@ -885,8 +886,15 @@ function buildHostVerifier(
   // cannot work (it is no DNS name): scan the HostName, record under the alias.
   const keyscan =
     alias !== undefined
-      ? hostKeyAliasPinCommand(alias, remediation.host, remediation.port, hosts[0], undefined, files.user[0])
-      : keyscanCommand(remediation.host, remediation.port);
+      ? hostKeyAliasPinCommand(
+          alias,
+          remediation.host,
+          remediation.port,
+          hosts[0],
+          undefined,
+          firstUserKnownHostsFile(files),
+        )
+      : keyscanCommand(remediation.host, remediation.port, undefined, firstUserKnownHostsFile(files));
   const targets = verifierTargets(hosts, port, alias);
   // An alias that yields no lookup spelling fails CLOSED. Falling through to the
   // unknown-host branch below would accept any key (trust-always) for a host OpenSSH
@@ -1815,9 +1823,9 @@ export async function formatDiagnostics(
                   checkPort,
                   subjectHost,
                   undefined,
-                  sources.files.user[0],
+                  firstUserKnownHostsFile(sources.files),
                 )
-              : keyscanCommand(checkHost, target?.port)
+              : keyscanCommand(checkHost, target?.port, undefined, firstUserKnownHostsFile(sources?.files))
           }`,
         );
       }
