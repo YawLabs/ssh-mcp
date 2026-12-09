@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] — 2026-12-09
+
 ### Security
 - **An ssh_config alias's known_hosts entry no longer outvotes the HostName's.** The host-key verifier accepted a key that matched an entry under EITHER the name the caller passed (an ssh_config alias) or the HostName it resolves to. So a leftover `prod` line from when `prod` pointed elsewhere was accepted at the new address, where OpenSSH, which looks up the HostName alone, refuses it as a changed key. The HostName's entries now decide whenever it has any. The alias entry (which `ssh_known_hosts_fix` used to write) decides only when the HostName has none. The `ssh-keygen -R` advice on a mismatch still names every stale line.
 - **A failed `ssh -G` now fails the host-key check closed.** When `ssh -G` ran and failed (a bad option, exit 255, the 10 s timeout on a slow `Match exec`, or a kill by signal or output overflow), the host's `UserKnownHostsFile`, `HostKeyAlias` and `ProxyJump` were silently dropped for the 30 s the failure is cached. A host pinned only in a custom known_hosts file or under a `HostKeyAlias` then became an unknown host, accepted with any key outside strict mode. An unknown host key is now refused in that case, whatever the mode, with reason `ssh-config-unreadable` and the `ssh -G` error in the message. Keys pinned in the default known_hosts files still verify, and a machine with no `ssh` client at all keeps the old fallback.
