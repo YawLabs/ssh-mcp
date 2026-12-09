@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { Duplex } from "node:stream";
 import { Client, type ConnectConfig } from "ssh2";
 
@@ -110,23 +110,62 @@ let exitHookInstalled = false;
 
 // A ProxyCommand child outlives this process unless something kills it: on POSIX it is
 // in its own process group (above), so a terminal's signal does not reach it either.
-// The exit hook is synchronous by necessity; on Windows it kills the direct child
-// only (taskkill would need a synchronous spawn per child at shutdown), after which a
-// grandchild sees its stdin close.
-function track(child: ChildProcess): void {
-  live.add(child);
-  if (!exitHookInstalled) {
-    exitHookInstalled = true;
-    process.once("exit", () => {
-      for (const c of live) {
+//
+// The exit hook is synchronous by necessity, and it is what still runs when the process
+// exits before an asynchronous kill (pool drain -> client.end() -> sock 'finish' ->
+// killProxyTree) has landed. On Windows the child is cmd.exe and the real command its
+// grandchild: child.kill() ends cmd.exe alone and orphans the relay, which then lives on
+// unless it happens to exit on stdin EOF (measured: two relays leaked per test run). So
+// Windows gets ONE synchronous `taskkill /T /F` naming every child still running. A child
+// Node has already seen exit is skipped: its PID may have been reused (see `kill` below).
+const EXIT_TASKKILL_TIMEOUT_MS = 5000;
+
+/** Kill every live ProxyCommand tree before returning. The process-exit backstop. */
+export function killLiveProxyTreesSync(): void {
+  if (process.platform === "win32") {
+    const running = [...live].filter((c) => c.pid !== undefined && c.exitCode === null && c.signalCode === null);
+    if (running.length === 0) return;
+    let treeKilled = false;
+    try {
+      const r = spawnSync(taskkillPath(), [...running.flatMap((c) => ["/pid", String(c.pid)]), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: EXIT_TASKKILL_TIMEOUT_MS,
+      });
+      treeKilled = !r.error;
+    } catch {
+      // fall back to the direct children below
+    }
+    if (!treeKilled) {
+      for (const c of running) {
         try {
-          if (process.platform !== "win32" && c.pid !== undefined) process.kill(-c.pid, "SIGTERM");
-          else c.kill();
+          c.kill();
         } catch {
           // already gone
         }
       }
-    });
+    }
+    return;
+  }
+  for (const c of live) {
+    try {
+      if (c.pid !== undefined) process.kill(-c.pid, "SIGTERM");
+      else c.kill();
+    } catch {
+      // already gone
+    }
+  }
+}
+
+function taskkillPath(): string {
+  return `${process.env.SystemRoot || "C:\\Windows"}\\System32\\taskkill.exe`;
+}
+
+function track(child: ChildProcess): void {
+  live.add(child);
+  if (!exitHookInstalled) {
+    exitHookInstalled = true;
+    process.once("exit", killLiveProxyTreesSync);
   }
 }
 
@@ -138,7 +177,7 @@ export function killProxyTree(child: ChildProcess): void {
   if (pid === undefined) return; // never started
   if (process.platform === "win32") {
     // child.kill() would end cmd.exe and leave the actual command (its child) running.
-    const taskkill = `${process.env.SystemRoot || "C:\\Windows"}\\System32\\taskkill.exe`;
+    const taskkill = taskkillPath();
     try {
       spawn(taskkill, ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => {
         try {

@@ -1,12 +1,12 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: the ${VAR} strings here are literal ssh_config text under test, not templates.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Server, utils } from "ssh2";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConnectionPool } from "../pool.js";
-import { connectViaProxyCommand } from "../proxy-command.js";
+import { connectViaProxyCommand, killLiveProxyTreesSync } from "../proxy-command.js";
 import {
   classifySshFailure,
   clearSshConfigCache,
@@ -100,8 +100,29 @@ beforeAll(() => {
   writeFileSync(bridgeScript, BRIDGE_SOURCE);
   writeFileSync(failScript, FAIL_SOURCE);
 });
-afterAll(() => {
-  if (workDir) rmSync(workDir, { recursive: true, force: true });
+// Every bridge a test started must be dead before this file ends. vitest stops a fork
+// worker with fork.kill() -- TerminateProcess on Windows, so no 'exit' hook runs -- and
+// libuv's kill-on-close job then ends cmd.exe but not the relay it started (a grandchild
+// breaks away from the job): any kill still in flight is lost and the relay is orphaned.
+// Wait out the in-flight kills, then end any survivor so a failing test cannot leak one.
+afterAll(async () => {
+  if (!workDir) return;
+  const pids = readdirSync(workDir)
+    .filter((f) => f.startsWith("pid-"))
+    .map((f) => readPid(join(workDir, f)))
+    .filter((pid) => Number.isInteger(pid) && pid > 0)
+    // Only a relay still alive NOW can be one this file leaked; a pid whose process
+    // already exited may since have been reused by something unrelated.
+    .filter(isAlive);
+  await waitFor(() => !pids.some(isAlive), 5000);
+  for (const pid of pids.filter(isAlive)) {
+    try {
+      process.kill(pid);
+    } catch {
+      // already gone
+    }
+  }
+  rmSync(workDir, { recursive: true, force: true });
 });
 
 beforeEach(() => {
@@ -476,6 +497,35 @@ describe("ProxyCommand over a real ssh2 server", () => {
     }
   });
 
+  it("the process-exit backstop kills a live ProxyCommand's whole tree synchronously", async () => {
+    // process.once("exit") runs killLiveProxyTreesSync: nothing asynchronous happens after
+    // it, so the tree must be gone when it returns. On Windows the child is cmd.exe and the
+    // relay its grandchild; killing cmd.exe alone (child.kill) orphaned the relay -- two of
+    // these bridges outlived every vitest run of this file, whose worker exited before the
+    // async pool-drain kill landed.
+    const server = await startServer("x");
+    const pidFile = join(workDir, "pid-exit-hook");
+    try {
+      const client = await connectViaProxyCommand(
+        { host: "127.0.0.1", port: server.port, username: "u", password: "x" },
+        `${q(process.execPath)} ${q(bridgeScript)} 127.0.0.1 ${server.port} ${q(pidFile)}`,
+      );
+      try {
+        expect(await waitFor(() => existsSync(pidFile))).toBe(true);
+        const pid = readPid(pidFile);
+        expect(isAlive(pid)).toBe(true);
+        killLiveProxyTreesSync();
+        // POSIX delivers SIGTERM asynchronously; Windows' taskkill /F has returned by now.
+        if (process.platform === "win32") expect(isAlive(pid)).toBe(false);
+        else expect(await waitFor(() => !isAlive(pid), 2000)).toBe(true);
+      } finally {
+        client.end();
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
   it("kills the child on a handshake/auth failure and keeps ssh2's auth error", async () => {
     const server = await startServer("x", { rejectAuth: true });
     const pidFile = join(workDir, "pid-auth");
@@ -605,6 +655,12 @@ describe("ProxyCommand over a real ssh2 server", () => {
       pool.release(a);
       pool.release(a2);
       pool.release(b);
+      // Draining the pool ends both connections, and that must take each route's relay
+      // with it. The bridge ignores stdin EOF, so only a kill ends it.
+      const pids = ["pid-route-a", "pid-route-b"].map((f) => readPid(join(workDir, f)));
+      expect(pids.every(isAlive)).toBe(true);
+      pool.drain();
+      expect(await waitFor(() => !pids.some(isAlive))).toBe(true);
     } finally {
       pool.drain();
       await server.close();
