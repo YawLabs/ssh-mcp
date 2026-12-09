@@ -36,8 +36,8 @@ describe("formatDiagnostics — 2s TTL cache on agent/keys checks", () => {
     agentMock.mockClear();
     keysMock.mockClear();
 
-    ssh.formatDiagnostics("example.com");
-    ssh.formatDiagnostics("example.com");
+    await ssh.formatDiagnostics("example.com");
+    await ssh.formatDiagnostics("example.com");
 
     expect(agentMock).toHaveBeenCalledTimes(1);
     expect(keysMock).toHaveBeenCalledTimes(1);
@@ -51,15 +51,45 @@ describe("formatDiagnostics — 2s TTL cache on agent/keys checks", () => {
     agentMock.mockClear();
     keysMock.mockClear();
 
-    ssh.formatDiagnostics("example.com");
+    await ssh.formatDiagnostics("example.com");
     expect(agentMock).toHaveBeenCalledTimes(1);
     expect(keysMock).toHaveBeenCalledTimes(1);
 
     // 2s TTL — bump past it and confirm the cache is busted.
     vi.advanceTimersByTime(2001);
 
-    ssh.formatDiagnostics("example.com");
+    await ssh.formatDiagnostics("example.com");
     expect(agentMock).toHaveBeenCalledTimes(2);
     expect(keysMock).toHaveBeenCalledTimes(2);
+  });
+
+  // The TTL starts when the probe SETTLES: `ssh-add -l` can run far past 2s, and a burst
+  // arriving during that wait must share the one pending probe, not spawn its own.
+  it("shares a pending agent probe that outlives the TTL", async () => {
+    const ssh = await import("../ssh.js");
+    const diag = await import("../diagnose.js");
+    const agentMock = vi.mocked(diag.checkSshAgent);
+    agentMock.mockClear();
+    let settle: (r: { status: "ok"; message: string }) => void = () => {};
+    agentMock.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          settle = r;
+        }) as never,
+    );
+
+    const first = ssh.formatDiagnostics("example.com");
+    vi.advanceTimersByTime(5000);
+    const second = ssh.formatDiagnostics("example.com");
+    settle({ status: "ok", message: "agent ok" });
+    await Promise.all([first, second]);
+    expect(agentMock).toHaveBeenCalledTimes(1);
+
+    // Fresh for the TTL after it settled, then re-run.
+    await ssh.formatDiagnostics("example.com");
+    expect(agentMock).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(2001);
+    await ssh.formatDiagnostics("example.com");
+    expect(agentMock).toHaveBeenCalledTimes(2);
   });
 });

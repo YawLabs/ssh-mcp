@@ -88,6 +88,10 @@ describe("tool annotations", () => {
         "ssh_stat",
         "ssh_read_file",
         "ssh_diagnose",
+        // Same isolated probe as ssh_diagnose: it never writes known_hosts.
+        "ssh_test",
+        // Runs `ssh -T` with that same isolation (runIsolatedSsh, diagnose.ts).
+        "ssh_git_check",
         "ssh_find",
         "ssh_tail",
         "ssh_service_status",

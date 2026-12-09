@@ -1,0 +1,438 @@
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { Duplex } from "node:stream";
+import { Client, type ConnectConfig } from "ssh2";
+
+// ssh_config ProxyCommand: the connection's byte stream is a local child process's
+// stdin/stdout instead of a TCP socket (`ssh -W`, `nc`, `cloudflared access ssh`, the
+// AWS SSM plugin). This module owns the child: starting it the way OpenSSH does,
+// handing ssh2 a Duplex over its stdio, and killing it -- with its process tree --
+// whenever the connection it carries is over, however that happens.
+//
+// Trust: the command text is the operator's own ssh_config, run with the same trust
+// OpenSSH gives it. The only CALLER-influenced text in it is what the %h %n %r %k
+// tokens substitute, which `proxyTokenValueIsSafe` vets before it can reach a shell.
+
+/** `code` of every error a ProxyCommand problem raises. Match on this, not the message. */
+export const PROXY_COMMAND_ERROR_CODE = "ERR_SSH_MCP_PROXY_COMMAND";
+
+/** How much of the child's stderr an early-exit error quotes. The rest is drained unread. */
+export const PROXY_STDERR_MAX_BYTES = 2048;
+
+/**
+ * A ProxyCommand that could not be used: refused by configuration (ProxyUseFdpass, a
+ * token ssh rejects, an unsafe substituted value), not startable, or exited before
+ * the SSH handshake completed. classifySshFailure treats it as a network failure --
+ * the server was never reached, so this machine's agent and keys cannot explain it.
+ */
+export class ProxyCommandError extends Error {
+  readonly code = PROXY_COMMAND_ERROR_CODE;
+  /** The expanded command, when expansion got that far. */
+  readonly command?: string;
+  /** The head of the child's stderr, when a child ran. */
+  readonly stderr?: string;
+  constructor(message: string, options: { command?: string; stderr?: string; cause?: unknown } = {}) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
+    this.name = "ProxyCommandError";
+    this.command = options.command;
+    this.stderr = options.stderr;
+  }
+}
+
+export function isProxyCommandError(err: unknown): err is ProxyCommandError {
+  return typeof err === "object" && err !== null && (err as { code?: unknown }).code === PROXY_COMMAND_ERROR_CODE;
+}
+
+// Letters and digits of any script (an IDN host, a non-ASCII login), combining marks,
+// and `. _ @ : + -`, plus `%` where the caller allows it. `:` and `%` are an IPv6
+// literal and its zone id. Everything a POSIX shell or cmd.exe treats as syntax --
+// whitespace, quotes, `$`, backticks, `;`, `&`, `|`, `<`, `>`, parentheses, braces, `\`,
+// `*`, `?`, `[`, `~`, `#`, `!`, `^` -- is outside the set. This is OpenSSH 9.6's
+// CVE-2023-51385 fix (valid_ruser / valid_hostname for values that reach
+// ProxyCommand), made an allowlist.
+const SAFE_TOKEN_VALUE = /^[\p{L}\p{M}\p{N}._@:+-]+$/u;
+const SAFE_TOKEN_VALUE_WITH_PERCENT = /^[\p{L}\p{M}\p{N}._@:%+-]+$/u;
+// Windows: ASCII only. Node hands cmd.exe a UTF-16 command line, but a child built for
+// the ANSI code page gets its argv through the "best fit" conversion, which maps some
+// letters onto shell syntax -- measured: U+02BA (MODIFIER LETTER DOUBLE PRIME, an `Lm`
+// letter the set above admits) arrived as `"`, closing a quoted argument cmd.exe had
+// already parsed. No allowlist of non-ASCII letters is safe against every code page.
+const SAFE_TOKEN_VALUE_ASCII = /^[A-Za-z0-9._@:+-]+$/;
+
+/**
+ * True when a value %h / %n / %r / %k substitutes is safe to put in a shell command
+ * unquoted. A leading `-` is refused too: `ssh -W %h:%p -l %r jump` with a login of
+ * `-oProxyCommand=...` would be an option, not a name. The caller's host already
+ * passed isValidSshHost (a subset of this); the username is the gap this closes --
+ * nothing else validates it.
+ *
+ * `%` is refused unless `allowPercent`: cmd.exe (the Windows ProxyCommand shell)
+ * expands `%NAME%` BEFORE it parses `&` and `|`, so `%EVIL%` would run whatever an
+ * environment variable holds, or at least leak it as a login. Only a POSIX host's
+ * IPv6 zone id (`fe80::1%eth0`) has a reason to carry one.
+ *
+ * `asciiOnly` (every value on Windows) narrows letters and digits to ASCII and never
+ * allows `%`; see SAFE_TOKEN_VALUE_ASCII.
+ */
+export function proxyTokenValueIsSafe(
+  value: string,
+  options: { allowPercent?: boolean; asciiOnly?: boolean } = {},
+): boolean {
+  const allowed = options.asciiOnly
+    ? SAFE_TOKEN_VALUE_ASCII
+    : options.allowPercent
+      ? SAFE_TOKEN_VALUE_WITH_PERCENT
+      : SAFE_TOKEN_VALUE;
+  return allowed.test(value) && !value.startsWith("-");
+}
+
+/**
+ * Start the command the way OpenSSH does on each platform.
+ *
+ * POSIX: `$SHELL -c "exec <command>"` (`/bin/sh` when SHELL is unset), exactly as
+ * sshconnect.c ssh_proxy_connect does; `exec` makes the command itself the child, so
+ * there is no lingering shell. `detached` puts it in its own process group so the
+ * whole tree can be signalled at once (killProxyTree), which a command that forks
+ * (an SSM plugin, a wrapper script) needs.
+ *
+ * Windows: `cmd.exe /d /s /c "<command>"` (Node's `shell: true`). Win32-OpenSSH runs
+ * ProxyCommand without a POSIX shell, so `exec` is not prepended, and a command
+ * written for it already avoids sh syntax. The process tree is killed with taskkill.
+ */
+export function spawnProxyCommand(command: string): ChildProcess {
+  if (process.platform === "win32") {
+    return spawn(command, { shell: true, windowsHide: true, stdio: "pipe" });
+  }
+  return spawn(process.env.SHELL || "/bin/sh", ["-c", `exec ${command}`], { stdio: "pipe", detached: true });
+}
+
+const live = new Set<ChildProcess>();
+let exitHookInstalled = false;
+
+// A ProxyCommand child outlives this process unless something kills it: on POSIX it is
+// in its own process group (above), so a terminal's signal does not reach it either.
+//
+// The exit hook is synchronous by necessity, and it is what still runs when the process
+// exits before an asynchronous kill (pool drain -> client.end() -> sock 'finish' ->
+// killProxyTree) has landed. On Windows the child is cmd.exe and the real command its
+// grandchild: child.kill() ends cmd.exe alone and orphans the relay, which then lives on
+// unless it happens to exit on stdin EOF (measured: two relays leaked per test run). So
+// Windows gets ONE synchronous `taskkill /T /F` naming every child still running. A child
+// Node has already seen exit is skipped: its PID may have been reused (see `kill` below).
+const EXIT_TASKKILL_TIMEOUT_MS = 5000;
+
+/** Kill every live ProxyCommand tree before returning. The process-exit backstop. */
+export function killLiveProxyTreesSync(): void {
+  if (process.platform === "win32") {
+    const running = [...live].filter((c) => c.pid !== undefined && c.exitCode === null && c.signalCode === null);
+    if (running.length === 0) return;
+    let treeKilled = false;
+    try {
+      const r = spawnSync(taskkillPath(), [...running.flatMap((c) => ["/pid", String(c.pid)]), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: EXIT_TASKKILL_TIMEOUT_MS,
+      });
+      treeKilled = !r.error;
+    } catch {
+      // fall back to the direct children below
+    }
+    if (!treeKilled) {
+      for (const c of running) {
+        try {
+          c.kill();
+        } catch {
+          // already gone
+        }
+      }
+    }
+    return;
+  }
+  for (const c of live) {
+    try {
+      if (c.pid !== undefined) process.kill(-c.pid, "SIGTERM");
+      else c.kill();
+    } catch {
+      // already gone
+    }
+  }
+}
+
+function taskkillPath(): string {
+  return `${process.env.SystemRoot || "C:\\Windows"}\\System32\\taskkill.exe`;
+}
+
+function track(child: ChildProcess): void {
+  live.add(child);
+  if (!exitHookInstalled) {
+    exitHookInstalled = true;
+    process.once("exit", killLiveProxyTreesSync);
+  }
+}
+
+const SIGKILL_AFTER_MS = 2000;
+
+/** Kill the child and everything it started. Idempotent, never throws. */
+export function killProxyTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (pid === undefined) return; // never started
+  if (process.platform === "win32") {
+    // child.kill() would end cmd.exe and leave the actual command (its child) running.
+    const taskkill = taskkillPath();
+    try {
+      spawn(taskkill, ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => {
+        try {
+          child.kill();
+        } catch {
+          // already gone
+        }
+      });
+    } catch {
+      try {
+        child.kill();
+      } catch {
+        // already gone
+      }
+    }
+    return;
+  }
+  const signalGroup = (signal: NodeJS.Signals | 0): boolean => {
+    try {
+      process.kill(-pid, signal);
+      return true;
+    } catch {
+      return false; // ESRCH: the group is gone
+    }
+  };
+  if (!signalGroup("SIGTERM")) {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // already gone
+    }
+    return;
+  }
+  // A command that ignores SIGTERM (or a wrapper that traps it) still has to go.
+  const timer = setTimeout(() => {
+    if (signalGroup(0)) signalGroup("SIGKILL");
+  }, SIGKILL_AFTER_MS);
+  timer.unref();
+}
+
+/** Collects the first PROXY_STDERR_MAX_BYTES of stderr and drains the rest unbuffered. */
+function captureStderrHead(child: ChildProcess): () => string {
+  const chunks: Buffer[] = [];
+  let kept = 0;
+  let truncated = false;
+  child.stderr?.on("data", (chunk: Buffer) => {
+    if (kept >= PROXY_STDERR_MAX_BYTES) {
+      truncated = true;
+      return;
+    }
+    const take = chunk.subarray(0, PROXY_STDERR_MAX_BYTES - kept);
+    chunks.push(take);
+    kept += take.length;
+    if (take.length < chunk.length) truncated = true;
+  });
+  return () => {
+    const text = Buffer.concat(chunks).toString("utf8").trim();
+    return truncated ? `${text}...` : text;
+  };
+}
+
+// How long a pre-handshake ssh2 error waits for the child to finish exiting, so that a
+// child that died (stdout EOF -> "Connection lost before handshake") is reported as the
+// ProxyCommand failure it is, with its stderr, rather than as ssh2's symptom.
+const CHILD_EXIT_GRACE_MS = 500;
+
+// ssh2 `level`s that only a live server conversation can produce (client.js /
+// protocol/kex.js): authentication exhausted, the agent failing mid-auth, and every
+// kex/host-key failure. `protocol` (including "Connection lost before handshake"),
+// `client-socket` and `client-timeout` can all be the proxy's own death, so they wait.
+const SERVER_ANSWER_LEVELS = new Set(["client-authentication", "agent", "handshake"]);
+
+function isServerAnswer(err: unknown): boolean {
+  const level = typeof err === "object" && err !== null ? (err as { level?: unknown }).level : undefined;
+  return typeof level === "string" && SERVER_ANSWER_LEVELS.has(level);
+}
+
+/**
+ * Connect ssh2 over a ProxyCommand child. Resolves with the ready Client; the child is
+ * killed when that client closes. Before `ready`, every failure path kills the child:
+ * a synchronous throw from `connect()` (ssh2 validates the config there), an ssh2
+ * error (handshake, host key, auth -- reported as ssh2's own error, so it is classified
+ * as before), the child exiting (a ProxyCommandError quoting the head of its stderr),
+ * or the child failing to start at all.
+ */
+export function connectViaProxyCommand(connectConfig: ConnectConfig, command: string): Promise<Client> {
+  return new Promise((resolve, reject) => {
+    let child: ChildProcess;
+    try {
+      child = spawnProxyCommand(command);
+    } catch (err) {
+      reject(
+        new ProxyCommandError(
+          `ProxyCommand ${JSON.stringify(command)} could not be started: ${err instanceof Error ? err.message : String(err)}`,
+          { command, cause: err },
+        ),
+      );
+      return;
+    }
+    track(child);
+    const stderrHead = captureStderrHead(child);
+    const client = new Client();
+    let settled = false;
+    let killed = false;
+    let exit: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+
+    const kill = () => {
+      if (killed) return;
+      killed = true;
+      // Once Node has reaped the child its PID is free for reuse, and on Windows
+      // `taskkill /T /F` by PID would then hit whatever process got it (and that
+      // process's tree). Nothing is lost by skipping: taskkill /T walks from the parent
+      // PID, so an exited cmd.exe's orphans are out of its reach either way. POSIX still
+      // signals: the group ID cannot be reused while any member of the group lives, and
+      // a forked relay (the grandchild) can outlive the shell that exec'd it.
+      if (exit && process.platform === "win32") return;
+      killProxyTree(child);
+    };
+    const childGone = new Promise<void>((done) => {
+      child.once("close", (code: number | null, signal: NodeJS.Signals | null) => {
+        exit ??= { code, signal };
+        live.delete(child);
+        done();
+      });
+    });
+    child.once("exit", (code, signal) => {
+      exit ??= { code, signal };
+    });
+
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      kill();
+      try {
+        client.end();
+      } catch {
+        // never connected
+      }
+      reject(err);
+    };
+    const exitError = (cause?: unknown) => {
+      const how = exit?.signal
+        ? `was killed by signal ${exit.signal}`
+        : `exited with status ${exit?.code ?? "unknown"}`;
+      const stderr = stderrHead();
+      return new ProxyCommandError(
+        `ProxyCommand ${JSON.stringify(command)} ${how} before the SSH handshake completed${
+          stderr ? `. Its stderr:\n${stderr}` : " (no stderr output)"
+        }`,
+        { command, stderr, cause },
+      );
+    };
+
+    // `on`, not `once`: a later kill() that fails (EPERM, an already-reaped child) also
+    // emits 'error', and a second one with no listener would be an uncaught exception.
+    // `fail` is idempotent, so every emission after the first is a no-op.
+    child.on("error", (err) => {
+      fail(
+        new ProxyCommandError(`ProxyCommand ${JSON.stringify(command)} could not be started: ${err.message}`, {
+          command,
+          stderr: stderrHead(),
+          cause: err,
+        }),
+      );
+    });
+    // Our own kill also lands here, but only after `fail` already settled.
+    void childGone.then(() => {
+      if (!settled) fail(exitError());
+    });
+    // Writing to a child that has exited is EPIPE; the exit itself is the error that
+    // matters, and the handlers above report it.
+    child.stdin?.on("error", () => {});
+    // Same for the read side: a pipe error is the child's death, reported above. No
+    // stream this module creates may ever emit 'error' without a listener -- in an MCP
+    // server that is an uncaught exception and the whole process exits.
+    child.stdout?.on("error", () => {});
+    child.stderr?.on("error", () => {});
+
+    // Before `ready`, an ssh2 error or close is often the SYMPTOM of the child dying
+    // (its stdout EOF is "Connection lost before handshake"), and ssh2 sees the EOF
+    // before Node reports the exit. Give the exit a moment to land so the error names
+    // the real cause. A child still running after that is fine and ssh2's error is the
+    // answer.
+    //
+    // Except when ssh2's error is the SERVER's answer: an auth failure, a host-key
+    // reject, a kex failure. Those prove bytes crossed the proxy both ways, so the
+    // proxy is not the cause -- and ssh2 ends the sock right after emitting them
+    // (client.js: emit('error') then this.end()), which makes a relay that exits on
+    // stdin EOF (`ssh -W`, `nc -q0`, cloudflared) exit 0 inside the grace period.
+    // Waiting would swap ssh2's error for a ProxyCommandError, classify it `network`
+    // and skip the auth diagnostics. Only an exit observed BEFORE such an error
+    // outranks it.
+    const preReadyFailure = (err: unknown) => {
+      if (settled) return;
+      if (exit && !killed) {
+        fail(exitError(err));
+        return;
+      }
+      if (isServerAnswer(err)) {
+        fail(err);
+        return;
+      }
+      void Promise.race([childGone, new Promise((r) => setTimeout(r, CHILD_EXIT_GRACE_MS))]).then(() => {
+        fail(exit && !killed ? exitError(err) : err);
+      });
+    };
+    let ready = false;
+    client
+      .on("ready", () => {
+        if (settled) return;
+        settled = true;
+        ready = true;
+        resolve(client);
+      })
+      // After ready the pool's own listeners own errors; this one only keeps an error
+      // from being unhandled, as connectRaw's does.
+      .on("error", preReadyFailure)
+      .on("close", () => {
+        // Killing here before ready would make our own kill look like the cause.
+        if (ready) kill();
+        else preReadyFailure(new Error("Connection closed before the SSH handshake completed"));
+      });
+
+    if (!child.stdout || !child.stdin) {
+      fail(new ProxyCommandError(`ProxyCommand ${JSON.stringify(command)} has no stdio pipes`, { command }));
+      return;
+    }
+    // Node accepts Node streams in the { readable, writable } form at runtime; its
+    // typings list only the web-stream shape, hence the cast.
+    const sock = Duplex.from({ readable: child.stdout, writable: child.stdin } as unknown as Parameters<
+      typeof Duplex.from
+    >[0]);
+    // ssh2 emits `close` only once the sock has closed BOTH ways, and a proxy that keeps
+    // its stdout open after its stdin hits EOF (many relays do) would then never be
+    // killed after `client.end()`. ssh2 ending or destroying its side of the sock means
+    // it is done with the connection, so that is the moment -- OpenSSH likewise kills
+    // the proxy as soon as it is finished with it.
+    // ssh2 attaches its own sock 'error' listener inside connect(), but only once its
+    // config validation passed: a synchronous throw there (an unparsable or encrypted
+    // privateKey without a passphrase) leaves this Duplex with none, and killing the
+    // child below makes it emit ERR_STREAM_PREMATURE_CLOSE. A live connection's sock
+    // errors still reach ssh2 through its own listener; this one only keeps them from
+    // ever being unhandled -- including after ssh2 has finished with the sock.
+    sock.on("error", () => {});
+    sock.once("finish", () => {
+      if (ready) kill();
+    });
+    sock.once("close", () => {
+      if (ready) kill();
+    });
+    try {
+      client.connect({ ...connectConfig, sock });
+    } catch (err) {
+      fail(err);
+      sock.destroy();
+    }
+  });
+}

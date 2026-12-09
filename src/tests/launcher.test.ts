@@ -151,7 +151,7 @@ function poseNodeAsOam(text: string): string {
 }
 
 /** What oam itself prints for `--version`, at the floor. */
-const OAM_AT_FLOOR = "oam 0.22.0\n";
+const OAM_AT_FLOOR = "oam 0.23.1\n";
 
 /**
  * Preload: the launcher's FIRST spawn() targets a path that does not exist, so a
@@ -268,7 +268,7 @@ describe("launcher: in-process fallback", () => {
     // fallback nor Node, and the diagnostic used to say "fallback to Node failed".
     const layout = makeLayout();
     rmSync(join(layout, "dist", "index.js"));
-    const r = run(layout, { mode: "auto", hostOam: "0.22.0" });
+    const r = run(layout, { mode: "auto", hostOam: "0.23.1" });
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/^ssh-mcp: could not load the server \(.*\)$/m);
     expect(r.stderr).not.toMatch(/fallback|Node/);
@@ -295,7 +295,7 @@ describe("launcher: oam mode is a hard requirement", () => {
     const r = run(makeLayout(), { mode: "oam" });
     expect(r.status).toBe(1);
     expect(r.stdout).not.toContain(MARKER);
-    expect(r.stderr).toMatch(/no usable oam \(0\.22\.0 or newer\) was found/);
+    expect(r.stderr).toMatch(/no usable oam \(0\.23\.1 or newer\) was found/);
     expect(r.stderr).toMatch(/Install oam from https:\/\/oamjs\.org/);
   });
 
@@ -493,8 +493,8 @@ function loadPickNewest(): { pickNewest: PickNewest; floor: number[] } {
 
 describe("launcher: runtimePlan() as shipped -- auto prefers oam", () => {
   const runtimePlan = loadRuntimePlan();
-  const BELOW = ["0.21.1", "0.21.0", "0.20.2", "0.20.1", "0.19.5", "0.9.0"];
-  const AT_OR_ABOVE = ["0.22.0", "0.22.1", "1.0.0"];
+  const BELOW = ["0.23.0", "0.22.0", "0.21.1", "0.21.0", "0.20.2", "0.20.1", "0.19.5", "0.9.0"];
+  const AT_OR_ABOVE = ["0.23.1", "0.23.2", "1.0.0"];
 
   it("ships with AUTO_PREFERS_OAM = true", () => {
     // oam 0.21.1 closed the node:crypto gaps that made this false (YawLabs/oam#489),
@@ -548,7 +548,7 @@ describe("launcher: runtimePlan() with AUTO_PREFERS_OAM = false", () => {
 
   it("moves every mode except `oam` to Node on an oam host, whatever its version", () => {
     for (const mode of ["auto", "bogus"]) {
-      for (const hostOam of ["0.22.0", "0.20.2", "0.9.0", "dev", ""]) {
+      for (const hostOam of ["0.23.1", "0.20.2", "0.9.0", "dev", ""]) {
         expect(runtimePlan({ mode, hostOam }), `mode=${mode} hostOam=${hostOam}`).toBe("handoff-node");
       }
     }
@@ -560,10 +560,22 @@ describe("launcher: runtimePlan() with AUTO_PREFERS_OAM = false", () => {
   it("leaves SSH_MCP_RUNTIME=oam exactly as it was", () => {
     // The switch governs `auto` only: an explicit `oam` still serves on an oam at
     // or above the floor and discovers one otherwise.
-    for (const hostOam of ["0.22.0", "0.22.1", "0.100.0", "1.0.0", "0.22.0-dev"]) {
+    for (const hostOam of ["0.23.1", "0.23.2", "0.100.0", "1.0.0", "0.23.1-dev"]) {
       expect(runtimePlan({ mode: "oam", hostOam }), `hostOam=${hostOam}`).toBe("in-process");
     }
-    for (const hostOam of ["0.21.1", "0.21.0", "0.20.2", "0.9.0", "0.8.2", "0.0.1", undefined, "", "dev"]) {
+    for (const hostOam of [
+      "0.23.0",
+      "0.22.0",
+      "0.21.1",
+      "0.21.0",
+      "0.20.2",
+      "0.9.0",
+      "0.8.2",
+      "0.0.1",
+      undefined,
+      "",
+      "dev",
+    ]) {
       expect(runtimePlan({ mode: "oam", hostOam }), `hostOam=${hostOam}`).toBe("discover");
     }
   });
@@ -573,8 +585,12 @@ describe("launcher: runtimePlan() with AUTO_PREFERS_OAM = false", () => {
     // 0.9.0 runs this server's CLI arguments through a shell, and anything older
     // than the latest release is not what the server is verified on.
     for (const mode of ["auto", "oam"]) {
-      // Everything before 0.22.0 sat at or above earlier floors; it is below this one.
+      // Everything before 0.23.1 sat at or above earlier floors; it is below this one.
       for (const hostOam of [
+        "0.23.0",
+        "0.23.0-dev",
+        "0.22.1",
+        "0.22.0",
         "0.21.1",
         "0.21.1-dev",
         "0.21.0",
@@ -615,7 +631,7 @@ describe("launcher: runtimePlan() with AUTO_PREFERS_OAM = false", () => {
 
   it("runs SSH_MCP_RUNTIME=node on Node: in-process on a Node host, handed off from any oam host", () => {
     expect(runtimePlan({ mode: "node", hostOam: undefined })).toBe("in-process");
-    for (const hostOam of ["0.8.2", "0.20.2", "0.22.0", "1.0.0", "dev"]) {
+    for (const hostOam of ["0.8.2", "0.20.2", "0.23.1", "1.0.0", "dev"]) {
       expect(runtimePlan({ mode: "node", hostOam }), `hostOam=${hostOam}`).toBe("handoff-node");
     }
   });
@@ -630,11 +646,11 @@ describe("launcher: runtimePlan() with AUTO_PREFERS_OAM = true (the shipped defa
     // asking what it was already running on. `auto` and `oam` both have to take
     // the shortcut -- `oam` demands oam, and the host already is one.
     //
-    // 0.22.0 pins the floor as inclusive (it IS the supported release), and
-    // 0.100.0 pins a numeric compare: it sorts BEFORE 0.22.0 as a string, so a
+    // 0.23.1 pins the floor as inclusive (it IS the supported release), and
+    // 0.100.0 pins a numeric compare: it sorts BEFORE 0.23.1 as a string, so a
     // compare over the raw text would treat a newer oam as too old.
     for (const mode of ["auto", "oam"]) {
-      for (const hostOam of ["0.22.0", "0.22.1", "0.23.0", "0.100.0", "1.0.0", "0.22.0-dev"]) {
+      for (const hostOam of ["0.23.1", "0.23.2", "0.24.0", "0.100.0", "1.0.0", "0.24.0-dev"]) {
         expect(runtimePlan({ mode, hostOam }), `mode=${mode} hostOam=${hostOam}`).toBe("in-process");
       }
     }
@@ -642,7 +658,7 @@ describe("launcher: runtimePlan() with AUTO_PREFERS_OAM = true (the shipped defa
 
   it("never serves in-process on a host oam below the floor", () => {
     for (const mode of ["auto", "oam"]) {
-      for (const hostOam of ["0.21.1", "0.21.0", "0.20.2", "0.19.5", "0.9.0", "0.8.2"]) {
+      for (const hostOam of ["0.23.0", "0.22.0", "0.21.1", "0.21.0", "0.20.2", "0.19.5", "0.9.0", "0.8.2"]) {
         expect(runtimePlan({ mode, hostOam }), `mode=${mode} hostOam=${hostOam}`).toBe("discover");
       }
     }
@@ -654,24 +670,24 @@ describe("launcher: pickNewest()", () => {
   const at = (path: string, version: number[] | null): Candidate => ({ path, version });
 
   it("pins the floor to the latest oam release", () => {
-    expect(floor).toEqual([0, 22, 0]);
+    expect(floor).toEqual([0, 23, 1]);
   });
 
   it("takes the newest usable oam, not the first one found", () => {
     // The bug: discovery stopped at the first binary that existed, so an older
     // copy in an earlier location (the installed dir is searched before PATH)
     // hid a newer one later.
-    const chosen = pickNewest([at("installed", [0, 22, 0]), at("path-a", [0, 22, 1]), at("path-b", [0, 21, 1])]);
+    const chosen = pickNewest([at("installed", [0, 23, 1]), at("path-a", [0, 23, 2]), at("path-b", [0, 23, 0])]);
     expect(chosen?.path).toBe("path-a");
   });
 
   it("compares numerically and keeps search order on a tie", () => {
     expect(pickNewest([at("a", [0, 20, 0]), at("b", [0, 100, 0])])?.path).toBe("b");
-    expect(pickNewest([at("first", [0, 22, 0]), at("second", [0, 22, 0])])?.path).toBe("first");
+    expect(pickNewest([at("first", [0, 23, 1]), at("second", [0, 23, 1])])?.path).toBe("first");
   });
 
   it("skips binaries below the floor or with no readable version", () => {
-    expect(pickNewest([at("old", [0, 9, 0]), at("broken", null), at("good", [0, 22, 0])])?.path).toBe("good");
+    expect(pickNewest([at("old", [0, 9, 0]), at("broken", null), at("good", [0, 23, 1])])?.path).toBe("good");
     expect(pickNewest([at("old", [0, 19, 0]), at("broken", null)])).toBeNull();
     expect(pickNewest([])).toBeNull();
   });
@@ -686,7 +702,7 @@ describe("launcher: oamBanner()", () => {
     )()(text);
 
   it("reads oam's own banner, including a pre-release and a later line", () => {
-    expect(oamBanner("oam 0.22.0\n")).toEqual([0, 22, 0]);
+    expect(oamBanner("oam 0.23.1\n")).toEqual([0, 23, 1]);
     expect(oamBanner("oam 0.20.0-rc.1\r\n")).toEqual([0, 20, 0]);
     expect(oamBanner("warning: something\noam 1.2.3\n")).toEqual([1, 2, 3]);
   });
@@ -694,7 +710,7 @@ describe("launcher: oamBanner()", () => {
   it("rejects a version that is not oam's banner", () => {
     expect(oamBanner("v22.22.2\n")).toBeNull(); // node
     expect(oamBanner("Terraform v1.9.0\n")).toBeNull();
-    expect(oamBanner("not oam 0.22.0\n")).toBeNull();
+    expect(oamBanner("not oam 0.23.1\n")).toBeNull();
     expect(oamBanner("")).toBeNull();
   });
 });
@@ -722,7 +738,7 @@ describe("launcher: already hosted on oam", () => {
         const layout = makeLayout();
         const r = run(layout, {
           mode,
-          hostOam: "0.22.0",
+          hostOam: "0.23.1",
           oamBin: process.execPath,
           oamBinAnswers: OAM_AT_FLOOR,
           args: ["--version", "extra"],
@@ -734,7 +750,7 @@ describe("launcher: already hosted on oam", () => {
         expect(payload.argv1).toBe(join(layout, "dist", "index.js"));
         expect(payload.args).toEqual(["--version", "extra"]);
         expect(payload.pid).toBe(r.pid);
-        expect(payload.oam).toBe("0.22.0");
+        expect(payload.oam).toBe("0.23.1");
         // No discovery ran, so there is no discovery diagnostic.
         expect(r.stderr).toBe("");
       },
@@ -748,7 +764,7 @@ describe("launcher: already hosted on oam", () => {
       // PATH, OAM_BIN and every installed location are empty, which on Node is
       // the "no usable oam" hard failure. On an oam host at the floor that
       // requirement is already met.
-      const r = run(makeLayout(), { mode: "oam", hostOam: "0.22.0" });
+      const r = run(makeLayout(), { mode: "oam", hostOam: "0.23.1" });
       expect(r.status, JSON.stringify(r)).toBe(0);
       expect(r.stdout).toContain(MARKER);
       expect(r.stderr).not.toMatch(/no usable oam/);
@@ -791,8 +807,46 @@ describe("launcher: an oam host below the floor never serves", () => {
       expect(payload.pid, "served by a child, not on the old host").not.toBe(r.pid);
       expect(payload.oam).toBeNull();
       expect(r.stderr).toMatch(
-        /this process is oam 0\.9\.0, older than 0\.22\.0, and no newer oam was found; running on .*node(\.exe)? instead/,
+        /this process is oam 0\.9\.0, older than 0\.23\.1, and no newer oam was found; running on .*node(\.exe)? instead/,
       );
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    "passes over an oam 0.23.0 host and an oam 0.23.0 OAM_BIN alike: one release short is too old",
+    () => {
+      // 0.23.0 cleared the previous floor (0.22.0). With the floor at 0.23.1 an
+      // oam 0.23.0 host must not serve in-process, and an OAM_BIN answering
+      // `oam 0.23.0` must be passed over rather than spawned.
+      const layout = makeLayout();
+      const r = run(layout, {
+        mode: "auto",
+        hostOam: "0.23.0",
+        oamBin: process.execPath,
+        oamBinAnswers: "oam 0.23.0\n",
+        pathDirs: [nodeDir(layout)],
+      });
+      expect(r.status, JSON.stringify(r)).toBe(0);
+      const payload = stubPayload(r.stdout);
+      expect(payload.pid, "served by a child, not on the 0.23.0 host").not.toBe(r.pid);
+      expect(payload.oam).toBeNull();
+      expect(r.stderr).toMatch(/OAM_BIN=.* is oam 0\.23\.0, older than 0\.23\.1/);
+      expect(r.stderr).toMatch(/this process is oam 0\.23\.0, older than 0\.23\.1, and no newer oam was found/);
+    },
+    TIMEOUT_MS,
+  );
+
+  it(
+    "serves in-process on an oam 0.23.1 host, the floor itself",
+    () => {
+      const layout = makeLayout();
+      const r = run(layout, { mode: "auto", hostOam: "0.23.1", oamBin: missing(layout), pathDirs: [nodeDir(layout)] });
+      expect(r.status, JSON.stringify(r)).toBe(0);
+      const payload = stubPayload(r.stdout);
+      expect(payload.pid, "served in-process on the host").toBe(r.pid);
+      expect(payload.oam).toBe("0.23.1");
+      expect(r.stderr).toBe("");
     },
     TIMEOUT_MS,
   );
@@ -868,7 +922,7 @@ describe("launcher: an oam host below the floor never serves", () => {
       // A newer oam WAS found; it just would not start. The handoff note must
       // not then claim that nothing was found.
       expect(r.stderr).toMatch(
-        /older than 0\.22\.0, and the newer oam would not start; running on .*node(\.exe)? instead/,
+        /older than 0\.23\.1, and the newer oam would not start; running on .*node(\.exe)? instead/,
       );
       expect(r.stderr).not.toMatch(/no newer oam was found/);
       const payload = stubPayload(r.stdout);
@@ -945,7 +999,7 @@ describe("launcher: a chosen runtime that fails to spawn", () => {
       const layout = makeLayout();
       const bogus = mkdtempSync(join(layout, "bogusnode-"));
       mkdirSync(join(bogus, isWin ? "node.exe" : "node"));
-      const r = run(layout, { mode: "node", hostOam: "0.22.0", pathDirs: [bogus] });
+      const r = run(layout, { mode: "node", hostOam: "0.23.1", pathDirs: [bogus] });
       expect(r.status, JSON.stringify(r)).toBe(1);
       expect(r.stderr).toMatch(/^ssh-mcp: failed to launch Node at .*bogusnode-[^\\/]*[\\/]node(\.exe)? \(.*\)$/m);
       expect(r.stdout).not.toContain(MARKER);
@@ -999,7 +1053,7 @@ describe("launcher: SSH_MCP_RUNTIME=node always means Node", () => {
     "hands off to Node even on a supported oam host",
     () => {
       const layout = makeLayout();
-      const r = run(layout, { mode: "node", hostOam: "0.22.0", pathDirs: [nodeDir(layout)], args: ["extra"] });
+      const r = run(layout, { mode: "node", hostOam: "0.23.1", pathDirs: [nodeDir(layout)], args: ["extra"] });
       expect(r.status, JSON.stringify(r)).toBe(0);
       const payload = stubPayload(r.stdout);
       expect(payload.pid).not.toBe(r.pid);
@@ -1014,10 +1068,10 @@ describe("launcher: SSH_MCP_RUNTIME=node always means Node", () => {
   it(
     "exits 1 with a Node remedy when there is no Node on PATH",
     () => {
-      const r = run(makeLayout(), { mode: "node", hostOam: "0.22.0" });
+      const r = run(makeLayout(), { mode: "node", hostOam: "0.23.1" });
       expect(r.status, JSON.stringify(r)).toBe(1);
       expect(r.stdout).not.toContain(MARKER);
-      expect(r.stderr).toMatch(/SSH_MCP_RUNTIME=node on oam 0\.22\.0, and no Node was found on PATH/);
+      expect(r.stderr).toMatch(/SSH_MCP_RUNTIME=node on oam 0\.23\.1, and no Node was found on PATH/);
       expect(r.stderr).toMatch(/Put Node on PATH/);
       expect(r.stderr).not.toMatch(/self-update/);
     },
@@ -1201,7 +1255,7 @@ describe("launcher: signal handling (POSIX only)", () => {
   }
 
   /** Start the launcher, wait for the child to announce itself, then signal it. */
-  function signalOnceAndWait(fixture: ReturnType<typeof signalLayout>) {
+  function signalOnceAndWait(fixture: ReturnType<typeof signalLayout>, signal: NodeJS.Signals = "SIGINT") {
     return new Promise<{ code: number | null; caught: string }>((resolveRun) => {
       const env: Record<string, string> = {};
       for (const [k, v] of Object.entries(process.env)) {
@@ -1224,7 +1278,7 @@ describe("launcher: signal handling (POSIX only)", () => {
         if (out.includes("CHILD_READY") && !sent) {
           sent = true;
           // One signal only. The escape hatch must not need a second press.
-          setTimeout(() => process.kill(proc.pid as number, "SIGINT"), 50);
+          setTimeout(() => process.kill(proc.pid as number, signal), 50);
         }
       });
       proc.on("exit", (code) => {
@@ -1272,6 +1326,317 @@ describe("launcher: signal handling (POSIX only)", () => {
     },
     15000,
   );
+
+  // A host that closes the terminal or ends its session SIGHUPs the launcher.
+  // Unforwarded, the default action killed the launcher and orphaned the child
+  // until stdin EOF (up to EOF_DRAIN_GRACE_MS in src/index.ts). This child
+  // records the hangup, then dies OF it, so the launcher must both forward it
+  // and mirror the signal death as 128 + SIGHUP(1).
+  const CHILD_HUP_DIES = [
+    'const fs = require("fs");',
+    'process.on("SIGHUP", () => { fs.writeFileSync(process.env.MARK, "SIGHUP"); process.removeAllListeners("SIGHUP"); process.kill(process.pid, "SIGHUP"); });',
+    'console.log("CHILD_READY");',
+    "setInterval(() => {}, 1000);",
+    "",
+  ].join("\n");
+
+  it.skipIf(!posix)("forwards SIGHUP and mirrors the child's hangup death as 129", async () => {
+    const r = await signalOnceAndWait(signalLayout(CHILD_HUP_DIES), "SIGHUP");
+    expect(r.caught).toBe("SIGHUP");
+    expect(r.code).toBe(129);
+  });
+
+  it.skipIf(!posix)(
+    "kills a child wedged on SIGHUP after the grace window, exiting 129",
+    async () => {
+      const wedged = 'process.on("SIGHUP", () => {}); console.log("CHILD_READY"); setInterval(() => {}, 1000);\n';
+      const r = await signalOnceAndWait(signalLayout(wedged), "SIGHUP");
+      expect(r.code).toBe(129);
+    },
+    15000,
+  );
+});
+
+describe("launcher: signalRelay() -- forwarding, escalation, and signals before 'spawn'", () => {
+  // The relay is pure (every effect is injected), so this runs on every
+  // platform, including the win32 box where the POSIX cases above are skipped.
+  type Relay = {
+    onSignal(sig: string): void;
+    started(): void;
+    failed(): boolean;
+    settled(): void;
+  };
+  type Effects = {
+    kills: string[];
+    exits: number[];
+    timers: Array<{ fn: () => void; ms: number; cleared: boolean }>;
+  };
+  const NUMBERS: Record<string, number> = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15, SIGKILL: 9 };
+
+  function load(forward: boolean): { relay: Relay; fx: Effects } {
+    const make = new Function(`${extract([/function signalRelay\(\{[\s\S]*?\n\}/])}\nreturn signalRelay;`)() as (
+      deps: unknown,
+    ) => Relay;
+    const fx: Effects = { kills: [], exits: [], timers: [] };
+    const relay = make({
+      forward,
+      kill: (sig: string) => fx.kills.push(sig),
+      exit: (code: number) => fx.exits.push(code),
+      signalNumber: (sig: string) => NUMBERS[sig],
+      setTimer: (fn: () => void, ms: number) => {
+        const t = { fn, ms, cleared: false };
+        fx.timers.push(t);
+        return t;
+      },
+      clearTimer: (t: { cleared: boolean }) => {
+        t.cleared = true;
+      },
+      escalateAfterMs: 2000,
+    });
+    return { relay, fx };
+  }
+
+  it("forwards SIGINT, SIGTERM and SIGHUP from the shipped forwarded set", () => {
+    expect(extract([/const FORWARDED_SIGNALS = \[[^\]]*\];/])).toBe(
+      'const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];',
+    );
+  });
+
+  it("forwards a signal to a started child and escalates to SIGKILL + 128+n on ONE timer", () => {
+    const { relay, fx } = load(true);
+    relay.started();
+    relay.onSignal("SIGHUP");
+    relay.onSignal("SIGHUP");
+    expect(fx.kills).toEqual(["SIGHUP", "SIGHUP"]);
+    expect(fx.timers).toHaveLength(1);
+    expect(fx.timers[0].ms).toBe(2000);
+    fx.timers[0].fn();
+    expect(fx.kills.at(-1)).toBe("SIGKILL");
+    expect(fx.exits).toEqual([129]);
+  });
+
+  it("holds a signal that arrives before 'spawn' and delivers it once the child starts", () => {
+    const { relay, fx } = load(true);
+    relay.onSignal("SIGTERM");
+    // Nothing is sent to a child that may not exist yet, and nothing exits.
+    expect(fx.kills).toEqual([]);
+    expect(fx.exits).toEqual([]);
+    expect(fx.timers).toHaveLength(0);
+    relay.started();
+    expect(fx.kills).toEqual(["SIGTERM"]);
+    expect(fx.timers).toHaveLength(1);
+    fx.timers[0].fn();
+    expect(fx.exits).toEqual([143]);
+  });
+
+  it("keeps the FIRST pre-spawn signal and delivers it exactly once", () => {
+    const { relay, fx } = load(true);
+    relay.onSignal("SIGINT");
+    relay.onSignal("SIGHUP");
+    relay.started();
+    expect(fx.kills).toEqual(["SIGINT"]);
+    fx.timers[0].fn();
+    expect(fx.exits).toEqual([130]);
+  });
+
+  it("exits 128+n instead of falling back when the spawn fails with a signal pending", () => {
+    const { relay, fx } = load(true);
+    relay.onSignal("SIGHUP");
+    expect(relay.failed()).toBe(true);
+    expect(fx.exits).toEqual([129]);
+    expect(fx.kills).toEqual([]);
+  });
+
+  it("lets the fallback run when the spawn fails with nothing pending", () => {
+    const { relay, fx } = load(true);
+    expect(relay.failed()).toBe(false);
+    expect(fx.exits).toEqual([]);
+  });
+
+  it("clears the escalation once the child is gone", () => {
+    const { relay, fx } = load(true);
+    relay.started();
+    relay.onSignal("SIGINT");
+    relay.settled();
+    expect(fx.timers[0].cleared).toBe(true);
+  });
+
+  it("never forwards when forwarding is off (Windows), but still escalates on the timer", () => {
+    const { relay, fx } = load(false);
+    relay.onSignal("SIGHUP");
+    relay.started();
+    expect(fx.kills).toEqual([]);
+    expect(fx.timers).toHaveLength(1);
+    fx.timers[0].fn();
+    expect(fx.kills).toEqual(["SIGKILL"]);
+    expect(fx.exits).toEqual([129]);
+  });
+
+  it("installs no signal handlers on the in-process path", () => {
+    const inProcess = extract([/async function runInProcess\(\) \{[\s\S]*?\n\}/]);
+    expect(inProcess).not.toMatch(/process\.on\(/);
+  });
+});
+
+describe("launcher: launchChild() -- signal handlers span the whole spawn() call", () => {
+  // launchChild as shipped, run against a fake spawn/process so the windows a
+  // real signal could land in -- INSIDE the synchronous spawn() call (libuv
+  // waits there for the child's exec), and between spawn() and 'spawn' -- are
+  // driven deterministically on every platform, win32 included.
+  type Listener = (...a: unknown[]) => void;
+  class FakeChild {
+    kills: string[] = [];
+    stdin = null;
+    private ls = new Map<string, Listener[]>();
+    on(ev: string, fn: Listener) {
+      this.ls.set(ev, [...(this.ls.get(ev) ?? []), fn]);
+      return this;
+    }
+    emit(ev: string, ...a: unknown[]) {
+      for (const fn of this.ls.get(ev) ?? []) fn(...a);
+    }
+    kill(sig: string) {
+      this.kills.push(sig);
+      return true;
+    }
+  }
+  type Harness = {
+    proc: {
+      exits: number[];
+      handlers: Map<string, Listener[]>;
+      raise(sig: string): void;
+    };
+    child: FakeChild;
+    fallbacks: unknown[];
+    run(opts: { signalDuringSpawn?: string; throwFromSpawn?: Error }): Promise<void>;
+  };
+
+  function harness(): Harness {
+    const handlers = new Map<string, Listener[]>();
+    const exits: number[] = [];
+    const proc = {
+      versions: {},
+      env: {},
+      exits,
+      handlers,
+      on(sig: string, fn: Listener) {
+        handlers.set(sig, [...(handlers.get(sig) ?? []), fn]);
+      },
+      off(sig: string, fn: Listener) {
+        handlers.set(
+          sig,
+          (handlers.get(sig) ?? []).filter((h) => h !== fn),
+        );
+      },
+      exit(code: number) {
+        exits.push(code);
+      },
+      raise(sig: string) {
+        const hs = handlers.get(sig) ?? [];
+        // No listener means Node's default action: the launcher dies.
+        if (hs.length === 0) exits.push(-1);
+        for (const h of hs) h();
+      },
+    };
+    const child = new FakeChild();
+    const fallbacks: unknown[] = [];
+    const h: Harness = {
+      proc,
+      child,
+      fallbacks,
+      async run({ signalDuringSpawn, throwFromSpawn }) {
+        const spawn = () => {
+          if (signalDuringSpawn) proc.raise(signalDuringSpawn);
+          if (throwFromSpawn) throw throwFromSpawn;
+          return child;
+        };
+        const onLaunchFailed = async (err: unknown) => {
+          // Record whether any signal handler was still installed when the
+          // fallback took over.
+          const live = [...handlers.values()].reduce((n, hs) => n + hs.length, 0);
+          fallbacks.push({ err, live });
+        };
+        const launchChild = new Function(
+          "spawn",
+          "process",
+          "constants",
+          "isWin",
+          "stripPermissionFlags",
+          "fallbackFailed",
+          "setTimeout",
+          "clearTimeout",
+          `${extract([
+            /const FORWARDED_SIGNALS = \[[^\]]*\];/,
+            /const ESCALATE_AFTER_MS = \d+;/,
+            /function signalRelay\(\{[\s\S]*?\n\}/,
+            /async function launchChild\(cmd, args, onLaunchFailed\) \{[\s\S]*?\n\}/,
+          ])}\nreturn launchChild;`,
+        )(
+          spawn,
+          proc,
+          { signals: { SIGHUP: 1, SIGINT: 2, SIGTERM: 15, SIGKILL: 9 } },
+          false,
+          (e: unknown) => e,
+          () => {},
+          () => ({}),
+          () => {},
+        ) as (cmd: string, args: string[], f: (e: unknown) => Promise<void>) => Promise<void>;
+        await launchChild("node", [], onLaunchFailed);
+      },
+    };
+    return h;
+  }
+
+  it("holds a signal raised INSIDE spawn() and delivers it once 'spawn' fires", async () => {
+    const h = harness();
+    await h.run({ signalDuringSpawn: "SIGHUP" });
+    // Handled, not the default action: the launcher is still alive.
+    expect(h.proc.exits).toEqual([]);
+    expect(h.child.kills).toEqual([]);
+    h.child.emit("spawn");
+    expect(h.child.kills).toEqual(["SIGHUP"]);
+  });
+
+  it("delivers a signal raised between spawn() returning and 'spawn'", async () => {
+    const h = harness();
+    await h.run({});
+    h.proc.raise("SIGTERM");
+    expect(h.proc.exits).toEqual([]);
+    h.child.emit("spawn");
+    expect(h.child.kills).toEqual(["SIGTERM"]);
+  });
+
+  it("exits 128+n, with no fallback, when spawn() throws after a signal was held", async () => {
+    const h = harness();
+    await h.run({ signalDuringSpawn: "SIGHUP", throwFromSpawn: new Error("EINVAL") });
+    expect(h.proc.exits).toEqual([129]);
+    expect(h.fallbacks).toEqual([]);
+  });
+
+  it("removes every handler before the fallback when spawn() throws with nothing held", async () => {
+    const h = harness();
+    const err = new Error("EINVAL");
+    await h.run({ throwFromSpawn: err });
+    expect(h.proc.exits).toEqual([]);
+    expect(h.fallbacks).toEqual([{ err, live: 0 }]);
+  });
+
+  it("removes every handler before the fallback on an async 'error' with nothing held", async () => {
+    const h = harness();
+    await h.run({});
+    const err = new Error("ENOENT");
+    h.child.emit("error", err);
+    expect(h.fallbacks).toEqual([{ err, live: 0 }]);
+  });
+
+  it("exits 128+n, with no fallback, on an async 'error' after a held signal", async () => {
+    const h = harness();
+    await h.run({});
+    h.proc.raise("SIGINT");
+    h.child.emit("error", new Error("ENOENT"));
+    expect(h.proc.exits).toEqual([130]);
+    expect(h.fallbacks).toEqual([]);
+  });
 });
 
 describe("launcher: errSync()", () => {

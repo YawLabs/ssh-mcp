@@ -7,43 +7,43 @@ import { checkGitSsh, configLookup, testConnection } from "../env.js";
 // subprocess in env-diagnose-coverage.test.ts and env-hardening.test.ts.
 
 describe("configLookup", () => {
-  it("rejects invalid hostname", () => {
-    const result = configLookup("host; rm -rf /");
+  it("rejects invalid hostname", async () => {
+    const result = await configLookup("host; rm -rf /");
     expect("error" in result).toBe(true);
   });
 
-  it("rejects command substitution in hostname", () => {
-    const result = configLookup("host$(whoami)");
+  it("rejects command substitution in hostname", async () => {
+    const result = await configLookup("host$(whoami)");
     expect("error" in result).toBe(true);
   });
 
-  it("rejects backtick injection in hostname", () => {
-    const result = configLookup("host`id`");
+  it("rejects backtick injection in hostname", async () => {
+    const result = await configLookup("host`id`");
     expect("error" in result).toBe(true);
   });
 
-  it("rejects pipe injection in hostname", () => {
-    const result = configLookup("host | cat /etc/passwd");
+  it("rejects pipe injection in hostname", async () => {
+    const result = await configLookup("host | cat /etc/passwd");
     expect("error" in result).toBe(true);
   });
 
-  it("rejects empty hostname", () => {
-    const result = configLookup("");
+  it("rejects empty hostname", async () => {
+    const result = await configLookup("");
     expect("error" in result).toBe(true);
   });
 });
 
 describe("testConnection", () => {
-  it("rejects invalid hostname", () => {
-    const result = testConnection("host; rm -rf /");
+  it("rejects invalid hostname", async () => {
+    const result = await testConnection("host; rm -rf /");
     expect(result.status).toBe("error");
     expect(result.message).toMatch(/Invalid hostname/);
   });
 });
 
 describe("checkGitSsh", () => {
-  it("rejects invalid hostname", () => {
-    const result = checkGitSsh("host; rm -rf /");
+  it("rejects invalid hostname", async () => {
+    const result = await checkGitSsh("host; rm -rf /");
     expect(result.status).toBe("error");
     expect(result.message).toMatch(/Invalid hostname/);
   });

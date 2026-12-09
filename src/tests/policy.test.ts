@@ -257,6 +257,430 @@ describe("enforcePolicy", () => {
       expect(() => enforcePolicy("foo,bar")).toThrow(/SSH_MCP_COMMAND_BLACKLIST/);
       expect(() => enforcePolicy("x ]bar")).not.toThrow();
     });
+
+    // `^echo \{1,2\}$` reads as one literal-brace pattern, but its comma is a delimiter: split,
+    // it was `^echo \{1` plus a live `2\}$`, a substring match that allowed `rm -rf ~ 2}`.
+    it.each([
+      ["escaped brace closed by an escaped brace", "^echo \\{1,2\\}$"],
+      ["escaped brace closed by a bare brace", "^echo \\{1,2}$"],
+      ["the brace spans a sibling entry", "^ls$,^echo \\{a,b\\}$"],
+    ])("fails closed on a comma inside escaped braces in a whitelist: %s", (_name, value) => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", value);
+      for (const command of ["rm -rf ~ 2}", "echo {1,2}", "ls"]) {
+        expect(() => enforcePolicy(command), command).toThrow(/MISCONFIGURED: SSH_MCP_COMMAND_WHITELIST/);
+      }
+    });
+
+    it("the escaped-brace refusal names the braces and points at \\,", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^echo \\{1,2\\}$");
+      expect(() => enforcePolicy("ls")).toThrow(/"\\\{1,2\\\}"/);
+      expect(() => enforcePolicy("ls")).toThrow(/write it as \\,/);
+    });
+
+    // Under a blacklist the split can only deny MORE (each half is a deny of its own), while
+    // refusing the list fails closed for EVERY command -- so the split is accepted there.
+    it("the same escaped-brace comma in a blacklist is accepted and split", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "^rm ,^echo \\{1,2\\}$");
+      expect(() => enforcePolicy("ls")).not.toThrow();
+      for (const command of ["rm -rf /", "echo {1,2}", "x 2}"]) {
+        expect(() => enforcePolicy(command), command).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+      }
+    });
+
+    it("a lone escaped-brace entry in a blacklist is accepted and still denies its literal text", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "^echo \\{1,2\\}$");
+      expect(() => enforcePolicy("echo {1,2}")).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy("ls")).not.toThrow();
+    });
+
+    // `[{],[}]` (and `\{,\}`) denies any command containing a brace; it worked at 83d42bb.
+    it.each([
+      ["class form", "[{],[}]"],
+      ["escaped form", "\\{,\\}"],
+    ])("a brace-deny blacklist is accepted: %s", (_name, value) => {
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", value);
+      expect(() => enforcePolicy("ls {")).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy("ls }")).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy("ls")).not.toThrow();
+    });
+
+    it.each([
+      ["class form", "[{],[}]"],
+      ["escaped form", "\\{,\\}"],
+    ])("the same brace pair in a whitelist is still refused: %s", (_name, value) => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", value);
+      expect(() => enforcePolicy("ls {")).toThrow(/MISCONFIGURED: SSH_MCP_COMMAND_WHITELIST/);
+    });
+
+    it("a class-form refusal says literal braces and suggests reordering or merging", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "[{],[}]");
+      const message = (() => {
+        try {
+          enforcePolicy("ls");
+        } catch (err) {
+          return (err as Error).message;
+        }
+        return "";
+      })();
+      expect(message).toContain('"[{],[}]" (ambiguous literal braces:');
+      expect(message).not.toContain("escaped braces");
+      expect(message).toContain(
+        "if the entries are separate, put the closing-brace entry first or merge them into one class such as [{}]",
+      );
+    });
+
+    it("an escaped-form refusal keeps saying escaped braces, without the class advice", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^echo \\{1,2\\}$");
+      expect(() => enforcePolicy("ls")).toThrow(/ambiguous escaped braces/);
+      expect(() => enforcePolicy("ls")).not.toThrow(/merge them into one class/);
+    });
+
+    // The advice is about a class-form OPENER, whatever closes it: `[{],\}` is as likely two
+    // entries as `[{],[}]` is.
+    it("a class opener closed by an escaped brace still gets the separate-entries advice", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "[{],\\}");
+      expect(() => enforcePolicy("ls")).toThrow(/MISCONFIGURED: SSH_MCP_COMMAND_WHITELIST/);
+      expect(() => enforcePolicy("ls")).toThrow(/merge them into one class such as \[\{\}\]/);
+    });
+
+    // `\\}` is an escaped backslash then a BARE `}`: with a class opener neither end is an escape,
+    // so the alternation refusal says "literal", not "escaped".
+    it("an alternation refusal reads an escaped backslash before } as a bare closer", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^x[{]$,^b|c\\\\}$");
+      expect(() => enforcePolicy("ls")).toThrow(/ambiguous literal braces: the comma between them is split/);
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^x[{]$,^b|c\\}$");
+      expect(() => enforcePolicy("ls")).toThrow(/ambiguous escaped braces: the comma between them is split/);
+    });
+
+    // A split renumbers capture groups: in `\{\2(a),(b)\1\}` read whole, `\2` is a forward
+    // reference (empty) and `\1` is `a`, so it denies `{a,ba}`; split, `\2` is an octal escape and
+    // `\1` is `b`, so neither half matches and `{a,ba}` was ALLOWED. Refused instead.
+    it.each([
+      ["numeric, crossing the comma", "\\{\\2(a),(b)\\1\\}", "{a,ba}"],
+      ["named", "^rm ,\\{(?<n>a),\\k<n>\\}", "{a,a}"],
+      ["unclosed escaped brace", "\\{(a),\\1", "{a,a"],
+      ["alternation span", "\\{\\2(a)$,^(b)|\\1\\}", "x"],
+      // Both references sit OUTSIDE the braces but the merged entry still renumbers them.
+      ["outside the span", "\\2x\\{(c),\\}(b)\\1", "x{c,}bc"],
+    ])("a blacklist brace span with a backreference fails closed: %s", (_name, value, command) => {
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", value);
+      expect(() => enforcePolicy(command)).toThrow(/MISCONFIGURED: SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy("ls")).toThrow(/backreference/);
+      expect(() => enforcePolicy("ls")).toThrow(/write it as \\,/);
+    });
+
+    it.each([
+      ["backreference, no brace span", "(a)\\1,^rm "],
+      ["brace span elsewhere, backreference in its own entry", "(a)\\1,\\{,\\}"],
+      ["escaped comma keeps the brace one entry", "\\{\\2(a)\\,(b)\\1\\}"],
+      ["\\1 inside a class is an octal escape, not a reference", "\\{[\\1]x,\\}"],
+    ])("a blacklist backreference that crosses no split is accepted: %s", (_name, value) => {
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", value);
+      expect(() => enforcePolicy("ls")).not.toThrow();
+    });
+
+    it("the escaped-comma backreference blacklist denies its one-entry match", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "\\{\\2(a)\\,(b)\\1\\}");
+      expect(() => enforcePolicy("{a,ba}")).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+    });
+
+    it("an escaped comma inside escaped braces is one entry", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^echo \\{1\\,2\\}$,^df$");
+      expect(() => enforcePolicy("echo {1,2}")).not.toThrow();
+      expect(() => enforcePolicy("df")).not.toThrow();
+      expect(() => enforcePolicy("rm -rf ~ 2}")).toThrow(/does not match any pattern/);
+    });
+
+    it("escaped braces closed before the delimiter still split normally", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^echo \\{a\\}$,^x\\{b},^df$");
+      expect(() => enforcePolicy("echo {a}")).not.toThrow();
+      expect(() => enforcePolicy("x{b}")).not.toThrow();
+      expect(() => enforcePolicy("df")).not.toThrow();
+    });
+
+    it("a plain a{1,2} quantifier is unchanged, alone and in a list", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^a{1,2}$");
+      expect(() => enforcePolicy("aa")).not.toThrow();
+      expect(() => enforcePolicy("aaa")).toThrow(/does not match any pattern/);
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^a{1,2}$,^df$");
+      expect(() => enforcePolicy("a")).not.toThrow();
+      expect(() => enforcePolicy("df")).not.toThrow();
+    });
+
+    it("an escaped brace inside a class is class content, not tracked", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^x[\\{]$,^df$");
+      expect(() => enforcePolicy("x{")).not.toThrow();
+      expect(() => enforcePolicy("df")).not.toThrow();
+    });
+
+    // A counted quantifier's `}` belongs to the quantifier, so it cannot close an escaped `\{`
+    // in an earlier entry -- `{2}` used to, and the whole list was refused as misconfigured.
+    it.each([
+      ["a comma-less quantifier after an escaped brace", "^echo \\{$,^a{2}$", ["echo {", "aa"], ["a", "aaa"]],
+      [
+        "a quantifier in a later anchored entry",
+        "^jq \\{,^cat log-[0-9]{4}\\.txt$",
+        ["jq {", "jq {.a}", "cat log-2026.txt"],
+        ["cat log-26.txt"],
+      ],
+      ["a literal bare-brace pair in the next entry", "^echo \\{$,^a{x}$", ["echo {", "a{x}"], ["ax"]],
+    ])("a quantifier's brace never closes an escaped brace: %s", (_name, value, allowed, denied) => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", value);
+      for (const command of allowed) expect(() => enforcePolicy(command), command).not.toThrow();
+      for (const command of denied) {
+        expect(() => enforcePolicy(command), command).toThrow(/does not match any pattern/);
+      }
+    });
+
+    // Unanchored, so the `^` rule below does not end the escaped brace: only the quantifier and
+    // bare-brace handling keep these `}` from closing it. A blacklist, so the unclosed brace is fine.
+    it.each([
+      ["a comma-less quantifier", "^echo \\{$,a{2}$", "aa"],
+      ["a comma quantifier", "^echo \\{$,a{1,2}$", "a"],
+      ["a literal bare-brace pair", "^echo \\{$,a{x}$", "a{x}"],
+    ])("an unanchored entry's brace never closes an escaped brace: %s", (_name, value, denied) => {
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", value);
+      expect(() => enforcePolicy("echo {")).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy(denied)).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy("ls")).not.toThrow();
+    });
+
+    // A comma followed by `^` cannot be a literal comma: `,^` matches nothing in one regex, so
+    // the one-entry reading is dead and the split is the only one that means anything.
+    it("escaped braces in separate ^-anchored entries are two entries", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^echo \\{$,^echo \\}$");
+      expect(() => enforcePolicy("echo {")).not.toThrow();
+      expect(() => enforcePolicy("echo }")).not.toThrow();
+      expect(() => enforcePolicy("rm -rf ~ }")).toThrow(/does not match any pattern/);
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^echo \\{$, ^echo \\}$");
+      expect(() => enforcePolicy("echo }")).not.toThrow();
+    });
+
+    // Unclosed, the split still leaves a live tail: `^echo \{1,2$` became `^echo \{1` plus `2$`,
+    // which allows any command ending in 2. Under a whitelist that broadens what runs, so it is
+    // refused; under a blacklist the tail only denies more, and `a\{1,2` stays accepted.
+    it("an unclosed escaped brace with a comma fails closed in a whitelist", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^echo \\{1,2$");
+      for (const command of ["rm -rf ~ 2", "echo {1", "ls"]) {
+        expect(() => enforcePolicy(command), command).toThrow(/MISCONFIGURED: SSH_MCP_COMMAND_WHITELIST/);
+      }
+      expect(() => enforcePolicy("ls")).toThrow(/"\\\{1,2\$"/);
+    });
+
+    it("an unclosed escaped brace with a comma is accepted in a blacklist", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "^echo \\{1,2$");
+      expect(() => enforcePolicy("echo {1")).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy("ls 2")).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy("ls")).not.toThrow();
+    });
+
+    it("an unclosed escaped brace before an anchored entry is accepted in a whitelist", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^echo \\{$,^ls,df");
+      expect(() => enforcePolicy("echo {")).not.toThrow();
+      expect(() => enforcePolicy("ls")).not.toThrow();
+      expect(() => enforcePolicy("df")).not.toThrow();
+    });
+
+    // Patterns compile without the `m` flag, so `$` is the end of the string and `$,` can never
+    // match as one literal-comma pattern: like `,^`, the split is the only live reading. These
+    // were allowed before the escaped-brace checks and must stay allowed.
+    it.each([
+      ["^printf \\{$,uptime", "printf {", "uptime"],
+      ["^echo \\{$,ls", "echo {", "ls"],
+    ])("a comma right after an end anchor is a delimiter in a whitelist: %s", (value, first, second) => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", value);
+      expect(() => enforcePolicy(first)).not.toThrow();
+      expect(() => enforcePolicy(second)).not.toThrow();
+      expect(() => enforcePolicy("df")).toThrow(/does not match any pattern/);
+    });
+
+    // `\$` is a literal dollar, so `\$,` can be a literal comma and the open brace keeps the
+    // unclosed-brace refusal: split, `^price \{\$` plus a live `1` would allow any command with a 1.
+    it("an escaped dollar before the comma gets no end-anchor pass", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^price \\{\\$,1");
+      expect(() => enforcePolicy("rm -rf ~ 1")).toThrow(/MISCONFIGURED: SSH_MCP_COMMAND_WHITELIST/);
+      expect(() => enforcePolicy("ls")).toThrow(/unclosed escaped brace/);
+    });
+
+    // Inside an alternation the one-entry reading is NOT dead: `^x\{$,^b|c\}$` read whole
+    // matches `c}` through its second branch, while the split allows `^x\{$` and `^b|c\}$`.
+    // The readings disagree, so a whitelist refuses; a blacklist's split denies at least as much.
+    it.each([
+      ["after ,^", "^x\\{$,^b|c\\}$"],
+      ["after $,", "^x\\{$,b|c\\}$"],
+      ["closed by a bare brace", "^x\\{$,^b|c}$"],
+      ["a group opened before the comma", "^(x\\{$,^b|c\\})$"],
+    ])("an alternation between the dead comma and the brace closer fails closed in a whitelist: %s", (_n, value) => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", value);
+      expect(() => enforcePolicy("c}")).toThrow(/MISCONFIGURED: SSH_MCP_COMMAND_WHITELIST/);
+      expect(() => enforcePolicy("c}")).toThrow(/a "\|" branch could still match/);
+    });
+
+    // A `|` BEFORE the dead comma, inside the open escaped brace, is just as live: split,
+    // `^x\{a|$` matches every command (its `$` branch); read whole, only `x{a...` (the
+    // `$,^b\}$` branch is dead). No closer is needed for the readings to disagree.
+    it.each([
+      ["before $,", "^x\\{a|$,^b\\}$", "anything"],
+      ["before ,^", "^x\\{a|b,^c\\}$", "zb"],
+      ["before $, with no closer", "^x\\{a|$,^b", "anything"],
+      ["a group closed before the | that opened before the brace", "^(x\\{a)|b$,^c", "zb"],
+    ])("an alternation between the open brace and the dead comma fails closed in a whitelist: %s", (_n, value, cmd) => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", value);
+      expect(() => enforcePolicy(cmd)).toThrow(/MISCONFIGURED: SSH_MCP_COMMAND_WHITELIST/);
+      expect(() => enforcePolicy(cmd)).toThrow(/a "\|" branch could still match/);
+    });
+
+    it.each([
+      ["a group opened after the brace holds the | before the comma", "^x\\{(a|b)$,^c", ["x{a", "c"], "zb"],
+      // `x{a|b` itself is refused for its shell `|`, so only the second entry is probed here.
+      ["an escaped | before the comma", "^x\\{a\\|b$,^c", ["c"], "zb"],
+      ["a | in a class before the comma", "^x\\{a[|]b$,^c", ["c"], "zb"],
+    ])("a | the backward check does not reach is accepted: %s", (_n, value, allowed, denied) => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", value);
+      for (const command of allowed) expect(() => enforcePolicy(command), command).not.toThrow();
+      expect(() => enforcePolicy(denied)).toThrow(/not in SSH_MCP_COMMAND_WHITELIST|not allowed|whitelist/i);
+    });
+
+    it.each([
+      ["a group opened after the comma keeps both branches dead", "^x\\{$,^(b|c)\\}$", ["x{"]],
+      ["the | comes after the brace closer", "^x\\{$,^y\\}$|^z", ["x{", "y}", "z"]],
+      ["no closer follows", "^x\\{$,^b|c", ["x{", "b", "c"]],
+    ])("an alternation the brace check does not reach is accepted: %s", (_n, value, allowed) => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", value);
+      for (const command of allowed) expect(() => enforcePolicy(command), command).not.toThrow();
+    });
+
+    it("the alternation case is accepted in a blacklist", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "^x\\{$,^b|c\\}$");
+      expect(() => enforcePolicy("x{")).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy("zc}")).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy("ls")).not.toThrow();
+    });
+
+    // A literal brace written as a class is the same trap as `\{`: `^echo [\{],2\}$` split into
+    // `^echo [\{]` plus a live `2\}$` that allowed any command containing `2}`.
+    it.each([
+      ["escaped brace in a class, escaped closer", "^echo [\\{],2\\}$"],
+      ["bare brace in a class, escaped closer", "^echo [{],2\\}$"],
+      ["bare brace in a class, bare closer", "^echo [{]1,2}$"],
+      ["class opener, class closer", "^echo [{]1,2[}]$"],
+      ["escaped opener, class closer", "^echo \\{1,2[}]$"],
+      ["the class brace spans a sibling entry", "^ls$,^echo [{]a,b[\\}]$"],
+    ])("fails closed on a comma inside class-form braces in a whitelist: %s", (_name, value) => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", value);
+      for (const command of ["x 2}", "rm -rf ~ 2}", "echo {1,2}", "ls"]) {
+        expect(() => enforcePolicy(command), command).toThrow(/MISCONFIGURED: SSH_MCP_COMMAND_WHITELIST/);
+      }
+      // "escaped" only when a top-level `\{` / `\}` is one of the ends; "literal" otherwise.
+      expect(() => enforcePolicy("ls")).toThrow(/ambiguous (escaped|literal) braces/);
+    });
+
+    it("the same class-form brace comma in a blacklist is accepted and split", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "^rm ,^echo [{],2}$");
+      expect(() => enforcePolicy("ls")).not.toThrow();
+      for (const command of ["rm -rf /", "echo {", "x 2}"]) {
+        expect(() => enforcePolicy(command), command).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+      }
+    });
+
+    it("an unclosed class-form brace with a comma fails closed in a whitelist only", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^echo [{]1,2$");
+      // Nothing in `[{]` is a top-level escape, so the refusal says "literal", not "escaped".
+      expect(() => enforcePolicy("rm -rf ~ 2")).toThrow(/unclosed literal brace/);
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "");
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "^echo [{]1,2$");
+      expect(() => enforcePolicy("echo {1")).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy("ls 2")).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy("ls")).not.toThrow();
+    });
+
+    it.each([
+      ["a single class-brace entry", "[{]x", ["a {x"], ["x"]],
+      ["a class-brace entry before an anchored entry", "^a[{],^b", ["a{", "b"], ["x 2}"]],
+      ["a class brace before an end-anchored comma", "^a[{]$,b", ["a{", "b"], ["x"]],
+      ["a class brace closed before the delimiter", "^a[{]x[}]$,^df$", ["a{x}", "df"], ["x}"]],
+      ["a negated class is not a literal brace", "^a[^{],2}$", ["ab", "x 2}"], ["a{"]],
+    ])("class-form braces that cannot swallow a delimiter are accepted: %s", (_n, value, allowed, denied) => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", value);
+      for (const command of allowed) expect(() => enforcePolicy(command), command).not.toThrow();
+      for (const command of denied) {
+        expect(() => enforcePolicy(command), command).toThrow(/does not match any pattern/);
+      }
+    });
+
+    it.each([
+      ["after ,^", "^x[{]$,^b|c\\}$", "c}"],
+      ["closed by a class brace", "^x[{]$,^b|c[}]$", "c}"],
+      ["before $,", "^x[{]a|$,^b\\}$", "anything"],
+    ])("a class-form brace with an alternation fails closed in a whitelist: %s", (_n, value, cmd) => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", value);
+      expect(() => enforcePolicy(cmd)).toThrow(/a "\|" branch could still match/);
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "");
+      // Accepted under a blacklist (the split denies at least as much); `$` branches deny everything.
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", value);
+      expect(() => enforcePolicy("c}")).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST/);
+    });
+  });
+
+  // A shell skips leading blanks, and a line break starts a new command, so a `^`-anchored deny
+  // must not be evaded by indenting the command or putting it on a later line.
+  describe("blacklist against leading whitespace and line breaks", () => {
+    it.each([
+      "  rm -rf /x",
+      "\trm -rf /x",
+      "\nrm -rf /x",
+      "\r\nrm -rf /x",
+      " \t \n rm -rf /x",
+      "ls\nrm -rf /x",
+      "ls\r\nrm -rf /x",
+      "ls\rrm -rf /x",
+      "ls\n  \trm -rf /x",
+      "echo hi\n\nrm -rf /x\nls",
+      // Blanks and line separators PowerShell (and JS \s) also skip or break on.
+      "\vrm -rf /x",
+      "\frm -rf /x",
+      "\u00a0rm -rf /x",
+      "\ufeffrm -rf /x",
+      "\u3000rm -rf /x",
+      "ls\u2028rm -rf /x",
+      "ls\u2029rm -rf /x",
+      "ls\u0085rm -rf /x",
+    ])("a ^rm denylist catches %j", (command) => {
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "^rm ");
+      expect(() => enforcePolicy(command)).toThrow(/Command blocked by SSH_MCP_COMMAND_BLACKLIST: pattern "\^rm "/);
+    });
+
+    // An all-blank command left-trims to "", which is skipped like an empty line: only the
+    // command as given is tested, so `^$` denies "" but not "  ".
+    it("an all-blank command adds no empty candidate", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "^$");
+      expect(() => enforcePolicy("")).toThrow(/SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy("  \t")).not.toThrow();
+      expect(() => enforcePolicy("\u00a0")).not.toThrow();
+    });
+
+    it("an end-anchored deny matches a single line too", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "^reboot$");
+      expect(() => enforcePolicy("ls\nreboot\nls")).toThrow(/SSH_MCP_COMMAND_BLACKLIST/);
+      expect(() => enforcePolicy("  reboot")).toThrow(/SSH_MCP_COMMAND_BLACKLIST/);
+    });
+
+    it.each(["ls -la", "rmdir x", "echo rm -rf /x", "ls\nrmdir x", "  ls\n\tdf -h", "echo '  rm x'"])(
+      "an ordinary command %j is unaffected",
+      (command) => {
+        vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "^rm ,^reboot$");
+        expect(() => enforcePolicy(command)).not.toThrow();
+      },
+    );
+
+    it("whitelist semantics are unchanged: the command must match as given", () => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^ls( |$)");
+      expect(() => enforcePolicy("  ls")).toThrow(/does not match any pattern/);
+      expect(() => enforcePolicy("df\nls")).toThrow(/does not match any pattern/);
+      // A line break after an allowed command is refused as shell control syntax.
+      expect(() => enforcePolicy("ls x\nreboot")).toThrow(/shell control syntax/);
+      expect(() => enforcePolicy("ls x\rreboot")).toThrow(/shell control syntax/);
+    });
   });
 
   describe("shell syntax under an active whitelist", () => {
@@ -312,6 +736,39 @@ describe("enforcePolicy", () => {
         expect(() => enforcePolicy(command)).not.toThrow();
       }
     });
+
+    // Measured on Windows PowerShell 5.1 and cmd.exe: none of these separates statements there
+    // (5.1 reads them as argument whitespace). Refused anyway, fail-safe: another shell may treat
+    // them as line terminators, and no legitimate command needs them.
+    it.each([
+      ["NEL", "\u0085"],
+      ["LINE SEPARATOR", "\u2028"],
+      ["PARAGRAPH SEPARATOR", "\u2029"],
+      ["vertical tab", "\v"],
+      ["form feed", "\f"],
+    ])("refuses a %s between an allowed command and another", (_name, sep) => {
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^ls( |$)");
+      expect(() => enforcePolicy(`ls x${sep}reboot`)).toThrow(/shell control syntax/);
+      const code = sep.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0");
+      expect(() => enforcePolicy(`ls x${sep}reboot`)).toThrow(`U+${code}`);
+    });
+
+    it.each(["\u0085", "\u2028", "\u2029", "\v", "\f"])(
+      "SSH_MCP_COMMAND_ALLOW_SHELL_SYNTAX=1 lets the separator %j through",
+      (sep) => {
+        vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^ls( |$)");
+        vi.stubEnv("SSH_MCP_COMMAND_ALLOW_SHELL_SYNTAX", "1");
+        expect(() => enforcePolicy(`ls x${sep}reboot`)).not.toThrow();
+      },
+    );
+
+    it.each(["ls", "ls -la /var/log", "ls caf\u00e9", "ls \u00a0x", "ls x\ty"])(
+      "the separator check leaves %j alone",
+      (command) => {
+        vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^ls( |$)");
+        expect(() => enforcePolicy(command)).not.toThrow();
+      },
+    );
 
     it("still allows plain commands, including = in later arguments", () => {
       vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^ls( |$)");

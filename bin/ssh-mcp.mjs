@@ -49,7 +49,7 @@
  * named on stderr, and discovery carries on. It used to stop everything: a typo
  * in OAM_BIN meant Node, with no hint why. The discovered binaries that were
  * passed over, and any .cmd/.bat shim on PATH, are named only when NO usable
- * oam is found -- with 0.9.0 installed and 0.20.2 on PATH, stderr stays empty.
+ * oam is found -- with 0.9.0 installed and 0.23.1 on PATH, stderr stays empty.
  *
  * ALREADY RUNNING ON OAM
  * A host can resolve this package's `bin` and launch `oam run <this file>`
@@ -86,13 +86,17 @@
  * wired up here.
  *
  * MINIMUM OAM VERSION
- * The latest oam release, 0.22.0 -- bump OAM_MIN when oam ships a newer one.
+ * The latest oam release, 0.23.1 -- bump OAM_MIN when oam ships a newer one.
  * Only the current oam is used and verified; an older one is passed over.
- * Verified on 0.22.0 through this launcher (`oam run bin/ssh-mcp.mjs`, under
- * SSH_MCP_RUNTIME=oam and auto): MCP initialize, tools/list (the same 21 tools
- * as on Node) and tools/call on ssh_key_list, ssh_config_lookup and
- * ssh_agent_ensure. Also measured on 0.22.0 against a local ssh2 server,
- * identical to Node 26.13.1: an ed25519 key file, an ECDSA key file, an RSA key
+ * Verified on 0.23.1 through this launcher, from a Node host (`node
+ * bin/ssh-mcp.mjs`, which spawns the discovered oam) and from an oam host (`oam
+ * run bin/ssh-mcp.mjs`, served in-process), each under SSH_MCP_RUNTIME=oam and
+ * auto: MCP initialize, tools/list (the same 21 tools as on Node) and tools/call
+ * on ssh_key_list, ssh_config_lookup and ssh_agent_ensure (which, with the
+ * Windows OpenSSH agent service stopped on the test machine, returned the same
+ * "not running" error result as on Node). Also measured on
+ * 0.23.1 with ssh2 1.17.0 against local ssh2 servers (run on Node and on oam),
+ * identical to Node 26.14.0: an ed25519 key file, an ECDSA key file, an RSA key
  * file, a server whose only host key is ed25519, ecdsa-sha2-nistp256 and
  * rsa-sha2-512 host keys, and curve25519-sha256, ecdh-sha2-nistp256 and
  * diffie-hellman-group14-sha256 key exchange all complete an exec; ssh2's probes
@@ -147,6 +151,18 @@
  * Windows pipe whose peer has gone close at once rather than 100-200 ms later,
  * which only shortens how long a dead agent pipe lingers (oam CHANGELOG 0.22.0).
  * 0.21.1 itself was an `oam update` alias and release-tooling fixes.
+ *
+ * Moving from 0.22.0 to 0.23.1 changed no code here. Nothing in 0.23.0 or 0.23.1
+ * touches node:crypto, net or pipes, child_process, signals or stdio. 0.23.0 links
+ * V8 15.0.245.89 built by YawLabs (process.versions.v8 now ends in -oam, and
+ * cached bytecode is recompiled once), holds V8 tasks and I/O until a check
+ * phase's timers phase has run (oam #501, an immediate/nextTick ordering fix),
+ * waits out the fetch pool's 1 ms reuse window by yielding instead of on a timer
+ * (oam #510; this server makes no HTTP requests), and stops `oam install` at the
+ * project's package.json. 0.23.1 runs a threadpool callback's V8 tasks in the same
+ * poll phase on unix only (oam #503; socket, signal and child-process callbacks
+ * and every Windows completion keep their order) plus release-script fixes (oam
+ * CHANGELOG 0.23.0, 0.23.1).
  *
  * KNOWN LIMITS ON 0.20.2 -- CLOSED AS OF 0.21.1; kept as history, because the
  * messages and tests that once described them have been reworded and this is what
@@ -203,7 +219,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, realpathSync, writeSync } from "node:fs";
 import { constants, homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -213,19 +229,20 @@ import { fileURLToPath } from "node:url";
  * sockets (needed by ssh2's agent client, src/ssh.ts). See MINIMUM OAM VERSION
  * above.
  */
-const OAM_MIN = [0, 22, 0];
+const OAM_MIN = [0, 23, 1];
 
 /**
  * Whether `auto` (the default mode) prefers a usable oam over Node.
  *
  * TRUE again as of oam 0.21.1, which closed all four node:crypto gaps that made
- * this false (YawLabs/oam#489). Re-measured on oam 0.22.0 against a local ssh2
- * server, identical to Node 26.13.1: an ed25519 key file, an ECDSA key file, a
+ * this false (YawLabs/oam#489). Re-measured on oam 0.23.1 against a local ssh2
+ * server, identical to Node 26.14.0: an ed25519 key file, an ECDSA key file, a
  * server whose only host key is ed25519, and curve25519-sha256 key exchange all
  * complete an exec. ssh2's own probes report eddsaSupported = true and
- * curve25519Supported = true there. Also verified through this launcher on 0.22.0:
+ * curve25519Supported = true there. Also verified through this launcher on 0.23.1:
  * MCP initialize, tools/list (the same 21 tools) and tools/call on ssh_key_list,
- * ssh_config_lookup and ssh_agent_ensure.
+ * ssh_config_lookup and ssh_agent_ensure (the last returning the same "agent
+ * service not running" error result as on Node, the service being stopped there).
  *
  * It was FALSE while 0.20.2 was the floor: crypto.verify threw on an Ed25519
  * private key, which turns off ssh2's ed25519 support, and signing with a SEC1 EC
@@ -264,6 +281,50 @@ function pathKey(p) {
 }
 
 /**
+ * PATH's directory entries, in order.
+ *
+ * POSIX: a plain split on `:`, empty entries dropped. Quotes and whitespace are
+ * ordinary filename characters there, so ' ' and '"/opt/x"' are kept.
+ *
+ * Windows: parsed the way libuv's search_path (win/process.c) parses it, which
+ * is the lookup Node's own spawn('node') runs. A quote (`"` or `'`) is special
+ * ONLY when it opens an entry: the entry then runs to the matching quote (a `;`
+ * in between is part of it), or to the end of PATH if none follows, and on to
+ * the next `;`. After slicing, one leading and one trailing quote are stripped.
+ * So `"C:\Program Files\nodejs"` is the directory C:\Program Files\nodejs -- a
+ * raw split used to keep the quotes, existsSync missed it, and discovery
+ * silently skipped a directory Node itself resolves through. A stray quote
+ * mid-entry or at an entry's end does NOT open quoting, so it can never swallow
+ * the entries after it (an earlier toggle-on-every-quote parser did, and hid
+ * the rest of PATH). cmd.exe differs from libuv on stray, single and empty
+ * quotes; libuv is the reference because it is what this process's own spawns
+ * use. Empty and blank entries are dropped (an empty one would mean the cwd).
+ * A trailing backslash and an unexpanded %VAR% are left as written: join()
+ * copes with the first, and the second simply does not exist on disk.
+ */
+function pathEntries(value, win) {
+  if (!win) return value.split(":").filter(Boolean);
+  const isQuote = (ch) => ch === '"' || ch === "'";
+  const entries = [];
+  let start = 0;
+  while (start <= value.length) {
+    let scanFrom = start;
+    if (isQuote(value[start])) {
+      const close = value.indexOf(value[start], start + 1);
+      scanFrom = close === -1 ? value.length : close;
+    }
+    let end = value.indexOf(";", scanFrom);
+    if (end === -1) end = value.length;
+    let entry = value.slice(start, end);
+    if (isQuote(entry[0])) entry = entry.slice(1);
+    if (isQuote(entry[entry.length - 1])) entry = entry.slice(0, -1);
+    if (entry.trim() !== "") entries.push(entry);
+    start = end + 1;
+  }
+  return entries;
+}
+
+/**
  * Every oam binary discovery can see, in search order, de-duplicated. Stat-only,
  * never a subprocess -- PATH is resolved manually rather than by spawning
  * `which`/`where`.
@@ -293,10 +354,7 @@ function discoverOamPaths() {
     installed.unshift(join(process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"), "oam", "bin", exe));
   }
   if (process.env.OAM_INSTALL_DIR) installed.unshift(join(process.env.OAM_INSTALL_DIR, exe));
-  const onPath = (process.env.PATH ?? "")
-    .split(delimiter)
-    .filter(Boolean)
-    .map((dir) => join(dir, exe));
+  const onPath = pathEntries(process.env.PATH ?? "", isWin).map((dir) => join(dir, exe));
   const seen = new Set();
   const found = [];
   for (const candidate of [...installed, ...onPath]) {
@@ -353,7 +411,7 @@ function parseVersion(text) {
 
 /**
  * `oam --version` output -> [major, minor, patch], or null unless it carries
- * oam's own banner ("oam 0.22.0" at the start of a line). Any x.y.z is NOT
+ * oam's own banner ("oam 0.23.1" at the start of a line). Any x.y.z is NOT
  * enough: an OAM_BIN (or an oam.exe on disk) that is really another program --
  * node prints "v22.22.2" -- would clear the floor, and the launcher would then
  * spawn `<it> run dist/index.js`, which dies with no Node fallback because the
@@ -448,8 +506,7 @@ function runtimePlan({ mode, hostOam }) {
  */
 function findOamShim() {
   if (!isWin) return null;
-  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
-    if (!dir) continue;
+  for (const dir of pathEntries(process.env.PATH ?? "", isWin)) {
     for (const ext of [".cmd", ".bat"]) {
       const candidate = join(dir, `oam${ext}`);
       if (existsSync(candidate)) return candidate;
@@ -458,15 +515,63 @@ function findOamShim() {
   return null;
 }
 
-/** A Node binary on PATH, or null. Stat-only; used only when THIS process is oam. */
+/**
+ * Oldest Node the server supports: package.json `engines.node` (">=18"). A
+ * stale Node earlier on PATH must not be the one an oam host hands off to.
+ */
+const NODE_MIN = [18, 0, 0];
+
+/**
+ * `node --version` output -> [major, minor, patch], or null unless it carries
+ * Node's own shape ("v22.22.2" at the start of a line) -- the counterpart of
+ * oamBanner, so an oam (or anything else) named node.exe does not pass as Node.
+ */
+function nodeBanner(text) {
+  const m = /^v(\d+\.\d+\.\d+)/m.exec(text);
+  return m ? parseVersion(m[1]) : null;
+}
+
+/** `node --version` -> [major, minor, patch], or null when it cannot be read. */
+function nodeVersion(cmd) {
+  try {
+    const out = execFileSync(cmd, ["--version"], {
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: VERSION_PROBE_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    return nodeBanner(out);
+  } catch {
+    // Not executable, wrong arch, wedged, or deleted since the stat.
+    return null;
+  }
+}
+
+/**
+ * A Node binary on PATH, or null. Used only when THIS process is oam, so the
+ * `--version` probe of each candidate costs nothing on the common path.
+ *
+ * The first node at or above NODE_MIN wins. One that REPORTS an older version is
+ * skipped: it would load the server and fail on an API it lacks. One whose
+ * version cannot be read is not proven stale, so it is kept as a last resort
+ * after every readable candidate -- spawning it names it on stderr ("failed to
+ * launch Node at ..."), which says more than "no Node was found on PATH".
+ */
 function findNodeOnPath() {
   const name = isWin ? "node.exe" : "node";
-  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
-    if (!dir) continue;
+  const seen = new Set();
+  let unreadable = null;
+  for (const dir of pathEntries(process.env.PATH ?? "", isWin)) {
     const candidate = join(dir, name);
-    if (existsSync(candidate)) return candidate;
+    if (!existsSync(candidate)) continue;
+    const key = pathKey(candidate);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const version = nodeVersion(candidate);
+    if (atLeast(version, NODE_MIN)) return candidate;
+    if (!version && !unreadable) unreadable = candidate;
   }
-  return null;
+  return unreadable;
 }
 
 /**
@@ -562,7 +667,10 @@ async function runInProcess() {
 // bare import() that rejects when dist/index.js is missing or throws at load,
 // and at ESM top level an unhandled rejection is an uncaught exception -- it
 // kills the process and replaces this launcher's diagnostic with a raw stack
-// trace, which is the exact failure this handling exists to prevent.
+// trace, which is the exact failure this handling exists to prevent. A failure
+// in the server modules (ssh2, the SDK) no longer reaches here: dist/index.js
+// loads them with import() inside main() (so --version answers first), and
+// main()'s own catch prints "ssh-mcp failed to start" and exits 1.
 const fallbackFailed = (e) => {
   process.stderr.write(`ssh-mcp: could not load the server (${e?.message ?? e})\n`);
   process.exitCode = 1;
@@ -611,6 +719,108 @@ function stripPermissionFlags(env) {
 }
 
 /**
+ * The signals a spawned child is shut down by. SIGHUP is here because a host
+ * that closes its terminal or ends its session hangs the launcher up; left at
+ * the default action it killed this process and orphaned the child, which then
+ * lived until stdin EOF (bounded only by EOF_DRAIN_GRACE_MS in src/index.ts).
+ *
+ * Windows: Node accepts listeners for all three. It raises SIGINT on Ctrl-C and
+ * SIGHUP when the console window closes, then Windows terminates the process
+ * unconditionally about 10 seconds later. Every process on that console --
+ * including an inheriting child -- receives the same close event itself, so,
+ * exactly as with Ctrl-C, nothing is forwarded (see signalRelay) and the 2s
+ * escalation is the only kill issued; it lands inside Windows' own deadline.
+ * With no console (the usual MCP host), none of these ever fires there.
+ */
+const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+
+/**
+ * The grace window between forwarding a signal and hard-killing the child. It
+ * comfortably exceeds the child's own shutdown budget (server.close ->
+ * pool.drain -> killStartedAgent -> ~100ms FIN grace).
+ */
+const ESCALATE_AFTER_MS = 2000;
+
+/**
+ * Forward termination to the child so the server's own shutdown path runs in
+ * it rather than the child being orphaned. Pure: every effect is injected, so
+ * src/tests/launcher.test.ts extracts and drives it on every platform.
+ *
+ *   onSignal(sig)  a forwarded signal reached this process
+ *   started()      the child's 'spawn' fired: deliver any held signal
+ *   failed()       the spawn failed: if a signal was held, exit 128+n and
+ *                  return true (the caller must not start a fallback)
+ *   settled()      the child is gone: cancel the escalation
+ *
+ * A signal before 'spawn' is HELD, never dropped and never sent to a child
+ * that may not be running yet. Only the first is kept: one signal is all
+ * escalation needs (below), and delivering it once 'spawn' fires runs exactly
+ * the path an after-spawn signal takes.
+ *
+ * Registering ANY handler for these suppresses Node's default
+ * terminate-on-signal, so the parent's exit has to be arranged explicitly.
+ * `child.killed` only records that kill() was CALLED, never that the child is
+ * gone, so gating on it swallows every signal after the first and wedges the
+ * launcher with no escape hatch.
+ *
+ * Escalation is driven by a TIMER, not by counting signals, and not by
+ * comparing timestamps. Counting is ambiguous: a supervisor routinely sends
+ * SIGINT then SIGTERM milliseconds apart, and a terminal Ctrl-C reaches the
+ * whole process group, so the child usually gets its own copy alongside ours
+ * -- reading "a second signal" as impatience hard-kills a child that is
+ * already shutting down cleanly. A timer makes the count irrelevant: ONE press
+ * is enough, and a wedged child dies on schedule without the user having to
+ * guess how many times to press. It also sidesteps the wall clock --
+ * setTimeout is monotonic, so a clock step cannot mis-gate the window in
+ * either direction. The exit status is 128+n of the signal that STARTED the
+ * timer.
+ *
+ * POSIX vs Windows, and why `forward` is false on Windows.
+ * On POSIX child.kill(sig) delivers a real, catchable signal, so forwarding is
+ * what lets the child run its shutdown. On Windows there are no POSIX signals:
+ * child.kill IGNORES the name and calls TerminateProcess -- an immediate hard
+ * kill (verified: a child with a SIGTERM handler never runs it and dies with
+ * code=null). Forwarding there would ABORT the graceful shutdown the console's
+ * own Ctrl-C (or close event) just started, skipping the child's
+ * process.on("exit") backstop -- which is what reaps an ssh-agent this server
+ * spawned (killStartedAgent, src/env.ts) -- and leak the daemon. The console
+ * has already notified the child, so on Windows the escalation timer is the
+ * only kill issued.
+ */
+function signalRelay({ forward, kill, exit, signalNumber, setTimer, clearTimer, escalateAfterMs }) {
+  let running = false;
+  let held = null;
+  let escalation = null;
+  const deliver = (sig) => {
+    if (forward) kill(sig);
+    if (escalation) return; // already counting down; further signals are noise
+    escalation = setTimer(() => {
+      // Still here after its grace window. Stop waiting on it.
+      kill("SIGKILL");
+      exit(128 + signalNumber(sig));
+    }, escalateAfterMs);
+  };
+  return {
+    onSignal(sig) {
+      if (running) deliver(sig);
+      else held ??= sig;
+    },
+    started() {
+      running = true;
+      if (held) deliver(held);
+    },
+    failed() {
+      if (!held) return false;
+      exit(128 + signalNumber(held));
+      return true;
+    },
+    settled() {
+      if (escalation) clearTimer(escalation);
+    },
+  };
+}
+
+/**
  * Spawn the server in a child runtime and mirror its lifetime.
  *
  * `onLaunchFailed(err)` runs when the child could not be started at all; it is
@@ -626,6 +836,38 @@ async function launchChild(cmd, args, onLaunchFailed) {
   // oam host; see ALREADY RUNNING ON OAM.
   const piped = process.versions.oam !== undefined;
   let child = null;
+
+  // Signal handlers go on BEFORE spawn() is called. spawn() is synchronous and
+  // the child already exists inside it: on Linux libuv forks, blocks signals
+  // only across fork() itself, then waits on the exec-status pipe until the
+  // child has exec'd. A SIGINT/SIGTERM/SIGHUP landing there -- or anywhere
+  // before a handler exists -- hits Node's default action: the launcher dies
+  // and the child is orphaned until stdin EOF. Installed first, such a signal
+  // is HELD by the relay (kill() is never called before started(), so `child`
+  // may still be null) and delivered the moment 'spawn' fires, or, if the
+  // spawn fails instead, ends the launcher with 128+n rather than starting a
+  // fallback the host has already asked to stop. See signalRelay.
+  const relay = signalRelay({
+    forward: !isWin,
+    // No try/catch: kill() on an already-exited child returns false, it does
+    // not throw. It throws only for a signal the platform does not know, which
+    // SIGINT/SIGTERM/SIGHUP/SIGKILL never are (Node maps all four on win32).
+    kill: (sig) => child.kill(sig),
+    exit: (code) => process.exit(code),
+    signalNumber: (sig) => constants.signals[sig] ?? 15,
+    setTimer: setTimeout,
+    clearTimer: clearTimeout,
+    escalateAfterMs: ESCALATE_AFTER_MS,
+  });
+  const handlers = FORWARDED_SIGNALS.map((sig) => [sig, () => relay.onSignal(sig)]);
+  for (const [sig, handler] of handlers) process.on(sig, handler);
+  // A failed spawn hands the process to a fallback (in-process serve, or a Node
+  // handoff that installs its own relay). Leave it the default signal actions
+  // it would have had without this launcher, not a relay with no child.
+  const releaseSignals = () => {
+    for (const [sig, handler] of handlers) process.off(sig, handler);
+  };
+
   try {
     child = spawn(cmd, args, {
       // inherit keeps the SAME fds, so MCP's newline-delimited JSON framing on
@@ -652,6 +894,12 @@ async function launchChild(cmd, args, onLaunchFailed) {
     // instead. What is left is a genuine TOCTOU: the binary
     // replaced between the probe and the spawn. Cheap to keep, and the
     // alternative is a stack trace in a stdio server.
+    //
+    // A signal held during spawn() means the host wants this process gone:
+    // exit 128+n instead of serving a fallback. Otherwise hand the fallback
+    // the default signal actions.
+    if (relay.failed()) return;
+    releaseSignals();
     await onLaunchFailed(err).catch(fallbackFailed);
     return;
   }
@@ -663,7 +911,7 @@ async function launchChild(cmd, args, onLaunchFailed) {
   // Everything that assumes a live child waits for 'spawn'. A failed spawn
   // still emits 'close' (after 'error', with the negative errno as its code), so
   // an unguarded close handler would process.exit() out from under the fallback
-  // onLaunchFailed has just started. Piping and signal forwarding wait as well,
+  // onLaunchFailed has just started. Piping and signal DELIVERY wait as well,
   // so a child that never ran is never handed the host's stdin or its signals:
   // nothing in this file reads process.stdin before 'spawn'.
   let spawned = false;
@@ -674,10 +922,14 @@ async function launchChild(cmd, args, onLaunchFailed) {
       child.stdout.pipe(process.stdout);
       child.stderr.pipe(process.stderr);
     }
-    forwardSignals();
+    relay.started();
   });
   child.on("error", (err) => {
     if (spawned) return;
+    // A signal arrived before the spawn failed: the host wants this process
+    // gone, so honour it (exit 128+n) instead of serving a fallback.
+    if (relay.failed()) return;
+    releaseSignals();
     // Handle the rejection instead of discarding the promise: a failing
     // fallback used to escape as an unhandled rejection, replacing this
     // launcher's diagnostic with a raw stack trace.
@@ -687,66 +939,13 @@ async function launchChild(cmd, args, onLaunchFailed) {
   // resulting EPIPE is not worth crashing over.
   child.stdin?.on("error", () => {});
 
-  // Forward termination so the server's own shutdown path runs in the child
-  // rather than the child being orphaned.
-  //
-  // Registering ANY handler for these suppresses Node's default
-  // terminate-on-signal, so the parent's exit has to be arranged explicitly.
-  // `child.killed` only records that kill() was CALLED, never that the child
-  // is gone, so gating on it swallows every signal after the first and wedges
-  // the launcher with no escape hatch.
-  //
-  // Escalation is driven by a TIMER, not by counting signals, and not by
-  // comparing timestamps. Counting is ambiguous: a supervisor routinely sends
-  // SIGINT then SIGTERM milliseconds apart, and a terminal Ctrl-C reaches the
-  // whole process group, so the child usually gets its own copy alongside ours
-  // -- reading "a second signal" as impatience hard-kills a child that is
-  // already shutting down cleanly. A timer makes the count irrelevant: ONE
-  // press is enough, and a wedged child dies on schedule without the user
-  // having to guess how many times to press. It also sidesteps the wall clock
-  // -- setTimeout is monotonic, so a clock step cannot mis-gate the window in
-  // either direction.
-  //
-  // POSIX vs Windows, and why we do not forward on Windows.
-  // On POSIX child.kill(sig) delivers a real, catchable signal, so forwarding
-  // is what lets the child run its shutdown. On Windows there are no POSIX
-  // signals: child.kill IGNORES the name and calls TerminateProcess -- an
-  // immediate hard kill (verified: a child with a SIGTERM handler never runs it
-  // and dies with code=null). Forwarding there would ABORT the graceful
-  // shutdown the console's own Ctrl-C just started, skipping the child's
-  // process.on("exit") backstop -- which is what reaps an ssh-agent this server
-  // spawned (killStartedAgent, src/env.ts) -- and leak the daemon. The console
-  // has already notified the child, so on Windows the timer below is the only
-  // kill we issue.
-  //
-  // The window comfortably exceeds the child's own shutdown budget
-  // (server.close -> pool.drain -> killStartedAgent -> ~100ms FIN grace).
-  const ESCALATE_AFTER_MS = 2000;
-  let escalation = null;
-  function forwardSignals() {
-    for (const sig of ["SIGINT", "SIGTERM"]) {
-      process.on(sig, () => {
-        // No try/catch: kill() on an already-exited child returns false, it does
-        // not throw. It throws only for a signal the platform does not know,
-        // which SIGINT/SIGTERM/SIGKILL never are.
-        if (!isWin) child.kill(sig);
-        if (escalation) return; // already counting down; further signals are noise
-        escalation = setTimeout(() => {
-          // Still here after its grace window. Stop waiting on it.
-          child.kill("SIGKILL");
-          process.exit(128 + (constants.signals[sig] ?? 15));
-        }, ESCALATE_AFTER_MS);
-      });
-    }
-  }
-
   // Piped: wait for 'close', so the child's last stdout bytes are copied out
   // before this process exits. Inherited: 'exit' is enough, the fds were never
   // ours to drain. Either way, only for a child that actually ran -- see the
   // 'spawn' handler above.
   child.on(piped ? "close" : "exit", (code, signal) => {
     if (!spawned) return;
-    if (escalation) clearTimeout(escalation);
+    relay.settled();
     // Mirror the child's fate: a signal death becomes 128+n so callers see a
     // conventional shell exit status rather than a bare 0.
     if (signal) {

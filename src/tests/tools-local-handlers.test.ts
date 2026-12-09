@@ -287,10 +287,10 @@ describe("ssh_diagnose renders the DiagnosticReport", () => {
     );
   });
 
-  it("defaults the port to 22 -- in the call AND in the header", async () => {
+  it("leaves an omitted port to ssh_config (no forced 22); the header falls back to 22", async () => {
     diagnoseSpy.mockReturnValue({ overall: "ok", checks: [], suggestions: [] });
     const text = await textOf("ssh_diagnose", { host: "h.test" });
-    expect(diagnoseSpy).toHaveBeenCalledWith("h.test", 22);
+    expect(diagnoseSpy).toHaveBeenCalledWith("h.test", undefined);
     expect(text).toContain("SSH Diagnostic Report for h.test:22");
   });
 
@@ -640,7 +640,7 @@ describe("listSshKeysDetailed tells the three empty results apart", () => {
 
   it("no ~/.ssh at all -> status 'no-dir', with the path it looked for", async () => {
     const { listSshKeysDetailed } = await realEnv();
-    const listing = listSshKeysDetailed();
+    const listing = await listSshKeysDetailed();
     expect(listing.status).toBe("no-dir");
     expect(listing.keys).toEqual([]);
     expect(listing.dir).toBe(join(tmpHome, ".ssh"));
@@ -649,7 +649,7 @@ describe("listSshKeysDetailed tells the three empty results apart", () => {
   it("a readable ~/.ssh holding no private keys -> status 'ok' with zero keys", async () => {
     mkdirSync(join(tmpHome, ".ssh"));
     const { listSshKeysDetailed } = await realEnv();
-    const listing = listSshKeysDetailed();
+    const listing = await listSshKeysDetailed();
     expect(listing.status).toBe("ok");
     expect(listing.keys).toEqual([]);
   });
@@ -659,7 +659,7 @@ describe("listSshKeysDetailed tells the three empty results apart", () => {
     // ENOTDIR. Portable stand-in for the EACCES case, which chmod cannot produce on Windows.
     writeFileSync(join(tmpHome, ".ssh"), "not a directory");
     const { listSshKeysDetailed } = await realEnv();
-    const listing = listSshKeysDetailed();
+    const listing = await listSshKeysDetailed();
     expect(listing.status).toBe("unreadable");
     expect(listing.keys).toEqual([]);
     // The reason is what the handler shows the operator, so it has to be the real errno text.
@@ -670,12 +670,12 @@ describe("listSshKeysDetailed tells the three empty results apart", () => {
     // The wrapper is what env.test.ts / env-hardening.test.ts and server.ts still use; it
     // must keep returning the array, empty, for all three statuses.
     const { listSshKeys } = await realEnv();
-    expect(listSshKeys()).toEqual([]);
+    expect(await listSshKeys()).toEqual([]);
     mkdirSync(join(tmpHome, ".ssh"));
-    expect(listSshKeys()).toEqual([]);
+    expect(await listSshKeys()).toEqual([]);
     rmSync(join(tmpHome, ".ssh"), { recursive: true });
     writeFileSync(join(tmpHome, ".ssh"), "not a directory");
-    expect(listSshKeys()).toEqual([]);
+    expect(await listSshKeys()).toEqual([]);
   });
 
   it("finds a real private key in a readable ~/.ssh and reports status 'ok'", async () => {
@@ -687,7 +687,7 @@ describe("listSshKeysDetailed tells the three empty results apart", () => {
       "-----BEGIN OPENSSH PRIVATE KEY-----\nnotarealkey\n-----END OPENSSH PRIVATE KEY-----\n",
     );
     const { listSshKeysDetailed } = await realEnv();
-    const listing = listSshKeysDetailed();
+    const listing = await listSshKeysDetailed();
     expect(listing.status).toBe("ok");
     expect(listing.keys.map((k) => k.name)).toEqual(["id_test"]);
   });
@@ -749,7 +749,7 @@ describe("ssh_key_load surfaces loadKey's message and status", () => {
 
 describe("ssh_config_lookup renders ConfigLookupResult", () => {
   // Shape from env.ts. `all` and `raw` are deliberately NOT rendered -- only the six
-  // resolved fields below.
+  // resolved fields below, plus the repeatable keywords out of `multi`.
   const resolved: ConfigLookupResult = {
     hostname: "10.0.0.7",
     user: "deploy",
@@ -758,6 +758,13 @@ describe("ssh_config_lookup renders ConfigLookupResult", () => {
     proxyJump: "bastion.example.test",
     proxyCommand: undefined,
     all: { hostname: "10.0.0.7", user: "deploy", port: "2222", proxyjump: "bastion.example.test" },
+    multi: {
+      hostname: ["10.0.0.7"],
+      user: ["deploy"],
+      port: ["2222"],
+      identityfile: ["/home/jeff/.ssh/id_ed25519", "/home/jeff/.ssh/id_rsa"],
+      proxyjump: ["bastion.example.test"],
+    },
     raw: "hostname 10.0.0.7\nuser deploy\n",
   };
 
@@ -770,17 +777,91 @@ describe("ssh_config_lookup renders ConfigLookupResult", () => {
         "  Hostname: 10.0.0.7",
         "  User: deploy",
         "  Port: 2222",
-        "  Identity files: /home/jeff/.ssh/id_ed25519, /home/jeff/.ssh/id_rsa",
+        "  Identity files:",
+        "    /home/jeff/.ssh/id_ed25519",
+        "    /home/jeff/.ssh/id_rsa",
         "  ProxyJump: bastion.example.test",
       ].join("\n"),
     );
   });
 
-  it("joins multiple identity files with ', ' on ONE line", async () => {
-    configLookupSpy.mockReturnValue(resolved);
+  it("lists identity files one per line, in ssh's order (a path may contain ', ')", async () => {
+    configLookupSpy.mockReturnValue({
+      ...resolved,
+      identityFile: ["C:\\Keys, Old\\id_rsa", "~/.ssh/id_ed25519"],
+    } satisfies ConfigLookupResult);
     const text = await textOf("ssh_config_lookup", { host: "prod-web" });
-    expect(text).toContain("  Identity files: /home/jeff/.ssh/id_ed25519, /home/jeff/.ssh/id_rsa");
-    expect(text.split("\n").filter((l) => l.includes("Identity files"))).toHaveLength(1);
+    expect(text).toContain("  Identity files:\n    C:\\Keys, Old\\id_rsa\n    ~/.ssh/id_ed25519");
+  });
+
+  it("shows EVERY value of a repeated keyword, one line each in ssh's order (not only the last)", async () => {
+    // The multi map the real `ssh -G` capture in ssh-config-multivalue.test.ts parses to.
+    configLookupSpy.mockReturnValue({
+      ...resolved,
+      all: { ...resolved.all, localforward: "8443 [localhost]:443", sendenv: "FOO", canonicaldomains: "a.test b.test" },
+      multi: {
+        ...resolved.multi,
+        dynamicforward: ["1080"],
+        localforward: ["8080 [localhost]:80", "8443 [localhost]:443"],
+        remoteforward: ["9090 [localhost]:90", "9191 [localhost]:91"],
+        canonicaldomains: ["a.test b.test"],
+        certificatefile: ["~/.ssh/cert_a", "~/.ssh/cert_b"],
+        sendenv: ["LANG", "LC_*", "FOO"],
+        setenv: ["A=1", "B=2"],
+      },
+    } satisfies ConfigLookupResult);
+    const text = await textOf("ssh_config_lookup", { host: "prod-web" });
+    expect(text.split("\n").slice(9)).toEqual([
+      "  Other repeatable options:",
+      "    DynamicForward 1080",
+      "    LocalForward 8080 [localhost]:80",
+      "    LocalForward 8443 [localhost]:443",
+      "    RemoteForward 9090 [localhost]:90",
+      "    RemoteForward 9191 [localhost]:91",
+      "    CertificateFile ~/.ssh/cert_a",
+      "    CertificateFile ~/.ssh/cert_b",
+      "    SendEnv LANG",
+      "    SendEnv LC_*",
+      "    SendEnv FOO",
+      "    SetEnv A=1",
+      "    SetEnv B=2",
+    ]);
+    // A single-line list keyword is not a repeatable one: still not rendered.
+    expect(text).not.toMatch(/canonicaldomains/i);
+  });
+
+  it("prints keywords in their ssh_config(5) spelling, not ssh -G's lowercase", async () => {
+    // What the caller writes in ~/.ssh/config, and what the tool description names.
+    configLookupSpy.mockReturnValue({
+      ...resolved,
+      multi: {
+        ...resolved.multi,
+        pkcs11provider: ["/a.so", "/b.so"],
+        gssapiauthentication: ["yes", "no"],
+      },
+    } satisfies ConfigLookupResult);
+    const text = await textOf("ssh_config_lookup", { host: "prod-web" });
+    expect(text).toContain("    PKCS11Provider /a.so\n    PKCS11Provider /b.so");
+    expect(text).toContain("    GSSAPIAuthentication yes\n    GSSAPIAuthentication no");
+    expect(text).not.toMatch(/^ {4}[a-z]/m);
+  });
+
+  it("also shows a keyword ssh printed more than once even if it is not a known repeatable one", async () => {
+    configLookupSpy.mockReturnValue({
+      ...resolved,
+      multi: { ...resolved.multi, futurekeyword: ["one", "two"] },
+    } satisfies ConfigLookupResult);
+    const text = await textOf("ssh_config_lookup", { host: "prod-web" });
+    expect(text).toContain("  Other repeatable options:\n    futurekeyword one\n    futurekeyword two");
+  });
+
+  it("an unknown keyword keeps ssh's own spelling, whatever its case (no guessing)", async () => {
+    configLookupSpy.mockReturnValue({
+      ...resolved,
+      multi: { ...resolved.multi, FutureKeyword: ["one", "two"] },
+    } satisfies ConfigLookupResult);
+    const text = await textOf("ssh_config_lookup", { host: "prod-web" });
+    expect(text).toContain("    FutureKeyword one\n    FutureKeyword two");
   });
 
   it("does NOT leak the `all` map or the raw `ssh -G` dump", async () => {
@@ -812,6 +893,7 @@ describe("ssh_config_lookup renders ConfigLookupResult", () => {
       proxyJump: undefined,
       proxyCommand: undefined,
       all: {},
+      multi: {},
       raw: "",
     } satisfies ConfigLookupResult);
     const text = await textOf("ssh_config_lookup", { host: "plain.test" });
@@ -819,6 +901,7 @@ describe("ssh_config_lookup renders ConfigLookupResult", () => {
     expect(text).toBe('SSH config for "plain.test":\n\n  Hostname: plain.test\n  User: \n  Port: 22');
     expect(text).not.toContain("Identity files:");
     expect(text).not.toContain("Proxy");
+    expect(text).not.toContain("repeatable");
   });
 
   it("isError is set by the PRESENCE of an `error` key, and prints that string alone", async () => {
@@ -958,10 +1041,10 @@ describe("ssh_known_hosts_fix renders message + actions", () => {
     expect((await run("ssh_known_hosts_fix", { host: "down.test" })).isError).toBe(true);
   });
 
-  it("defaults the port to 22", async () => {
+  it("leaves an omitted port to ssh_config (fixKnownHosts resolves it), not a forced 22", async () => {
     fixKnownHostsSpy.mockReturnValue({ status: "ok", message: "ok", actions: [] });
     await run("ssh_known_hosts_fix", { host: "web1.test" });
-    expect(fixKnownHostsSpy).toHaveBeenCalledWith("web1.test", 22);
+    expect(fixKnownHostsSpy).toHaveBeenCalledWith("web1.test", undefined);
   });
 
   it("passes an explicit non-standard port through (it selects the [host]:port removal)", async () => {
@@ -1016,10 +1099,10 @@ describe("ssh_test surfaces testConnection's message and status", () => {
     expect(result.content[0].text).toBe("Connected, but the host key is new");
   });
 
-  it("defaults the port to 22", async () => {
+  it("leaves an omitted port to ssh_config (testConnection resolves it), not a forced 22", async () => {
     testConnectionSpy.mockReturnValue({ status: "ok", message: "Connected to web1.test:22 in 10ms" });
     await run("ssh_test", { host: "web1.test" });
-    expect(testConnectionSpy).toHaveBeenCalledWith("web1.test", 22);
+    expect(testConnectionSpy).toHaveBeenCalledWith("web1.test", undefined);
   });
 
   it("passes an explicit port through", async () => {
@@ -1173,6 +1256,7 @@ describe("none of the eight local handlers touch the connection pool", () => {
       port: "22",
       identityFile: [],
       all: {},
+      multi: {},
       raw: "",
     });
     fixKnownHostsSpy.mockReturnValue({ status: "ok", message: "ok", actions: [] });

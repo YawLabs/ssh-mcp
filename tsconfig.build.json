@@ -1,11 +1,12 @@
 {
   // Declaration emit for the published package.
   //
-  // tsup's own `dts` step cannot run here: it inlines rollup-plugin-dts 6.1.1,
-  // which predates TypeScript 7 and dies with "Cannot read properties of
-  // undefined (reading 'useCaseSensitiveFileNames')". tsup 8.5.1 is the latest
-  // release, and its alternative `experimentalDts` engine fails too
-  // ("parseJsonConfigFileContent is not a function") -- tsup's TypeScript
+  // tsup's own `dts` step cannot run here. Re-measured on tsup 9.0.0 with
+  // typescript 7.0.2 (2026-12-08): `dts` refuses with "rollup-plugin-dts
+  // requires the TypeScript compiler API. The installed typescript@7.0.2 does
+  // not provide it, and the `@typescript/typescript6` fallback is not
+  // installed", and the alternative `experimentalDts` engine still fails with
+  // "parseJsonConfigFileContent is not a function" -- tsup's TypeScript
   // interop has not caught up with TS 7's module shape. So `tsc` emits the
   // declarations instead; it is the reference implementation and needs no
   // third-party plugin to track the compiler version.

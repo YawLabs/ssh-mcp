@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connect, isStrictHostKeyMode, readKnownHostsKeys, resolveConfig } from "../ssh.js";
+import { asyncVerifier } from "./helpers/exec-file-from-sync.js";
 
 // resolveConfig / hostVerifier / known_hosts tests, moved out of pool.test.ts (they never
 // touched the pool). `ssh -G` is answered from a fixture table here rather than by the real
@@ -36,12 +37,16 @@ const { KEYGEN_HOST, KEYGEN_BLOB } = vi.hoisted(() => {
 // against a presented key, exactly as ssh2 would. Same boundary as ssh-hardening.test.ts.
 vi.mock("ssh2", async () => {
   const { EventEmitter } = await import("node:events");
+  const { asyncVerifier } = await import("./helpers/exec-file-from-sync.js");
 
   class FakeClient extends EventEmitter {
     connect(cfg: Record<string, any>) {
-      queueMicrotask(() => {
-        const verifier = cfg.hostVerifier as ((key: Buffer) => boolean) | undefined;
-        if (typeof verifier === "function" && !verifier(Buffer.from("ssh-mcp-unpersisted-key"))) {
+      queueMicrotask(async () => {
+        const verifier = cfg.hostVerifier;
+        if (
+          typeof verifier === "function" &&
+          !(await asyncVerifier(verifier)(Buffer.from("ssh-mcp-unpersisted-key")))
+        ) {
           return void this.emit("error", new Error("Host denied (verification failed)"));
         }
         this.emit("ready");
@@ -139,6 +144,7 @@ vi.mock("node:child_process", async (importOriginal) => {
       recordIfPersisting(rest[0], rest[1]);
       return fn(...rest);
     };
+  const { execFileFromSync } = await import("./helpers/exec-file-from-sync.js");
   const execFileSync = (cmd: string, args?: string[], opts?: unknown) => {
     recordIfPersisting(cmd, args);
     if (cmd === "ssh" && args?.[0] === "-G") {
@@ -157,7 +163,8 @@ vi.mock("node:child_process", async (importOriginal) => {
   return {
     ...actual,
     spawn: wrap(actual.spawn),
-    execFile: wrap(actual.execFile),
+    // execFile (runArgsAsync) answers from the same table as execFileSync.
+    execFile: wrap(execFileFromSync(execFileSync as never)),
     exec: wrap(actual.exec),
     execSync: wrap(actual.execSync),
     execFileSync,
@@ -236,10 +243,10 @@ describe("hostVerifier (via resolveConfig)", () => {
     vi.unstubAllEnvs();
   });
 
-  it("accepts unknown hosts by default (trust-always -- no key is ever persisted)", () => {
+  it("accepts unknown hosts by default (trust-always -- no key is ever persisted)", async () => {
     const resolved = resolveConfig({ host: UNKNOWN });
-    const verify = resolved.connectConfig.hostVerifier as (key: Buffer) => boolean;
-    expect(verify(Buffer.from("fake-key-bytes"))).toBe(true);
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
+    expect(await verify(Buffer.from("fake-key-bytes"))).toBe(true);
   });
 
   it("the write recorder sees every persistence shape it claims to (so an empty record means something)", async () => {
@@ -283,26 +290,26 @@ describe("hostVerifier (via resolveConfig)", () => {
     expect(fsWrites).toHaveLength(0);
   });
 
-  it("rejects unknown hosts when SSH_MCP_STRICT_HOST_KEY=1", () => {
+  it("rejects unknown hosts when SSH_MCP_STRICT_HOST_KEY=1", async () => {
     vi.stubEnv("SSH_MCP_STRICT_HOST_KEY", "1");
     const resolved = resolveConfig({ host: UNKNOWN });
-    const verify = resolved.connectConfig.hostVerifier as (key: Buffer) => boolean;
-    expect(verify(Buffer.from("fake-key-bytes"))).toBe(false);
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
+    expect(await verify(Buffer.from("fake-key-bytes"))).toBe(false);
   });
 
-  it("rejects unknown hosts when SSH_MCP_STRICT_HOSTKEYS=1 (the non-credential-shaped name)", () => {
+  it("rejects unknown hosts when SSH_MCP_STRICT_HOSTKEYS=1 (the non-credential-shaped name)", async () => {
     vi.stubEnv("SSH_MCP_STRICT_HOSTKEYS", "1");
     const resolved = resolveConfig({ host: UNKNOWN });
-    const verify = resolved.connectConfig.hostVerifier as (key: Buffer) => boolean;
-    expect(verify(Buffer.from("fake-key-bytes"))).toBe(false);
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
+    expect(await verify(Buffer.from("fake-key-bytes"))).toBe(false);
   });
 
-  it("strict mode is captured at resolveConfig time, not verify time", () => {
+  it("strict mode is captured at resolveConfig time, not verify time", async () => {
     // Verifier built with strict=false should keep accepting even if env flips later.
     const resolved = resolveConfig({ host: UNKNOWN });
     vi.stubEnv("SSH_MCP_STRICT_HOST_KEY", "1");
-    const verify = resolved.connectConfig.hostVerifier as (key: Buffer) => boolean;
-    expect(verify(Buffer.from("x"))).toBe(true);
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
+    expect(await verify(Buffer.from("x"))).toBe(true);
   });
 });
 

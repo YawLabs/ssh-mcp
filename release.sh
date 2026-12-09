@@ -16,9 +16,14 @@
 #     -> Automation). Do NOT use `npm login --auth-type=web` -- it OVERWRITES
 #     that automation token with a 2FA-bound web session, and the next publish
 #     then EOTPs on a WebAuthn challenge.
+#   - MCP_REGISTRY_TOKEN: a classic GitHub PAT (ghp_) with read:org, owned by a
+#     YawLabs org Owner, for the MCP Registry (step 7). Neither gh's gho_ token
+#     nor a fine-grained github_pat_ is accepted -- see registry_token_accepted
 #   - on main, not behind origin/main, and a clean working tree (a resume may
 #     leave only the bump files dirty), so what is published is what the tag
-#     points at
+#     points at. A resume after the push (v<version> on origin as the same tag
+#     object, naming HEAD) only needs origin/main to contain HEAD, and step 4
+#     then pushes nothing -- see assert_main_current
 #
 # There is no CI publisher: this repo has no .github/workflows and GitHub
 # Actions is disabled on it. The fleet copy's CI mode and workstation-to-CI
@@ -182,6 +187,221 @@ release_notes() {
   fi
 }
 
+# ---- MCP Registry credential ----------------------------------------------
+# registry_token_accepted <token>: true for the only GitHub token kind this
+# script lets publish io.github.YawLabs/*: a classic personal access token
+# (ghp_). Since 2026-12-06 the registry refuses other kinds at login with a 401
+# "This type of token is not accepted" (GHSA-gffq-g4jm-4rph, upstream 37538c7
+# "Tighten GitHub token validation") -- including the gho_ OAuth token that
+# `gh auth token` returns after a browser `gh auth login`, which step 7 used to
+# fall back to, so a release half-shipped: npm and the GitHub release went out,
+# then the registry login died. A fine-grained github_pat_ token logs in, but
+# cannot be relied on to read org roles, so the publish of an org namespace can
+# get a 403. Ported from tailscale-mcp's release.sh, ghp_-only on purpose.
+registry_token_accepted() {
+  # The whole value, not just the prefix: a bare "ghp_", or a token carrying a
+  # trailing CR from a CRLF line in ~/.bash_profile, would pass a ghp_* glob here
+  # and fail only at the step-7 login, after npm and the GitHub release shipped.
+  # A classic PAT is ghp_ plus base62 -- never an underscore after the prefix
+  # (as caddy-mcp and tailscale-mcp check it).
+  [[ $1 =~ ^ghp_[A-Za-z0-9]+$ ]]
+}
+
+# registry_token_problem <token>: one line saying what is wrong with a token
+# registry_token_accepted refuses, and why. Names only the token's PREFIX --
+# never prints the token itself.
+registry_token_problem() {
+  case "$1" in
+    "") echo "MCP_REGISTRY_TOKEN is unset or empty." ;;
+    gho_*) echo "MCP_REGISTRY_TOKEN is a gho_ OAuth token (what 'gh auth token' returns after a browser login). The MCP Registry has refused OAuth tokens at login since 2026-12-06 (401 \"This type of token is not accepted\")." ;;
+    github_pat_*) echo "MCP_REGISTRY_TOKEN is a fine-grained github_pat_ token. It can log in, but cannot reliably read YawLabs org roles, so publishing io.github.YawLabs/* can be refused with a 403." ;;
+    ghs_* | ghu_* | ghr_*) echo "MCP_REGISTRY_TOKEN is a ${1%%_*}_ GitHub App token, which the MCP Registry refuses at login." ;;
+    ghp_*) echo "MCP_REGISTRY_TOKEN starts with ghp_ but is not a complete classic token (ghp_ followed only by letters and digits): it is empty after the prefix or carries whitespace, an underscore or other characters (often a trailing CR from a CRLF line in ~/.bash_profile)." ;;
+    *) echo "MCP_REGISTRY_TOKEN is not a GitHub classic personal access token (no ghp_ prefix)." ;;
+  esac
+}
+
+# resolve_registry_auth: vet the step-7 credential and set
+# MCP_REGISTRY_LOGIN_TOKEN from it, or fail. The ONE resolution of that token:
+# the pre-flight calls it so a refused credential stops the run before anything
+# is touched, and step 7 calls it again (re-reading MCP_REGISTRY_TOKEN at the
+# step boundary) rather than resolving the token a second, different way. There
+# is deliberately no `gh auth token` fallback any more: gh's token is a gho_
+# OAuth token after a browser login, which the registry refuses.
+# MCP_REGISTRY_TOKEN itself is never rewritten.
+resolve_registry_auth() {
+  MCP_REGISTRY_LOGIN_TOKEN="${MCP_REGISTRY_TOKEN:-}"
+  if ! registry_token_accepted "$MCP_REGISTRY_LOGIN_TOKEN"; then
+    fail "$(registry_token_problem "$MCP_REGISTRY_LOGIN_TOKEN") Publishing io.github.YawLabs/* to the MCP Registry needs a classic personal access token (ghp_) with the read:org scope, owned by a YawLabs org Owner. Fix: create one at https://github.com/settings/tokens/new?scopes=read:org (Tokens (classic)), then add 'export MCP_REGISTRY_TOKEN=<that token>' to ~/.bash_profile, open a new shell, and re-run. 'gh auth token' is no longer used as a fallback."
+  fi
+}
+
+# mcp_publisher_reads_token_env <mcp-publisher --version output>: true when
+# that mcp-publisher reads the GitHub token from MCP_GITHUB_TOKEN (v1.3.6 and
+# later: NewGitHubATProvider in cmd/publisher/auth/github-at.go falls back to
+# it when -token is empty; not listed by `login github --help`). An older or
+# unreadable version gets the token on argv instead -- without either, `login
+# github` starts the interactive device flow.
+mcp_publisher_reads_token_env() {
+  local v
+  v=$(printf '%s\n' "$1" | sed -n 's/.*mcp-publisher \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1)
+  [ -n "$v" ] || return 1
+  version_gt "$v" 1.3.5 2>/dev/null
+}
+
+# mcp-publisher is PINNED, never "latest": on 2026-12-06 a registry-side
+# change reached every repo's release at once through the unpinned
+# releases/latest download, with nothing in this repo changing. A pinned
+# version is what the registry-error matching in step 7 was checked against,
+# and the pinned SHA-256s make the download verifiable: they are embedded
+# here, not fetched beside the tarball, so a tampered or swapped release asset
+# fails the check instead of being trusted because it came from the same place
+# as its checksum. (The release has no GitHub artifact attestations; upstream
+# signs the checksums file with cosign, registry_<v>_checksums.txt.sigstore.json.)
+# Mirrors tailscale-mcp's release.sh, pinned at 1.8.23 there on 2026-12-08
+# (1.8.9's interactive device-flow login hung; 1.8.23's completed). 1.8.23
+# reads MCP_GITHUB_TOKEN (cmd/publisher/auth/github-at.go), so
+# mcp_publisher_reads_token_env holds for the pinned binary.
+#
+# To bump: set MCP_PUBLISHER_VERSION, then replace EVERY hash in
+# mcp_publisher_pinned_sha256 with the mcp-publisher_<os>_<arch>.tar.gz lines
+# of that release's registry_<v>_checksums.txt, e.g.
+#   gh release download v<v> --repo modelcontextprotocol/registry \
+#     -p 'registry_<v>_checksums.txt' -O - | grep mcp-publisher_
+# and update the table in src/tests/release-publisher-pin.test.ts to match.
+# A version bumped without its hashes fails closed on every OS/arch.
+MCP_PUBLISHER_VERSION=1.8.23
+
+# mcp_publisher_arch <os> <uname -m> <PROCESSOR_ARCHITEW6432> <PROCESSOR_ARCHITECTURE> <PROCESSOR_IDENTIFIER>:
+# the release asset arch, amd64 or arm64. On Windows it comes from the
+# PROCESSOR_* variables, not uname: Git Bash is an x64 build, so on an ARM64
+# machine it runs under emulation and uname -m says x86_64.
+mcp_publisher_arch() {
+  if [ "$1" = "windows" ]; then
+    case "${3:-}|${4:-}|${5:-}" in
+      ARM64\|* | *\|ARM64\|* | *\|ARMv8* | *\|ARM64*) echo arm64; return ;;
+    esac
+  fi
+  echo "$2" | sed 's/x86_64/amd64/;s/aarch64/arm64/'
+}
+
+# mcp_publisher_pinned_sha256 <os>_<arch>: the pinned tarball SHA-256 for
+# MCP_PUBLISHER_VERSION, or status 1 for an OS/arch with none -- the caller
+# refuses that rather than installing something unverified.
+mcp_publisher_pinned_sha256() {
+  case "$1" in
+    darwin_amd64)  echo 6f322f40c026617fa52d12fc759a180cb39a1b5faa4f6952d214985cb5dbb734 ;;
+    darwin_arm64)  echo 8de65360d7f6334132f71418459eed525932f57f664bfaf1b9923b9df35c3a00 ;;
+    linux_amd64)   echo d338561760933e87af6dfce4673b0b9e76d2bb7b954f8d090a9285a77a2d449c ;;
+    linux_arm64)   echo e51a5525015dafba9ec38a5a2efc624b9a224c0a5f6263332656b6e7ed53edf8 ;;
+    windows_amd64) echo 69addf31645af2fb8f2ca488efb5176237441f4b18e36f4fd55f9520a8980bcc ;;
+    windows_arm64) echo fb9ca557dcdcf13936b50f1ad06049c728d26c0682d99ce1ffc186bdcb2bbdd6 ;;
+    *) return 1 ;;
+  esac
+}
+
+# mcp_publisher_sha256 <file>: its SHA-256 in hex. sha256sum (GNU, Git Bash)
+# or shasum -a 256 (macOS); status 1 with neither, or on an unreadable file.
+mcp_publisher_sha256() {
+  local out
+  if command -v sha256sum >/dev/null 2>&1; then
+    out=$(sha256sum "$1") || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    out=$(shasum -a 256 "$1") || return 1
+  else
+    return 1
+  fi
+  printf '%s\n' "${out%% *}"
+}
+
+# mcp_publisher_version_ok <--version output>: true when it names exactly
+# MCP_PUBLISHER_VERSION (1.8.23 prints "<date> mcp-publisher 1.8.23 (commit: ...)").
+mcp_publisher_version_ok() {
+  case "$1" in
+    *"mcp-publisher ${MCP_PUBLISHER_VERSION} "* | *"mcp-publisher ${MCP_PUBLISHER_VERSION}") return 0 ;;
+  esac
+  return 1
+}
+
+# mcp_publisher_fetch <url> <out>: one bounded download. --fail so an HTTP
+# error fails here instead of saving the error page as a "tarball";
+# --connect-timeout and --max-time so a stalled GitHub cannot hang the release
+# (the tarballs are ~5 MB). MCP_PUBLISHER_DOWNLOAD_TIMEOUT_S overrides the
+# per-attempt limit; with --retry 2 the worst case is about three times that.
+mcp_publisher_fetch() {
+  curl -fsSL --retry 2 --connect-timeout 20 --max-time "${MCP_PUBLISHER_DOWNLOAD_TIMEOUT_S:-120}" -o "$2" "$1"
+}
+
+# mcp_publisher_install <os> <arch> <dest>: make <dest> the verified pinned
+# mcp-publisher, or fail. <dest> names the version and os/arch, so a bumped
+# pin or a corrected arch downloads the right build instead of reusing an old
+# one. Beside it, <dest>.sha256 records the tarball hash it was verified
+# against and the binary's own hash. A cached binary is reused only when that
+# sidecar names the pinned tarball hash, the binary still hashes the same, AND
+# its --version reports MCP_PUBLISHER_VERSION; anything else (no sidecar,
+# another version, a hand-replaced file) is replaced by a fresh, verified
+# download.
+mcp_publisher_install() {
+  local os="$1" arch="$2" mp="$3" want got sidecar tmp
+  want=$(mcp_publisher_pinned_sha256 "${os}_${arch}") \
+    || fail "No pinned mcp-publisher ${MCP_PUBLISHER_VERSION} checksum for ${os}/${arch} -- refusing to install an unverified binary. Set MCP_PUBLISHER to a binary you trust, or pin this platform's hash from the release's checksums file."
+  command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 \
+    || fail "Neither sha256sum nor shasum is on PATH -- cannot verify the mcp-publisher download. Install coreutils (sha256sum) or perl's shasum."
+  sidecar="${mp}.sha256"
+  if [ -x "$mp" ]; then
+    if [ -f "$sidecar" ] \
+      && [ "$(sed -n 's/^tarball=//p' "$sidecar")" = "$want" ] \
+      && [ "$(sed -n 's/^binary=//p' "$sidecar")" = "$(mcp_publisher_sha256 "$mp" || true)" ] \
+      && mcp_publisher_version_ok "$("$mp" --version 2>&1 || true)"; then
+      info "mcp-publisher ${MCP_PUBLISHER_VERSION} (${os}/${arch}) cached at $mp, hash-verified"
+      return 0
+    fi
+    warn "cached $mp is not a verified mcp-publisher ${MCP_PUBLISHER_VERSION} -- replacing it with a fresh, verified download"
+    rm -f "$mp" "$sidecar"
+  fi
+  info "mcp-publisher ${MCP_PUBLISHER_VERSION} (${os}/${arch}) not cached at $mp -- downloading"
+  mkdir -p "$(dirname "$mp")"
+  tmp=$(mktemp -d)
+  mcp_publisher_fetch \
+    "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/mcp-publisher_${os}_${arch}.tar.gz" \
+    "$tmp/mp.tar.gz" \
+    || { rm -rf "$tmp"; fail "Failed to download mcp-publisher ${MCP_PUBLISHER_VERSION} (${os}/${arch})"; }
+  got=$(mcp_publisher_sha256 "$tmp/mp.tar.gz" || true)
+  if [ "$got" != "$want" ]; then
+    rm -rf "$tmp"
+    fail "mcp-publisher ${MCP_PUBLISHER_VERSION} tarball SHA-256 is ${got:-unreadable}, expected ${want} -- refusing to install it"
+  fi
+  tar xzf "$tmp/mp.tar.gz" -C "$tmp" || { rm -rf "$tmp"; fail "Failed to extract mcp-publisher tarball"; }
+  if [ -f "$tmp/mcp-publisher.exe" ]; then
+    mv "$tmp/mcp-publisher.exe" "$mp"
+  elif [ -f "$tmp/mcp-publisher" ]; then
+    mv "$tmp/mcp-publisher" "$mp"
+  else
+    rm -rf "$tmp"
+    fail "The verified mcp-publisher tarball holds no mcp-publisher binary"
+  fi
+  rm -rf "$tmp"
+  chmod +x "$mp" 2>/dev/null || true
+  # Written only after the tarball hash matched, and last, so a run that dies
+  # mid-install leaves no sidecar and the next run re-downloads.
+  printf 'tarball=%s\nbinary=%s\n' "$want" "$(mcp_publisher_sha256 "$mp")" > "$sidecar"
+}
+
+# mcp_registry_login: one bounded `mcp-publisher login github` with the vetted
+# MCP_REGISTRY_LOGIN_TOKEN. The token goes in through the environment
+# (MCP_GITHUB_TOKEN, scoped to this one command) so it is not on the command
+# line, where any local user can read it from the process list. Only a
+# mcp-publisher too old to read that variable gets it on argv (-token): its only
+# other non-interactive input. Never echoes the token; the login's stdout goes
+# to /dev/null at the call sites.
+mcp_registry_login() {
+  if [ "${MCP_TOKEN_VIA_ENV:-}" = true ]; then
+    MCP_GITHUB_TOKEN="$MCP_REGISTRY_LOGIN_TOKEN" mcp_bounded "$MP" login github
+  else
+    mcp_bounded "$MP" login github -token "$MCP_REGISTRY_LOGIN_TOKEN"
+  fi
+}
+
 # True when npm itself serves @yawlabs/ssh-mcp@${VERSION}: a 200 from the
 # per-version document, the same path the MCP Registry's validator fetches. NOT
 # `npm view`: that reads the whole packument, which registry.npmjs.org serves
@@ -201,6 +421,410 @@ npm_version_live() {
   else
     [ "$(npm view "@yawlabs/ssh-mcp@${VERSION}" version --prefer-online 2>/dev/null || echo "")" = "$VERSION" ]
   fi
+}
+
+# version_gt <a> <b>: true when semver <a> is strictly greater than <b>. The
+# pre-flight uses it so a FRESH run cannot release a version at or below the
+# one in package.json (a typo like 0.2.1 for 0.21.1 used to bump backwards and
+# then fail only at npm's E403, after the tag was pushed). Plain numeric
+# x.y.z, plus a -prerelease suffix ranked the way semver does (1.0.0-rc.1 <
+# 1.0.0), since package.json may carry one even though this script only
+# releases plain x.y.z. A +build suffix parses and is ignored, as semver's
+# precedence rules say. Exit 0 greater, 1 not greater, 2 unparseable (with the
+# offending version on stderr) -- the caller reports 2 as its own failure, so
+# a version it cannot read is never described as "not greater", nor a pass.
+version_gt() {
+  node -e '
+    const parse = (v) => {
+      const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(v);
+      return m ? { core: [+m[1], +m[2], +m[3]], pre: m[4] ? m[4].split(".") : [] } : null;
+    };
+    const a = parse(process.argv[1]), b = parse(process.argv[2]);
+    if (!a || !b) {
+      console.error("unparseable version: " + (a ? process.argv[2] : process.argv[1]));
+      process.exit(2);
+    }
+    const cmp = (x, y) => {
+      for (let i = 0; i < 3; i++) if (x.core[i] !== y.core[i]) return x.core[i] - y.core[i];
+      if (!x.pre.length || !y.pre.length) return y.pre.length - x.pre.length;
+      for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+        const p = x.pre[i], q = y.pre[i];
+        if (p === undefined) return -1;
+        if (q === undefined) return 1;
+        if (p === q) continue;
+        const pn = /^\d+$/.test(p), qn = /^\d+$/.test(q);
+        if (pn && qn) return +p - +q;
+        if (pn !== qn) return pn ? -1 : 1;
+        return p < q ? -1 : 1;
+      }
+      return 0;
+    };
+    process.exit(cmp(a, b) > 0 ? 0 : 1);
+  ' "$1" "$2"
+}
+
+# origin_tag_refs: origin's refs/tags/v${VERSION} line and its ^{} peel line,
+# from one ls-remote, shared by every check that asks origin about the tag.
+# ls-remote exits 0 with no output for an absent tag, so a non-zero exit is a
+# network or auth failure, never "absent". It does not call fail itself: it
+# runs inside $(), where fail would end only the subshell, so each caller
+# decides how to fail closed. The refs are exact paths, and ref_sha compares
+# whole names, so v0.20.10 is never read as v0.20.1.
+origin_tag_refs() {
+  git ls-remote --tags origin "refs/tags/v${VERSION}" "refs/tags/v${VERSION}^{}"
+}
+
+# ref_sha <ls-remote output> <ref>: the SHA printed for exactly <ref>, or empty.
+ref_sha() { echo "$1" | awk -v r="$2" '$2 == r {print $1}'; }
+
+# assert_tag_at_head: once v${VERSION} exists locally, it must name HEAD. A tag
+# left behind by an earlier, abandoned attempt (or made by hand) used to be
+# skipped as "already exists", so the release pushed HEAD to main while npm,
+# the GitHub release and the registry described whatever the old tag held.
+# Recoveries differ by case. HEAD descending from the tag is a resume whose
+# main gained commits after tagging. If the tag never reached origin, nothing
+# public names it, so the cheap fix is to drop it and let step 3 re-tag HEAD.
+# If origin has it, the version is pinned there, so main must go back to the
+# tag -- a bare checkout would not do, since the pre-flight requires main.
+# When origin cannot be asked, both are offered with the probe that picks one:
+# this is a failure path already, so guessing either way would be the risk.
+# Anything else is a tag from an abandoned attempt.
+assert_tag_at_head() {
+  local tag_commit head refs
+  tag_commit=$(git rev-parse -q --verify "refs/tags/v${VERSION}^{commit}" 2>/dev/null) || return 0
+  head=$(git rev-parse HEAD)
+  [ "$tag_commit" = "$head" ] && return 0
+  if git merge-base --is-ancestor "$tag_commit" "$head"; then
+    local moved="Tag v${VERSION} points at ${tag_commit}, but HEAD (${head}) has moved past it."
+    local retag="delete the tag and re-run, so v${VERSION} is re-tagged at HEAD --
+    git tag -d v${VERSION} && ./release.sh ${VERSION}"
+    local back="main must be back at the tag. Park the commits after it,
+  re-run, then restore them --
+    git branch after-v${VERSION} && git reset --keep v${VERSION}
+  If origin/main already has them, that is fine: the pre-flight then only
+  needs origin/main to contain the tag's commit, and step 4 pushes nothing.
+  Or leave v${VERSION} as it is and release the next version instead."
+    if ! refs=$(origin_tag_refs 2>/dev/null); then
+      fail "${moved}
+  git ls-remote could not reach origin to tell whether v${VERSION} was pushed.
+  If git ls-remote --tags origin v${VERSION} prints nothing, it was not:
+  ${retag}
+  If it prints the tag, ${back}"
+    fi
+    local origin_sha origin_commit local_sha
+    origin_sha=$(ref_sha "$refs" "refs/tags/v${VERSION}")
+    if [ -z "$origin_sha" ]; then
+      fail "${moved}
+  v${VERSION} was never pushed to origin, so ${retag}"
+    fi
+    # Resetting main to the LOCAL tag is only a resume if it is the tag origin
+    # has. When they differ, the reset would rebuild a release whose tag step 4
+    # then refuses as drift, after lint, build and tests had run again. The tag
+    # object is compared as well as the commit it peels to (a lightweight tag
+    # has no ^{} line, so its own SHA is the commit): a re-annotated tag at the
+    # same commit fails step 4 just the same.
+    origin_commit=$(ref_sha "$refs" "refs/tags/v${VERSION}^{}")
+    [ -n "$origin_commit" ] || origin_commit="$origin_sha"
+    local_sha=$(git rev-parse "refs/tags/v${VERSION}")
+    if [ "$origin_commit" != "$tag_commit" ] || [ "$origin_sha" != "$local_sha" ]; then
+      fail "${moved}
+  The local v${VERSION} (tag ${local_sha}, commit ${tag_commit}) differs from origin's
+  (tag ${origin_sha}, commit ${origin_commit}), and origin's is the published one.
+  Replace the local tag with origin's and re-run; the check then advises on
+  origin's tag --
+    git tag -d v${VERSION} && git fetch origin tag v${VERSION}"
+    fi
+    fail "${moved}
+  v${VERSION} is already on origin, so to resume it ${back}"
+  fi
+  # Not in the history of HEAD: a tag from an abandoned attempt. origin picks the
+  # recovery, as above, so only the advice that fits is printed.
+  local off="Tag v${VERSION} points at ${tag_commit}, but HEAD is ${head}."
+  if ! refs=$(origin_tag_refs 2>/dev/null); then
+    fail "${off}
+  git ls-remote could not reach origin to tell whether v${VERSION} was pushed.
+  If git ls-remote --tags origin v${VERSION} prints nothing, it was not, so
+  delete it and re-run: git tag -d v${VERSION}
+  If it prints the tag, that version is taken -- release the next one instead."
+  fi
+  if [ -z "$(ref_sha "$refs" "refs/tags/v${VERSION}")" ]; then
+    fail "${off}
+  v${VERSION} was never pushed to origin, so delete it and re-run: git tag -d v${VERSION}"
+  fi
+  fail "${off}
+  v${VERSION} is already on origin, so that version is taken -- release the next one instead."
+}
+
+# local_tag_exists: the exact ref, never a pattern -- `git tag -l | grep -q
+# v0.20.1` also matched v0.20.10, so step 3 skipped creating the real tag.
+local_tag_exists() { git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; }
+
+# assert_fresh_tag_absent: on a FRESH run (VERSION above package.json) a local
+# v${VERSION} is stale by definition -- the bump commit it should name does not
+# exist yet, since every interrupted run past the bump resumes instead. Checked
+# in the pre-flight so it fails before the bump, not at step 3 after it.
+# Origin is asked too: a v${VERSION} there (pushed from another clone, or the
+# local copy deleted) means the version is taken, and the local check alone let
+# a fresh run bump, commit and tag before step 4 found the drift. Fails CLOSED
+# on an ls-remote error, for the same reason assert_origin_tag_matches does.
+# Origin is asked BEFORE the local refusal so that refusal can name the one
+# recovery that fits (delete an unpushed tag, or move to the next version)
+# instead of handing the user an ls-remote to run and interpret by hand.
+assert_fresh_tag_absent() {
+  local refs on_origin=""
+  if ! refs=$(origin_tag_refs); then
+    # Still fail closed, but say a local tag is there too: otherwise fixing the
+    # connection only leads to a second refusal, this time over the tag.
+    local also=""
+    local_tag_exists && also="
+  Tag v${VERSION} also exists locally; once origin answers, the re-run says whether to delete it or release the next version."
+    fail "git ls-remote origin failed -- cannot check whether v${VERSION} is already taken on origin; fix the connection or auth and re-run${also}"
+  fi
+  if [ -n "$(ref_sha "$refs" "refs/tags/v${VERSION}")" ]; then on_origin=1; fi
+  if local_tag_exists; then
+    if [ -n "$on_origin" ]; then
+      fail "Tag v${VERSION} already exists locally and on origin, but package.json is still at ${CURRENT_VERSION}, so no run of this script made it -- that version is taken; release the next one instead"
+    fi
+    fail "Tag v${VERSION} already exists, but package.json is still at ${CURRENT_VERSION}, so no run of this script made it.
+  It was never pushed to origin, so delete it and re-run: git tag -d v${VERSION}"
+  fi
+  if [ -n "$on_origin" ]; then
+    fail "Tag v${VERSION} already exists on origin, but package.json is still at ${CURRENT_VERSION} -- that version is taken; release the next one instead"
+  fi
+}
+
+# assert_origin_tag_matches: the step-4 tag-drift check (see there). Fails
+# CLOSED: ls-remote exits 0 with no output for an absent tag, so a non-zero
+# exit is a network or auth failure, and reading that as "no tag on origin"
+# would skip the very check that keeps the GitHub release off a stale commit.
+# The ^{} line is the commit an annotated tag peels to; a lightweight tag has
+# none, and its own SHA is the commit.
+assert_origin_tag_matches() {
+  local refs origin_sha origin_commit local_sha head
+  refs=$(origin_tag_refs) \
+    || fail "git ls-remote origin failed -- cannot check whether v${VERSION} already exists on origin; fix the connection or auth and re-run"
+  origin_sha=$(ref_sha "$refs" "refs/tags/v${VERSION}")
+  [ -n "$origin_sha" ] || return 0
+  local_sha=$(git rev-parse "v${VERSION}")
+  if [ "$origin_sha" != "$local_sha" ]; then
+    fail "Tag v${VERSION} exists on origin at $origin_sha but local tag points to $local_sha -- resolve the drift before re-running"
+  fi
+  # Equal tag objects already imply this via the step-3 check; it is spelled
+  # out so origin's copy is held to HEAD directly, not by inference.
+  origin_commit=$(ref_sha "$refs" "refs/tags/v${VERSION}^{}")
+  [ -n "$origin_commit" ] || origin_commit="$origin_sha"
+  head=$(git rev-parse HEAD)
+  if [ "$origin_commit" != "$head" ]; then
+    fail "Tag v${VERSION} on origin points at $origin_commit, not HEAD ($head) -- that version is already taken on origin; release the next one instead"
+  fi
+}
+
+# release_tag_pushed_at_head: has this release's push already happened? Exit 0
+# when v${VERSION} exists locally, names HEAD, and origin has the SAME tag
+# object (so the same commit); 1 when any of that is not so; 2 when origin
+# cannot be asked. Never calls fail (callers run it as `... || rc=$?`, where
+# set -e does not apply, and each decides how to fail closed on 2). Reads git
+# and origin on every call -- never a cached answer. Ported from caddy-mcp
+# (37b29d4), built on origin_tag_refs / ref_sha so the exact-ref and ls-remote
+# error handling is the one every other tag check uses.
+release_tag_pushed_at_head() {
+  local local_sha refs origin_sha
+  local_sha=$(git rev-parse -q --verify "refs/tags/v${VERSION}" 2>/dev/null) || return 1
+  [ "$(git rev-parse "refs/tags/v${VERSION}^{commit}")" = "$(git rev-parse HEAD)" ] || return 1
+  refs=$(origin_tag_refs 2>/dev/null) || return 2
+  origin_sha=$(ref_sha "$refs" "refs/tags/v${VERSION}")
+  [ -n "$origin_sha" ] && [ "$origin_sha" = "$local_sha" ]
+}
+
+# assert_main_current <what>: fetch origin/main fresh and hold HEAD to it --
+# the pre-flight's check, and step 4's re-read of it. HEAD must contain
+# origin/main, or step 4's push is refused as a non-fast-forward only after the
+# bump commit and tag exist. The exception is a resume whose push already
+# happened (release_tag_pushed_at_head): origin/main moving on past the release
+# commit is harmless then, and requiring HEAD to contain it would make the
+# resume impossible, since pulling moves HEAD off the tag. That case requires
+# the reverse, origin/main containing HEAD (the release commit really landed on
+# main) -- or, when only the tag went up, origin/main still behind HEAD, which
+# step 4 fast-forwards as before. An ls-remote failure fails CLOSED: it is not
+# read as "not pushed". Sets RELEASE_ALREADY_PUSHED to 1 when nothing is left
+# to push, empty otherwise (a global, not stdout: fail inside $() would end only
+# the subshell, and its message would be captured instead of printed). Every
+# refusal goes through fail.
+assert_main_current() {
+  local what=$1 pushed=0 head_short main_short
+  RELEASE_ALREADY_PUSHED=""
+  git fetch --quiet origin main || fail "git fetch origin main failed -- cannot check that main is up to date${what}"
+  release_tag_pushed_at_head || pushed=$?
+  case $pushed in
+    0)
+      if git merge-base --is-ancestor HEAD origin/main; then
+        RELEASE_ALREADY_PUSHED=1
+        return 0
+      fi
+      if ! git merge-base --is-ancestor origin/main HEAD; then
+        head_short=$(git rev-parse --short HEAD)
+        main_short=$(git rev-parse --short origin/main)
+        fail "v${VERSION} is on origin at HEAD (${head_short}), but origin/main (${main_short}) does not contain that commit, and HEAD does not contain origin/main either -- the release commit never landed on main. Resolve that (the tag on origin names ${head_short}) before re-running."
+      fi ;;
+    2)
+      fail "git ls-remote origin failed -- cannot tell whether v${VERSION} (at HEAD) was already pushed; fix the connection or auth and re-run" ;;
+    *)
+      if ! git merge-base --is-ancestor origin/main HEAD; then
+        fail "Local main is behind origin/main -- pull first"
+      fi ;;
+  esac
+}
+
+# assert_release_state <before what>: re-read the release state from disk at a
+# step boundary instead of trusting what an earlier step left in variables:
+# package.json and server.json (both of its version fields) must carry VERSION,
+# and the tag, once it exists, must name HEAD. Run before each step that makes
+# the release public (push, npm publish, MCP Registry publish).
+assert_release_state() {
+  local what=$1 v
+  v=$(node -p "require('./package.json').version")
+  [ "$v" = "$VERSION" ] || fail "Before $what: package.json is at $v, not $VERSION"
+  if [ -f server.json ]; then
+    v=$(node -p "require('./server.json').version")
+    [ "$v" = "$VERSION" ] || fail "Before $what: server.json .version is $v, not $VERSION"
+    v=$(node -p "require('./server.json').packages[0].version")
+    [ "$v" = "$VERSION" ] || fail "Before $what: server.json .packages[0].version is $v, not $VERSION"
+  fi
+  assert_tag_at_head
+}
+
+# preflight_repo: the pre-flight's repo checks, run before anything is touched.
+# A function (not inline) so the tests can execute it against a temp repo and a
+# temp bare origin instead of pattern-matching the script text. Sets the global
+# CURRENT_VERSION that the confirmation prompt and step 2 read.
+preflight_repo() {
+  # DIRTY_TREE (and BUMP_FILES in commit_and_tag) stay upper-case although
+  # local: src/release-metadata.test.ts pins the resume-mode exclude list to
+  # the step-3 bump files by those names.
+  local branch version_cmp DIRTY_TREE
+  branch=$(git rev-parse --abbrev-ref HEAD)
+  if [ "$branch" != "main" ]; then
+    fail "Must be on main (currently on '$branch')"
+  fi
+
+  CURRENT_VERSION=$(node -p "require('./package.json').version")
+
+  if [ "$CURRENT_VERSION" = "$VERSION" ]; then
+    info "Resuming release v${VERSION}"
+    # A resume may already carry its tag; a stale one used to surface only at
+    # step 3, after lint, build, tests and the compliance gate had run and
+    # step 2 had rewritten server.json and CHANGELOG.md. No-op without a tag.
+    assert_tag_at_head
+  else
+    # package.json equal to VERSION is the resume path above; anything else
+    # must move forward, or the bump, commit and tag would all land before npm
+    # refused the version.
+    version_cmp=0
+    version_gt "$VERSION" "$CURRENT_VERSION" || version_cmp=$?
+    case $version_cmp in
+      0) info "Current version: $CURRENT_VERSION -> $VERSION"
+         assert_fresh_tag_absent ;;
+      2) fail "Unparseable version: cannot compare $VERSION with package.json's $CURRENT_VERSION (expected x.y.z, optionally with -prerelease and/or +build)" ;;
+      *) fail "Version $VERSION is not greater than the current $CURRENT_VERSION in package.json" ;;
+    esac
+  fi
+
+  # The header's tree prerequisites, enforced. Step 3 stages ONLY the bump
+  # files, so uncommitted source changes used to be built, tested and published
+  # to npm while the tag pointed at a commit without them. A resume run may
+  # leave ONLY the bump files dirty (the run it resumes can die between bumping
+  # and committing them); any other change is refused on a resume too, or a
+  # resume would publish it exactly the same way. Behind origin/main is refused
+  # either way -- the step-4 push would fail, but only after this run had
+  # bumped and tagged.
+  if [ "$CURRENT_VERSION" = "$VERSION" ]; then
+    DIRTY_TREE=$(git status --porcelain -- . ':(exclude)package.json' ':(exclude)package-lock.json' ':(exclude)CHANGELOG.md' ':(exclude)server.json')
+  else
+    DIRTY_TREE=$(git status --porcelain)
+  fi
+  if [ -n "$DIRTY_TREE" ]; then
+    echo "$DIRTY_TREE"
+    fail "Working tree is not clean -- commit or stash the changes above first, so the published package matches the tag"
+  fi
+  # Behind origin/main is refused, except on a resume whose push already
+  # happened (see assert_main_current), which needs only origin/main to
+  # contain HEAD.
+  assert_main_current ""
+  if [ -n "$RELEASE_ALREADY_PUSHED" ]; then
+    info "v${VERSION} and its commit are already on origin -- resuming after the push"
+  fi
+}
+
+# push_release: step 4. --follow-tags pushes only annotated tags reachable
+# from the pushed commits, not every local tag, so dangling experimental tags
+# lying around are not published.
+# Tag-drift safety first: refuse to push if origin already has a tag at this
+# name pointing to a different commit (rewound tag elsewhere, parallel release
+# race). Without that check `git push --follow-tags` SILENTLY skips updating the
+# tag on origin (the tag exists, no fast-forward happens). The main push
+# reports success, but origin's tag stays at the old SHA -- and the later
+# `gh release create` step then creates a GitHub release linked to that stale
+# commit while npm carries the new one.
+# Then origin/main is fetched and held to HEAD again -- re-read here, not
+# carried over from the pre-flight: a resume whose tag and commit are already
+# on origin pushes nothing, since with origin/main moved on past the release
+# commit `git push origin main` would be refused as a non-fast-forward.
+# A function so the tests can execute it against a temp repo and bare origin.
+push_release() {
+  assert_origin_tag_matches
+  assert_release_state "the push"
+  assert_main_current " before the push"
+  if [ -n "$RELEASE_ALREADY_PUSHED" ]; then
+    info "v${VERSION} and its commit are already on origin -- nothing to push"
+    return 0
+  fi
+  git push origin main --follow-tags
+  info "Pushed commit and tag"
+}
+
+# commit_and_tag: step 3. The tag check runs BEFORE the bump commit. It used to
+# run after: a resume with dirty bump files and a stale v${VERSION} committed
+# the bump first and only then refused the tag, leaving a commit behind that
+# the recovery advice did not account for. With the tag already at HEAD, dirty
+# bump files are refused rather than committed: the commit would move HEAD past
+# the tag, which the next assert_release_state rejects -- again after a commit.
+# A function so the tests can execute it against a temp repo.
+commit_and_tag() {
+  # Only files that exist: `git add` refuses a pathspec that matches nothing.
+  local BUMP_FILES="package.json"
+  [ -f package-lock.json ] && BUMP_FILES="$BUMP_FILES package-lock.json"
+  [ -f CHANGELOG.md ] && BUMP_FILES="$BUMP_FILES CHANGELOG.md"
+  [ -f server.json ] && BUMP_FILES="$BUMP_FILES server.json"
+  local bump_dirty
+  # $BUMP_FILES unquoted on purpose: it is a space-separated list of paths.
+  # shellcheck disable=SC2086
+  bump_dirty=$(git status --porcelain -- $BUMP_FILES 2>/dev/null)
+
+  if local_tag_exists; then
+    # Skipped only when it already names this commit; a stale tag fails here.
+    assert_tag_at_head
+    if [ -n "$bump_dirty" ]; then
+      echo "$bump_dirty"
+      fail "Tag v${VERSION} already names HEAD, but the bump files above have uncommitted changes -- committing them would move HEAD past the tag. Inspect git diff, then discard them (git checkout -- <file>) or, if they belong in the release, delete the unpushed tag (git tag -d v${VERSION}) and re-run."
+    fi
+    info "Already committed -- skipping"
+    info "Tag v${VERSION} already exists at HEAD -- skipping"
+    return 0
+  fi
+
+  if [ -n "$bump_dirty" ]; then
+    # shellcheck disable=SC2086
+    git add -- $BUMP_FILES
+    git commit -m "v${VERSION}"
+    info "Committed version bump"
+  else
+    info "Already committed -- skipping"
+  fi
+  # Annotated (-a) so `git push --follow-tags` below picks it up;
+  # lightweight tags are ignored by --follow-tags and would silently
+  # fail to publish (release commit lands but tag-push is a no-op).
+  git tag -a "v${VERSION}" -m "v${VERSION}"
+  info "Tag v${VERSION} created"
 }
 
 # SKIP_LINT=1 escape hatch -- wraps `npm` so lint-related runs are no-ops.
@@ -265,39 +889,16 @@ if [ -f server.json ]; then
 fi
 command -v gh >/dev/null || fail "gh CLI not installed"
 
-CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
-if [ "$CURRENT_BRANCH" != "main" ]; then
-  fail "Must be on main (currently on '$CURRENT_BRANCH')"
+# The step-7 MCP Registry credential, vetted HERE, before anything is touched:
+# a credential the registry refuses used to surface only at step 7, after npm
+# and the GitHub release had shipped. Step 7 vets it again through the same
+# function.
+if [ -f server.json ]; then
+  resolve_registry_auth
+  info "MCP Registry: MCP_REGISTRY_TOKEN is a classic PAT (ghp_)"
 fi
 
-CURRENT_VERSION=$(node -p "require('./package.json').version")
-
-if [ "$CURRENT_VERSION" = "$VERSION" ]; then
-  info "Resuming release v${VERSION}"
-else
-  info "Current version: $CURRENT_VERSION -> $VERSION"
-fi
-
-# The header's tree prerequisites, enforced. Step 3 stages ONLY the bump files,
-# so uncommitted source changes used to be built, tested and published to npm
-# while the tag pointed at a commit without them. A resume run may leave ONLY
-# the bump files dirty (the run it resumes can die between bumping and
-# committing them); any other change is refused on a resume too, or a resume
-# would publish it exactly the same way. Behind origin/main is refused either
-# way -- the step-4 push would fail, but only after this run had bumped and tagged.
-if [ "$CURRENT_VERSION" = "$VERSION" ]; then
-  DIRTY_TREE=$(git status --porcelain -- . ':(exclude)package.json' ':(exclude)package-lock.json' ':(exclude)CHANGELOG.md' ':(exclude)server.json')
-else
-  DIRTY_TREE=$(git status --porcelain)
-fi
-if [ -n "$DIRTY_TREE" ]; then
-  echo "$DIRTY_TREE"
-  fail "Working tree is not clean -- commit or stash the changes above first, so the published package matches the tag"
-fi
-git fetch --quiet origin main || fail "git fetch origin main failed -- cannot check that main is up to date"
-if ! git merge-base --is-ancestor origin/main HEAD; then
-  fail "Local main is behind origin/main -- pull first"
-fi
+preflight_repo
 
 if [ "$CURRENT_VERSION" != "$VERSION" ]; then
   echo ""
@@ -401,55 +1002,21 @@ assert_changelog_promoted
 # Step 3: Commit and tag
 step 3 "Commit and tag"
 
-BUMP_FILES="package.json package-lock.json"
-[ -f CHANGELOG.md ] && BUMP_FILES="$BUMP_FILES CHANGELOG.md"
-[ -f server.json ] && BUMP_FILES="$BUMP_FILES server.json"
-if [ -n "$(git status --porcelain $BUMP_FILES 2>/dev/null)" ]; then
-  git add $BUMP_FILES
-  git commit -m "v${VERSION}"
-  info "Committed version bump"
-else
-  info "Already committed -- skipping"
-fi
-
-if git tag -l "v${VERSION}" | grep -q "v${VERSION}"; then
-  info "Tag v${VERSION} already exists -- skipping"
-else
-  # Annotated (-a) so `git push --follow-tags` below picks it up;
-  # lightweight tags are ignored by --follow-tags and would silently
-  # fail to publish (release commit lands but tag-push is a no-op).
-  git tag -a "v${VERSION}" -m "v${VERSION}"
-  info "Tag v${VERSION} created"
-fi
+commit_and_tag
 
 # Step 4: Push
 step 4 "Push to origin"
 
-# --follow-tags pushes only annotated tags reachable from the pushed
-# commits, not every local tag. Avoids accidentally publishing dangling
-# experimental tags that happen to be lying around.
-# Tag-drift safety: refuse to push if origin already has a tag at this name
-# pointing to a different commit (rewound tag elsewhere, parallel release race).
-# Without this check, `git push --follow-tags` SILENTLY skips updating the
-# tag on origin (the tag exists, no fast-forward happens). The main push
-# reports success, but origin's tag stays at the old SHA -- and the later
-# `gh release create` step then creates a GitHub release linked to that
-# stale commit while npm carries the new one.
-ORIGIN_TAG_SHA=$(git ls-remote --tags origin "refs/tags/v${VERSION}" 2>/dev/null | awk '{print $1}')
-if [ -n "$ORIGIN_TAG_SHA" ]; then
-  LOCAL_TAG_SHA=$(git rev-parse "v${VERSION}")
-  if [ "$ORIGIN_TAG_SHA" != "$LOCAL_TAG_SHA" ]; then
-    fail "Tag v${VERSION} exists on origin at $ORIGIN_TAG_SHA but local tag points to $LOCAL_TAG_SHA -- resolve the drift before re-running"
-  fi
-fi
-
-git push origin main --follow-tags
-info "Pushed commit and tag"
+# Tag-drift check, release-state re-read, origin/main re-read, then the push --
+# or nothing, on a resume whose tag and commit are already on origin. See
+# push_release.
+push_release
 
 # Step 5: Publish to npm
 # The workstation is the only publisher: publish locally, with an EOTP retry
 # for fresh WebAuthn sessions.
 step 5 "Publish to npm"
+assert_release_state "npm publish"
 if npm_version_live; then NPM_VERSION="$VERSION"; else NPM_VERSION=""; fi
 if [ "$NPM_VERSION" = "$VERSION" ]; then
   info "Already published to npm -- skipping"
@@ -684,48 +1251,58 @@ mcp_login_fail() {
 MCP_TIMEOUT_READY=""
 
 step 7 "Publish to MCP Registry"
+assert_release_state "the MCP Registry publish"
 
 if [ ! -f server.json ]; then
   info "No server.json -- not an MCP server, skipping registry publish"
 else
-  # mcp-publisher binary cached at ~/.local/bin. Pinned to "latest" upstream;
-  # if the registry's CLI introduces a breaking change, the next release will
-  # surface it. The OS/arch detection handles Linux, macOS, and Git Bash on
-  # Windows (MINGW/MSYS uname -s starts with "mingw" / "msys").
-  MP="${MCP_PUBLISHER:-$HOME/.local/bin/mcp-publisher}"
-  if ! [ -x "$MP" ]; then
-    info "mcp-publisher not found at $MP -- downloading"
-    mkdir -p "$(dirname "$MP")"
-    OS_RAW=$(uname -s | tr '[:upper:]' '[:lower:]')
-    case "$OS_RAW" in mingw*|msys*|cygwin*) OS=windows ;; *) OS="$OS_RAW" ;; esac
-    ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-    TMP=$(mktemp -d)
-    curl -sL -o "$TMP/mp.tar.gz" \
-      "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_${OS}_${ARCH}.tar.gz" \
-      || fail "Failed to download mcp-publisher (${OS}/${ARCH})"
-    tar xzf "$TMP/mp.tar.gz" -C "$TMP" || fail "Failed to extract mcp-publisher tarball"
-    if [ -f "$TMP/mcp-publisher.exe" ]; then
-      mv "$TMP/mcp-publisher.exe" "$MP"
+  # mcp-publisher MCP_PUBLISHER_VERSION, hash-verified and cached at
+  # ~/.local/bin (see the pin's comment above mcp_publisher_arch). The OS/arch
+  # detection handles Linux, macOS, and Git Bash on Windows (MINGW/MSYS
+  # uname -s starts with "mingw" / "msys"). MCP_PUBLISHER overrides the path
+  # entirely: the operator's own binary, no download and no hash check, but
+  # the version check below still runs and warns.
+  OS_RAW=$(uname -s | tr '[:upper:]' '[:lower:]')
+  case "$OS_RAW" in mingw*|msys*|cygwin*) OS=windows ;; *) OS="$OS_RAW" ;; esac
+  ARCH=$(mcp_publisher_arch "$OS" "$(uname -m)" "${PROCESSOR_ARCHITEW6432:-}" "${PROCESSOR_ARCHITECTURE:-}" "${PROCESSOR_IDENTIFIER:-}")
+  if [ -n "${MCP_PUBLISHER:-}" ]; then
+    MP="$MCP_PUBLISHER"
+    [ -x "$MP" ] || fail "MCP_PUBLISHER=$MP is not an executable file"
+  else
+    MP="$HOME/.local/bin/mcp-publisher-v${MCP_PUBLISHER_VERSION}-${OS}_${ARCH}"
+    mcp_publisher_install "$OS" "$ARCH" "$MP"
+  fi
+  # Cached or fresh, the binary must run and report the pinned version: a
+  # client the registry-error matching below was not checked against fails
+  # here, not halfway through a publish.
+  MP_VERSION_OUT=$("$MP" --version 2>&1) || fail "mcp-publisher at $MP does not execute (--version failed) -- remove it and retry"
+  if ! mcp_publisher_version_ok "$MP_VERSION_OUT"; then
+    if [ -n "${MCP_PUBLISHER:-}" ]; then
+      warn "MCP_PUBLISHER=$MP reports '${MP_VERSION_OUT}', not the pinned ${MCP_PUBLISHER_VERSION} -- using it as asked"
     else
-      mv "$TMP/mcp-publisher" "$MP"
+      fail "mcp-publisher at $MP reports '${MP_VERSION_OUT}', not ${MCP_PUBLISHER_VERSION} -- remove it and retry"
     fi
-    rm -rf "$TMP"
-    chmod +x "$MP" 2>/dev/null || true
   fi
 
-  # Log in with a GitHub PAT via `login github -token <PAT>`. At login the registry
-  # reads the org roles this token can see, and grants io.github.YawLabs/* only
-  # to a YawLabs org Owner (read:org lets it read them; so do repo, user,
-  # write:org and admin:org). It enforces the grant only at publish: a token
-  # that cannot read the roles still logs in, and the publish gets a 403.
-  # Fall back to gh CLI's session token if MCP_REGISTRY_TOKEN is unset --
-  # gh auth login (admin:org or read:org scope) covers the namespace claim.
-  : "${MCP_REGISTRY_TOKEN:=$(gh auth token 2>/dev/null || true)}"
-  if [ -z "${MCP_REGISTRY_TOKEN:-}" ]; then
-    fail "MCP_REGISTRY_TOKEN unset -- set it to a GitHub PAT with read:org for YawLabs (or run '$MP login github' once interactively to cache the session)."
+  # Log in with a classic GitHub PAT. At login the registry reads the org roles
+  # this token can see, and grants io.github.YawLabs/* only to a YawLabs org
+  # Owner (read:org lets a classic PAT read them; so do repo, user, write:org
+  # and admin:org). It enforces the grant only at publish: a token that cannot
+  # read the roles still logs in, and the publish gets a 403.
+  #
+  # MCP_REGISTRY_TOKEN is vetted again here, at the step boundary, by the same
+  # resolve_registry_auth the pre-flight ran: a classic PAT (ghp_) or a stop.
+  resolve_registry_auth
+  MCP_TOKEN_VIA_ENV=false
+  # The pinned binary always passes this; only an MCP_PUBLISHER override can
+  # be older than 1.3.6.
+  if mcp_publisher_reads_token_env "$MP_VERSION_OUT"; then
+    MCP_TOKEN_VIA_ENV=true
+  else
+    warn "mcp-publisher at $MP is older than 1.3.6 (or its --version is unreadable), so it cannot read MCP_GITHUB_TOKEN -- the token goes on its command line, visible in the process list while the login runs. Unset MCP_PUBLISHER to use the pinned ${MCP_PUBLISHER_VERSION}."
   fi
-  mcp_bounded "$MP" login github -token "$MCP_REGISTRY_TOKEN" >/dev/null \
-    || mcp_login_fail "mcp-publisher login failed -- its output is above. A 401 there is the registry refusing the token exchange: most often MCP_REGISTRY_TOKEN, or the gh CLI token it fell back to, is invalid or expired, though the registry answers 401 when GitHub's own API fails too. A 429, a 5xx or a connection error is the registry or the network. npm + GitHub release succeeded: retry the step (re-run the script) once the cause is fixed."
+  mcp_registry_login >/dev/null \
+    || mcp_login_fail "mcp-publisher login failed -- its output is above. A 401 there is the registry refusing the token exchange: MCP_REGISTRY_TOKEN is invalid, expired or revoked, though the registry answers 401 when GitHub's own API fails too. A 429, a 5xx or a connection error is the registry or the network. npm + GitHub release succeeded: retry the step (re-run the script) once the cause is fixed."
   # Up to four attempts, 30 s, 60 s, then 90 s apart, and ONLY for the
   # shape waiting cures. The npm gate above reads npm from THIS machine's
   # CDN edge, so it can go green while the MCP Registry's own read still
@@ -837,7 +1414,7 @@ else
     # before its 504 arrives, so the waits plus four slow attempts can outlast
     # the token the login above issued -- and an expired token is a 401 that
     # fails the step.
-    mcp_bounded "$MP" login github -token "${MCP_REGISTRY_TOKEN:-}" >/dev/null \
+    mcp_registry_login >/dev/null \
       || warn "mcp-publisher login refresh failed -- the next attempt may be refused as unauthorized"
     MCP_ATTEMPT=$((MCP_ATTEMPT + 1))
   done
@@ -852,7 +1429,7 @@ else
     info "Published to MCP Registry"
   else
     if [ "$MCP_REFUSED_NAMESPACE" = true ]; then
-      warn "A 403 on publish is the registry refusing the io.github.YawLabs namespace. It grants that namespace only to a YawLabs org Owner whose token can read org roles: a classic PAT with the repo, user, read:org, write:org or admin:org scope, or a fine-grained PAT with read access to the organization's Members. The membership does not have to be public, whatever the registry's own message says."
+      warn "A 403 on publish is the registry refusing the io.github.YawLabs namespace. It grants that namespace only to a YawLabs org Owner whose token can read org roles: a classic PAT (ghp_) with the read:org scope (repo, user, write:org or admin:org also work). The membership does not have to be public, whatever the registry's own message says."
     fi
     fail "mcp-publisher publish failed -- npm + GitHub release succeeded, but the MCP Registry did not. Retry the step (re-run the script) once the cause is identified."
   fi
@@ -873,7 +1450,7 @@ done
 if [ "$LIVE_VERSION" = "$VERSION" ]; then
   info "npm: @yawlabs/ssh-mcp@${LIVE_VERSION}"
 else
-  warn "npm: ${LIVE_VERSION} (expected ${VERSION} -- may still be propagating)"
+  warn "npm: @yawlabs/ssh-mcp@${VERSION} not served yet after the wait above -- may still be propagating"
 fi
 
 GH_TAG=$(gh release view "v${VERSION}" --json tagName --jq '.tagName' 2>/dev/null || echo "")

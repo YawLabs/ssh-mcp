@@ -481,6 +481,17 @@ describe("ssh_stat kind label", () => {
     expect(text.split("\n")[0]).toBe(`/p: ${kind}`);
   });
 
+  it("reports missing or out-of-range times instead of failing the whole call", async () => {
+    // SFTP attrs carry times only under ACMODTIME, so ssh2 can return undefined, and
+    // `new Date(NaN).toISOString()` threw a RangeError that lost every other field.
+    statFileSpy.mockResolvedValue(stats({ isFile: true, mtime: undefined as unknown as number, atime: 8.64e15 + 1 }));
+    const result = await call("ssh_stat", { ...HOST, path: "/p" });
+    const text = textOf(result);
+    expect(text).toContain("/p: file");
+    expect(text).toContain("Modified: (not reported by the server)");
+    expect(text).toContain("Accessed: (out of range: 8640000000000001)");
+  });
+
   it("reports a symlink to a directory as BOTH, not as one or the other", async () => {
     // statFile now takes the type from lstat (the path) and the metadata from stat (the
     // target), so a symlink to a directory legitimately carries isSymbolicLink AND

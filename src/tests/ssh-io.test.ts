@@ -1,8 +1,10 @@
+import { generateKeyPairSync } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { asyncVerifier } from "./helpers/exec-file-from-sync.js";
 
 // ---------------------------------------------------------------------------
 // What this suite pins
@@ -13,8 +15,9 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 //      runs on that throw path. Pointing ssh_read_file at a production log is an
 //      ordinary mistake; a regression buffers the whole file into a string and an
 //      MCP frame, and leaks one SFTP session per attempt.
-//   2. connectWithProxy's jump-client teardown on ALL THREE exits -- forwardOut
-//      failing, the target erroring, the target closing. A bastion with forwarding
+//   2. connectWithProxy's jump-client teardown on ALL FOUR exits -- forwardOut
+//      failing, the target erroring, the target closing, and the target's connect()
+//      throwing synchronously (an unparsable privateKey). A bastion with forwarding
 //      restricted (PermitOpen) fails at forwardOut, and without endJump every
 //      attempt leaves a live bastion connection behind. The close path is what
 //      backs the documented "jump connections close with the target".
@@ -41,7 +44,9 @@ const stubs = vi.hoisted(() => ({
   /** Non-null => forwardOut hands this error back instead of a stream. */
   forwardOutError: null as Error | null,
   /** How the TARGET dial (the one carrying `sock`) behaves once connected. */
-  targetOutcome: { kind: "ready" } as { kind: "ready" } | { kind: "error"; err: Error },
+  targetOutcome: { kind: "ready" } as { kind: "ready" } | { kind: "error"; err: Error } | { kind: "throw"; err: Error },
+  /** Every forwarded channel forwardOut handed back, each counting its own close() calls. */
+  streams: [] as any[],
   /** When true, a SECOND end() on a client throws -- proving endJump's try/catch. */
   endThrowsOnSecondCall: false,
   /**
@@ -71,6 +76,9 @@ vi.mock("ssh2", async () => {
       this.connectConfig = cfg;
       this.role = cfg.sock ? "target" : "jump";
       stubs.clients.push(this);
+      // ssh2 validates the config inside connect() itself, so e.g. "Cannot parse
+      // privateKey" escapes as a synchronous throw, never as an "error" event.
+      if (this.role === "target" && stubs.targetOutcome.kind === "throw") throw stubs.targetOutcome.err;
       queueMicrotask(() => {
         if (this.role === "jump") return void this.emit("ready");
         const outcome = stubs.targetOutcome;
@@ -91,7 +99,13 @@ vi.mock("ssh2", async () => {
     forwardOut(_srcIp: string, _srcPort: number, _dstHost: string, _dstPort: number, cb: (e: any, s?: any) => void) {
       queueMicrotask(() => {
         if (stubs.forwardOutError) return cb(stubs.forwardOutError);
-        cb(null, new EE());
+        const stream: any = new EE();
+        stream.closes = 0;
+        stream.close = () => {
+          stream.closes++;
+        };
+        stubs.streams.push(stream);
+        cb(null, stream);
       });
     }
   }
@@ -110,8 +124,9 @@ vi.mock("node:os", async (importOriginal) => {
 // `ssh -G` is the only impure edge resolveConfig touches here (known_hosts is read
 // lazily on the dial path via ssh-keygen, which answers "miss" below).
 vi.mock("../diagnose.js", async (importOriginal) => {
+  const { withRunArgsAsync } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("../diagnose.js")>();
-  return {
+  return withRunArgsAsync({
     ...actual,
     runArgs: (cmd: string, args: string[]) => {
       stubs.runArgsCalls.push({ cmd, args });
@@ -126,7 +141,7 @@ vi.mock("../diagnose.js", async (importOriginal) => {
       }
       return { stdout: "", ok: false };
     },
-  };
+  });
 });
 
 const {
@@ -157,11 +172,15 @@ afterAll(() => rmSync(FIXTURE_ROOT, { recursive: true, force: true }));
 const FAKE_HOME = join(FIXTURE_ROOT, "home");
 stubs.home = FAKE_HOME;
 
-// Traditional PEM armor with no passphrase markers: looksLikePrivateKey says yes and
-// isEncryptedKey says no, so resolveConfig folds it in alongside the agent. That is
-// what gives the "the password suppressed it" assertions something to suppress.
+// A REAL unencrypted traditional-PEM RSA key: looksLikePrivateKey says yes and ssh2's
+// parser accepts it, so resolveConfig folds it in alongside the agent. That is what
+// gives the "the password suppressed it" assertions something to suppress. (A fake
+// body would now be skipped whenever an agent is configured: ssh2 cannot parse it.)
 const PLAIN_KEY = join(FIXTURE_ROOT, "id_plain");
-writeFileSync(PLAIN_KEY, "-----BEGIN RSA PRIVATE KEY-----\nZmFrZS1idXQtcGxhaW4=\n-----END RSA PRIVATE KEY-----\n");
+writeFileSync(
+  PLAIN_KEY,
+  generateKeyPairSync("rsa", { modulusLength: 1024 }).privateKey.export({ type: "pkcs1", format: "pem" }),
+);
 
 const WINDOWS_AGENT_PIPE = "\\\\.\\pipe\\openssh-ssh-agent";
 const FAKE_SOCK = "/tmp/ssh-mcp-io-agent.sock";
@@ -179,6 +198,7 @@ function setEnvironment(opts: { platform: NodeJS.Platform; authSock?: string }) 
 beforeEach(() => {
   stubs.sshConfigLines = null;
   stubs.clients.length = 0;
+  stubs.streams.length = 0;
   stubs.forwardOutError = null;
   stubs.targetOutcome = { kind: "ready" };
   stubs.endThrowsOnSecondCall = false;
@@ -588,6 +608,20 @@ describe("connectWithProxy jump-client teardown", () => {
     expect(jumpClient().ends).toBe(1);
   });
 
+  it("ends the jump client AND closes the channel when the target's connect() throws", async () => {
+    // An unparsable privateKey makes ssh2's connect() throw synchronously, before any
+    // event can fire, so neither the error nor the close handler ever runs. The
+    // throw still rejects the Promise, but without its own teardown the forwarded
+    // channel and the authenticated bastion connection behind it stay open.
+    stubs.targetOutcome = { kind: "throw", err: new Error("Cannot parse privateKey: Unsupported key format") };
+
+    await expect(connectWithProxy(targetThrough("bastion.test"))).rejects.toThrow(/Cannot parse privateKey/);
+
+    expect(stubs.streams).toHaveLength(1);
+    expect(stubs.streams[0].closes).toBe(1);
+    expect(jumpClient().ends).toBe(1);
+  });
+
   it("ends the jump client when the target connection later CLOSES", async () => {
     // The documented promise: "jump host connections close when target connection
     // closes". Nothing else in the process is holding the bastion open.
@@ -914,16 +948,16 @@ describe("G8 -- the host verifier checks BOTH the alias and the resolved hostnam
     clearSshConfigCache();
   });
 
-  it("accepts when known_hosts answers for the RESOLVED hostname, not the alias", () => {
+  it("accepts when known_hosts answers for the RESOLVED hostname, not the alias", async () => {
     // The real shape: `Host prod` in ssh_config maps to 10.0.0.5, and ssh-keyscan
     // wrote the entry under the address. Looking up only the alias would reject a
     // host the operator has legitimately trusted.
     stubs.sshConfigLines = ["hostname 10.0.0.5", "user deploy", "port 22"];
     stubs.knownHosts = { "10.0.0.5": line("10.0.0.5") };
 
-    const verify = resolveConfig({ host: "prod" }).connectConfig.hostVerifier as (k: Buffer) => boolean;
+    const verify = asyncVerifier(resolveConfig({ host: "prod" }).connectConfig.hostVerifier);
 
-    expect(verify(KEY)).toBe(true);
+    expect(await verify(KEY)).toBe(true);
     // Both spellings were tried -- the alias first, then what `ssh -G` resolved.
     const targets = stubs.runArgsCalls
       .filter((c) => c.cmd === "ssh-keygen" && c.args[0] === "-F")
@@ -932,35 +966,35 @@ describe("G8 -- the host verifier checks BOTH the alias and the resolved hostnam
     expect(targets).toContain("10.0.0.5");
   });
 
-  it("accepts when known_hosts answers for the ALIAS instead", () => {
+  it("accepts when known_hosts answers for the ALIAS instead", async () => {
     stubs.sshConfigLines = ["hostname 10.0.0.5", "user deploy", "port 22"];
     stubs.knownHosts = { prod: line("prod") };
 
-    const verify = resolveConfig({ host: "prod" }).connectConfig.hostVerifier as (k: Buffer) => boolean;
+    const verify = asyncVerifier(resolveConfig({ host: "prod" }).connectConfig.hostVerifier);
 
-    expect(verify(KEY)).toBe(true);
+    expect(await verify(KEY)).toBe(true);
   });
 
-  it("rejects a key that matches NEITHER name, and says which names it looked under", () => {
+  it("rejects a key that matches NEITHER name, and says which names it looked under", async () => {
     stubs.sshConfigLines = ["hostname 10.0.0.5", "user deploy", "port 22"];
     stubs.knownHosts = { "10.0.0.5": line("10.0.0.5") };
 
     const resolved = resolveConfig({ host: "prod" });
-    const verify = resolved.connectConfig.hostVerifier as (k: Buffer) => boolean;
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
 
-    expect(verify(Buffer.from("a-completely-different-key"))).toBe(false);
+    expect(await verify(Buffer.from("a-completely-different-key"))).toBe(false);
     // The rejection names both spellings, so an operator can see where we looked.
     expect(resolved.hostKeyRejection?.current?.message).toContain("for prod / 10.0.0.5");
   });
 
-  it("does not look up the same name twice when the alias IS the hostname", () => {
+  it("does not look up the same name twice when the alias IS the hostname", async () => {
     // `ssh -G` echoes the host back as hostname for an unconfigured host, so the two
     // verifier names collapse to one and the second lookup would be pure waste.
     stubs.sshConfigLines = ["hostname web1.test", "user deploy", "port 22"];
     stubs.knownHosts = {};
 
-    const verify = resolveConfig({ host: "web1.test" }).connectConfig.hostVerifier as (k: Buffer) => boolean;
-    verify(KEY);
+    const verify = asyncVerifier(resolveConfig({ host: "web1.test" }).connectConfig.hostVerifier);
+    await verify(KEY);
 
     const targets = stubs.runArgsCalls
       .filter((c) => c.cmd === "ssh-keygen" && c.args[0] === "-F")
@@ -980,41 +1014,41 @@ describe("G13 -- the known-host type memo feeding algorithm ordering", () => {
 
   const keygenSpawns = () => stubs.runArgsCalls.filter((c) => c.cmd === "ssh-keygen" && c.args[0] === "-F").length;
 
-  it("reuses one `ssh-keygen -F` across repeated resolves inside the TTL", () => {
+  it("reuses one `ssh-keygen -F` across repeated resolves inside the TTL", async () => {
     // resolveConfig runs on every pool acquire, so without the memo a bastion
     // fronting several targets pays a spawn per call for an answer that cannot differ.
     const a = resolveConfig({ host: "memo.test" });
-    a.applyHostKeyAlgorithms?.();
+    await a.applyHostKeyAlgorithms?.();
     const afterFirst = keygenSpawns();
     expect(afterFirst).toBeGreaterThan(0);
 
     const b = resolveConfig({ host: "memo.test" });
-    b.applyHostKeyAlgorithms?.();
+    await b.applyHostKeyAlgorithms?.();
 
     expect(keygenSpawns()).toBe(afterFirst);
   });
 
-  it("re-reads once the memo is cleared, so a mid-session ssh-keyscan is picked up", () => {
+  it("re-reads once the memo is cleared, so a mid-session ssh-keyscan is picked up", async () => {
     const a = resolveConfig({ host: "memo.test" });
-    a.applyHostKeyAlgorithms?.();
+    await a.applyHostKeyAlgorithms?.();
     const afterFirst = keygenSpawns();
 
     clearKnownHostTypeCache(); // stands in for the 5s TTL lapsing
     const b = resolveConfig({ host: "memo.test" });
-    b.applyHostKeyAlgorithms?.();
+    await b.applyHostKeyAlgorithms?.();
 
     expect(keygenSpawns()).toBeGreaterThan(afterFirst);
   });
 
-  it("feeds ORDERING only -- the verifier always re-reads known_hosts itself", () => {
+  it("feeds ORDERING only -- the verifier always re-reads known_hosts itself", async () => {
     // The memo can only ever produce a suboptimal negotiation order, never a wrong
     // accept/reject, because buildHostVerifier does its own lookup on every call.
     const resolved = resolveConfig({ host: "memo.test" });
-    const verify = resolved.connectConfig.hostVerifier as (k: Buffer) => boolean;
+    const verify = asyncVerifier(resolved.connectConfig.hostVerifier);
     const before = keygenSpawns();
 
-    verify(Buffer.from("x"));
-    verify(Buffer.from("y"));
+    await verify(Buffer.from("x"));
+    await verify(Buffer.from("y"));
 
     expect(keygenSpawns()).toBeGreaterThan(before);
   });
@@ -1384,20 +1418,20 @@ describe("G11 -- formatDiagnostics maps each failing check to its remedy", () =>
     clearSshConfigCache();
   });
 
-  it("returns a non-empty report naming the checks that are not ok", () => {
+  it("returns a non-empty report naming the checks that are not ok", async () => {
     // Every runArgs call fails under this harness (no agent, no keys, no known_hosts),
     // which is exactly the broken machine formatDiagnostics exists to describe.
-    const text = formatDiagnostics("web1.test");
+    const text = await formatDiagnostics("web1.test");
     expect(text).toBeTruthy();
     expect(text).toContain("Suggested fixes:");
   });
 
-  it("suggests adding the host key when known_hosts has no entry", () => {
-    const text = formatDiagnostics("web1.test");
+  it("suggests adding the host key when known_hosts has no entry", async () => {
+    const text = await formatDiagnostics("web1.test");
     expect(text).toContain('ssh-keyscan -H "web1.test"');
   });
 
-  it("names the host it was asked about, not a fixed string", () => {
-    expect(formatDiagnostics("other.test")).toContain("other.test");
+  it("names the host it was asked about, not a fixed string", async () => {
+    expect(await formatDiagnostics("other.test")).toContain("other.test");
   });
 });

@@ -1,6 +1,37 @@
 import { createHmac, type Hmac, randomBytes, scryptSync } from "node:crypto";
 import type { Client, ConnectConfig } from "ssh2";
-import { connectWithProxy, enhanceSshError, type ResolvedConfig, resolveConfig, type SSHConfig } from "./ssh.js";
+import {
+  type ChannelOpenCounter,
+  connectWithProxy,
+  countChannelOpens,
+  enhanceSshError,
+  type JumpHopSource,
+  preChannelFailureClient,
+  type ResolvedConfig,
+  resolveConfig,
+  type SSHConfig,
+  sshConfigIsWarm,
+  warmSshConfig,
+} from "./ssh.js";
+
+// What one admission handed out. `reused` is true only for the fast path (an entry that was
+// already pooled): withConnection retries a dead-connection failure on those alone, because
+// a client this call just dialed has nothing stale about it. `resolved` is the config the
+// connection was built from, for diagnosing a later failure on it.
+interface Acquired {
+  client: Client;
+  reused: boolean;
+  resolved: ResolvedConfig;
+}
+
+// acquireEntry()'s result: Acquired, but with the entry itself, which a hop acquire needs to
+// link the target it is carrying (see PoolEntry.via). Looking the entry up again after the
+// await would race markDead.
+interface AcquiredEntry {
+  entry: PoolEntry;
+  reused: boolean;
+  resolved: ResolvedConfig;
+}
 
 interface PoolEntry {
   client: Client;
@@ -14,6 +45,22 @@ interface PoolEntry {
    * key could end() it before its own dialer ever used it (wasted dial, possible redial loop).
    */
   claimed: boolean;
+  /** Set by markDead: the client closed, ended or errored. */
+  dead: boolean;
+  /**
+   * The pooled ProxyJump hop this connection is tunnelled through, if any. The hop entry holds
+   * one ref per target riding on it (taken by connectWithProxy via the pool's JumpHopSource,
+   * released when the target's client closes), so it is never idle -- never evictable or
+   * idle-expired -- while a target still needs it.
+   */
+  via?: PoolEntry;
+  /**
+   * Targets tunnelled through THIS entry's connection. When this connection dies their
+   * forwarded channels die with it, so they are pulled from the pool and ended at once rather
+   * than left mapped until ssh2 notices -- a fast-path acquire in between would hand out a
+   * dead client.
+   */
+  dependents: Set<PoolEntry>;
 }
 
 export interface PoolOptions {
@@ -32,6 +79,15 @@ export interface PoolOptions {
    * by default, or once `waitForCapacityMs` (see {@link AcquireOptions}) passes without winning a slot.
    * Bump this for fan-out workloads against many distinct hosts (e.g. `ssh_multi_exec`
    * across a large fleet, which runs at most this many hosts at once).
+   *
+   * ProxyJump hop connections are pooled entries too and count toward the cap: one target
+   * behind one bastion takes two slots, and N targets behind that bastion take N + 1, since
+   * they share one hop connection (same hop credentials and upstream route).
+   *
+   * The cap counts pooled entries and in-flight dials, not sockets: a connection
+   * `withConnection` retired after a channel failed to open on it leaves the count at once
+   * (its key redials), yet stays open until the other callers still holding it release it.
+   * Live sockets can therefore briefly exceed the cap by the number of such retired clients.
    */
   maxPoolSize?: number;
 }
@@ -40,7 +96,7 @@ export interface AcquireOptions {
   /**
    * How long `acquire()` / `withConnection()` may wait for a slot when the pool is full,
    * in milliseconds. Default 0: reject at once with a {@link PoolFullError}. With a budget,
-   * the caller parks (see `waitForCapacity`) and retries on every capacity signal until a
+   * the caller parks in line (see `waitForCapacity`) and retries when a capacity signal reaches it, until a
    * slot is won or the budget is spent, then rejects with a {@link PoolFullError} whose
    * message says "no slot became available to this call within <budget>ms". Only a capacity rejection is
    * waited out; connect failures and a drained pool reject at once as before.
@@ -63,7 +119,15 @@ export class PoolFullError extends Error {
   readonly code = POOL_FULL_ERROR_CODE;
   readonly maxPoolSize: number;
   readonly waitedMs?: number;
-  constructor(maxPoolSize: number, waitedMs?: number) {
+  /**
+   * How many free slots the refused acquire needs to fit: 1, plus one for each ProxyJump hop
+   * connection it would have to dial (a hop not pooled yet). Pass it to `waitForCapacity` so
+   * the park lasts until that many fit. A park that only asked whether ONE new key fits woke
+   * at once for a target whose bastion still had no slot, and the retry/wake cycle ran on
+   * microtasks alone -- the event loop starved for the whole budget.
+   */
+  readonly slotsNeeded: number;
+  constructor(maxPoolSize: number, waitedMs?: number, slotsNeeded = 1) {
     // This text reaches an MCP caller verbatim as the tool result, so it names the knob and,
     // on the waited form, what to do. Only the "Connection pool is full (" prefix is stable;
     // match on `code` / isPoolFullError(), never on the rest.
@@ -71,12 +135,13 @@ export class PoolFullError extends Error {
     super(
       waitedMs === undefined
         ? base
-        : // "became available to this call", not "freed up": every capacity signal wakes every
-          // parked caller, so a slot can free during the wait and still go to someone else.
+        : // "became available to this call", not "freed up": a slot can free during the wait and
+          // still go to a caller ahead in line, or to a fail-fast caller that got there first.
           `${base}; no slot became available to this call within ${Math.round(waitedMs)}ms. Retry once the calls holding the slots finish, or raise the cap (SSH_MCP_MAX_POOL_SIZE in the MCP server's environment).`,
     );
     this.name = "PoolFullError";
     this.maxPoolSize = maxPoolSize;
+    this.slotsNeeded = slotsNeeded;
     if (waitedMs !== undefined) this.waitedMs = waitedMs;
   }
 }
@@ -87,6 +152,20 @@ export class PoolFullError extends Error {
  */
 export function isPoolFullError(err: unknown): err is PoolFullError {
   return typeof err === "object" && err !== null && (err as { code?: unknown }).code === POOL_FULL_ERROR_CODE;
+}
+
+// The pool keys behind a PoolFullError's `slotsNeeded`: the level that found no slot, then each
+// level above it up to the refused acquire's own key. A parked acquire re-counts its need from
+// these against the CURRENT pool (canServe) instead of trusting the count from its last
+// refusal, which goes stale the moment another caller pools one of those hops -- the waiter then
+// needs fewer slots than it parked with, and a signal freeing exactly that many must reach it.
+// Kept off the error object: a key folds in the auth fingerprint, which never reaches a caller.
+const refusedKeys = new WeakMap<PoolFullError, readonly string[]>();
+
+function poolFullFor(maxPoolSize: number, keys: readonly string[]): PoolFullError {
+  const err = new PoolFullError(maxPoolSize, undefined, keys.length);
+  refusedKeys.set(err, keys);
+  return err;
 }
 
 /** `code` of the error `acquire()` throws once the pool has been drained. */
@@ -171,9 +250,13 @@ function updateField(h: Hmac, tag: string, value: Buffer | string): void {
 // share one (`HostName 10.0.1.5` behind `ProxyJump bastion-prod` and behind `bastion-stage`,
 // overlapping RFC 1918 space). Without the route they shared one pooled connection, so a call
 // to the stage alias ran on the prod host.
-function poolKeyFingerprint(cc: ConnectConfig, proxyJump: string | undefined): string {
+//
+// The expanded ProxyCommand is a route in the same sense: two aliases with one HostName behind
+// different tunnels (`ssh -W %h:%p bastion-prod` vs `bastion-stage`) are different hosts.
+function poolKeyFingerprint(cc: ConnectConfig, proxyJump: string | undefined, proxyCommand?: string): string {
   const h = createHmac("sha256", AUTH_FINGERPRINT_SECRET);
   if (proxyJump) updateField(h, "j", proxyJump);
+  if (proxyCommand) updateField(h, "c", proxyCommand);
   if (cc.privateKey) updateField(h, "k", cc.privateKey as Buffer | string);
   if (cc.password !== undefined) {
     updateField(h, "p", scryptSync(cc.password, AUTH_FINGERPRINT_SECRET, 32, { N: PASSWORD_SCRYPT_COST }));
@@ -189,11 +272,89 @@ function poolKeyFingerprint(cc: ConnectConfig, proxyJump: string | undefined): s
 // privateKeyPath escaped as a raw readFileSync ENOENT with none of the
 // auto-diagnostics this server advertises. Routed through the same
 // `enhanceSshError` helper the connect path uses -- one shape, not two.
-function resolveOrDiagnose(config: SSHConfig): ResolvedConfig {
+//
+// The `ssh -G` lookups are warmed first (warmSshConfig), off the event loop, so the
+// synchronous resolveConfig() finds them memoized instead of spawning. A host already in
+// the memo (every acquire after its first) skips the warm-up and resolves SYNCHRONOUSLY,
+// so the steady-state acquire still resolves and admits in the caller's own turn, as it
+// always has. The result is a promise only when something had to be awaited.
+function resolveOrDiagnose(config: SSHConfig): ResolvedConfig | Promise<ResolvedConfig> {
+  if (!sshConfigIsWarm(config)) return warmSshConfig(config).then(() => resolveNowOrDiagnose(config));
+  return resolveNowOrDiagnose(config);
+}
+
+function resolveNowOrDiagnose(config: SSHConfig): ResolvedConfig | Promise<never> {
   try {
     return resolveConfig(config);
   } catch (err: unknown) {
-    throw enhanceSshError(err, config.host);
+    return enhanceSshError(err, config.host).then((enhanced) => {
+      throw enhanced;
+    });
+  }
+}
+
+// Memoized per ResolvedConfig: a parked acquire retries admission on the SAME resolved, and the
+// fingerprint (scryptSync for a password) is the expensive part of an admission. Every input to
+// the key is fixed once resolveConfig returns -- connectWithProxy sets a hop's proxyJump before
+// the hop is ever keyed, and mutates only `algorithms` / `failedJumpHop`, which the key ignores.
+const poolKeys = new WeakMap<ResolvedConfig, string>();
+
+function poolKey(resolved: ResolvedConfig): string {
+  let key = poolKeys.get(resolved);
+  if (key === undefined) {
+    const cc = resolved.connectConfig;
+    key = `${cc.username}@${cc.host}:${cc.port}#${poolKeyFingerprint(cc, resolved.proxyJump, resolved.proxyCommand)}`;
+    poolKeys.set(resolved, key);
+  }
+  return key;
+}
+
+// A caller parked in waitForCapacity(). The queue is ordered by `seq`, and notifyCapacity()
+// wakes the first one the freed capacity can serve.
+interface CapacityWaiter {
+  /**
+   * Place in line. An acquire that waits keeps the `seq` of its FIRST park across every re-park,
+   * so losing a woken retry to a fail-fast caller does not send it behind later arrivals.
+   */
+  seq: number;
+  /** New connections it needs (see PoolFullError.slotsNeeded). */
+  slots: number;
+  /**
+   * The keys `slots` counted (see refusedKeys), when the pool knows them. canServe() then counts
+   * only those not pooled or dialing right now, so `slots` is a fallback, not the truth.
+   */
+  needs?: readonly string[];
+  /**
+   * The parked acquire's pool key, when the pool knows it (an internal wait; the public
+   * waitForCapacity() has none). Such a waiter can be served with no free slot once its key is
+   * pooled or dialing, since its retry reuses or joins that connection.
+   */
+  key?: string;
+  wake: () => void;
+}
+
+interface Inflight {
+  promise: Promise<Client>;
+  resolved: ResolvedConfig;
+}
+
+// How acquireEntry() turns a failed dial into what its caller throws. `dialResolved` is the
+// config the dial actually ran with (the first caller's, for a joined dial).
+// May be async: enhanceSshError awaits its diagnostics.
+type DialErrorMapper = (err: unknown, dialResolved: ResolvedConfig) => unknown;
+
+// No caller holds it. An unclaimed entry -- just registered, its dialer's ref not yet taken --
+// is in use, not idle (see PoolEntry.claimed). A hop entry with targets riding on it holds
+// their refs, so it is never evictable while a tunnel needs it.
+function isEvictable(e: PoolEntry): boolean {
+  return e.refCount === 0 && e.claimed;
+}
+
+function endQuietly(client: Client): void {
+  try {
+    client.end();
+  } catch {
+    // already closed
   }
 }
 
@@ -210,7 +371,7 @@ export class ConnectionPool {
   // null), or one caller gets "the server offered an ed25519 key but known_hosts
   // has only ecdsa" while the other N-1 get generic environment diagnostics for the
   // very same failure.
-  private pending = new Map<string, { promise: Promise<Client>; resolved: ResolvedConfig }>();
+  private pending = new Map<string, Inflight>();
   private idleTtlMs: number;
   private maxPoolSize: number;
   // Total number of successful connects ever made by this pool. Useful for
@@ -220,13 +381,32 @@ export class ConnectionPool {
   // factory closes the freshly-connected client instead of registering it.
   // Consumers must construct a new pool to use again.
   private drained = false;
-  // Callers parked in waitForCapacity(). Every site that can free a slot for a NEW key calls
-  // notifyCapacity(), which wakes all of them: an entry dropping to refCount 0 (it becomes
-  // evictable), an entry leaving the map (markDead, idle expiry), a dial failing without
-  // registering, and drain(). Waking all rather than one means a woken caller that does not
-  // take the slot (its retry fails for another reason, or joins a same-key dial) cannot
-  // strand the rest; the losers of a wake just find the pool full again and re-park.
-  private capacityWaiters = new Set<() => void>();
+  // Callers parked in waitForCapacity(), in `seq` (arrival) order. Every site that can free a
+  // slot for a NEW key calls notifyCapacity(): an entry dropping to refCount 0 (it becomes
+  // evictable), an entry leaving the map (markDead, idle expiry, retire), a dial failing without
+  // registering, and drain(). A signal wakes ONE waiter, the first the capacity can serve, and
+  // offerCapacity() re-offers whatever that waiter leaves unused (see handoffQueued).
+  //
+  // It used to wake every waiter. Each re-ran resolveConfig and the scrypt-backed key
+  // fingerprint, then all but one found the pool full and re-parked: N waiters draining
+  // through N releases cost O(N^2) synchronous key reads and KDF runs on the event loop.
+  private capacityWaiters: CapacityWaiter[] = [];
+  private nextWaiterSeq = 0;
+  // A re-offer is queued. A woken waiter's retry takes its slot in the microtask that resumes
+  // it (resolve is synchronous and admission reaches `pending.set` before any await), and that
+  // reaction job is queued at the wake, so a re-offer queued right after it runs once the
+  // retry has had its turn: capacity still free then went unused -- the waiter aborted, gave
+  // up, joined or reused a connection, or its dial failed -- and goes to the next in line.
+  // A caller that adds promise hops between the wake and its retry only makes the re-offer
+  // early, which wakes one waiter too many (it loses the race and re-parks), never too few.
+  private handoffQueued = false;
+  // Entries withConnection pulled out of `entries` after a channel failed to open on them,
+  // while other callers may still hold them. Out of the map, so no new acquire gets them
+  // and the key redials; tracked here so release() still counts refs and ends the client
+  // only when its LAST holder lets go. A channel-open refusal can come from a live
+  // connection (sshd MaxSessions), and ending it at once would kill the other holders'
+  // in-flight commands.
+  private retired = new Map<Client, PoolEntry>();
 
   constructor(options?: PoolOptions) {
     this.idleTtlMs = validIdleTtlMs(options?.idleTtlMs);
@@ -235,40 +415,102 @@ export class ConnectionPool {
 
   /**
    * Checks out a connection for `config`, dialing one if needed. Fails fast on a full pool
-   * unless `options.waitForCapacityMs` is set, in which case the caller parks and retries on
-   * every capacity signal until it wins a slot or the budget is spent. The wait is bounded,
-   * never a reservation: a woken caller can lose the slot to another and simply parks again
-   * for whatever budget is left. The final rejection carries the budget in its message.
+   * unless `options.waitForCapacityMs` is set, in which case the caller parks in line (FIFO)
+   * and retries when a capacity signal reaches it, until it wins a slot or the budget is spent.
+   * The wait is bounded, never a reservation: a woken caller can lose the slot to a fail-fast
+   * caller and simply parks again, keeping its place, for whatever budget is left. The final
+   * rejection carries the budget in its message.
    */
   async acquire(config: SSHConfig, options?: AcquireOptions): Promise<Client> {
+    return (await this.acquireTracked(config, options)).client;
+  }
+
+  private async acquireTracked(config: SSHConfig, options?: AcquireOptions): Promise<Acquired> {
     const budgetMs = options?.waitForCapacityMs ?? 0;
     if (!(budgetMs > 0)) return this.acquireNow(config);
     const deadline = performance.now() + budgetMs;
+    // Resolved and keyed ONCE for the whole wait: a retry is an admission on the same resolved
+    // (poolKey memoizes on it), so a parked password-auth call does not re-read its key file or
+    // re-run scrypt on every wake. acquireEntry already re-dials on one resolved (its dead-race
+    // retry), and connectWithProxy resets the per-dial state on it (failedJumpHop).
+    if (this.drained) throw new PoolDrainedError("ConnectionPool was drained");
+    const pending = resolveOrDiagnose(config);
+    const resolved = pending instanceof Promise ? await pending : pending;
+    // Resolving may have awaited (the `ssh -G` warm-up), so a drain may have landed meanwhile.
+    if (this.drained) throw new PoolDrainedError("ConnectionPool was drained");
+    const key = poolKey(resolved);
+    const seq = this.nextWaiterSeq++;
     for (;;) {
       try {
-        return await this.acquireNow(config);
+        return await this.admit(config, resolved);
       } catch (err: unknown) {
         if (!isPoolFullError(err)) throw err;
         const remaining = deadline - performance.now();
-        if (remaining <= 0) throw new PoolFullError(this.maxPoolSize, budgetMs);
-        // Resolves at once when the slot freed before we parked, on any capacity signal, or
-        // when `remaining` runs out -- in which case the retry above is the one final attempt
-        // (a slot can free right at the boundary) before the budget is declared spent.
-        await this.waitForCapacity(remaining);
+        if (remaining <= 0) throw new PoolFullError(this.maxPoolSize, budgetMs, err.slotsNeeded);
+        // Resolves at once when the slots freed before we parked, when a capacity signal
+        // reaches this caller, or when `remaining` runs out -- in which case the retry above is
+        // the one final attempt (a slot can free right at the boundary) before the budget is
+        // declared spent. `slotsNeeded` (a target plus its unpooled hops) keeps the park honest:
+        // re-checking for one slot would wake at once and spin (see PoolFullError.slotsNeeded).
+        await this.parkForCapacity(remaining, undefined, err.slotsNeeded, seq, key, refusedKeys.get(err));
       }
     }
   }
 
   // The fail-fast acquire: one admission check, one dial (or a join on an in-flight one).
-  private async acquireNow(config: SSHConfig): Promise<Client> {
-    // Checked BEFORE resolving: resolveConfig can run a synchronous `ssh -G` spawn, and a
-    // fan-out's workers reach here once per queued host after drain() wakes them, all in one
-    // microtask chain -- paying a spawn per host there would stall the shutdown timer behind it.
-    // The in-loop check below still covers a drain that lands during the dial.
+  private async acquireNow(config: SSHConfig): Promise<Acquired> {
+    // Checked BEFORE resolving: resolving can spawn `ssh -G`, and a fan-out's workers reach
+    // here once per queued host after drain() wakes them -- paying a spawn per host there
+    // would hold the shutdown behind them.
+    // The in-loop check in acquireEntry still covers a drain that lands during the dial.
     if (this.drained) throw new PoolDrainedError("ConnectionPool was drained");
-    const resolved = resolveOrDiagnose(config);
+    const pending = resolveOrDiagnose(config);
+    if (!(pending instanceof Promise)) return this.admit(config, pending);
+    const resolved = await pending;
+    // Resolving awaited (the `ssh -G` warm-up), so a drain may have landed meanwhile; the
+    // in-loop check in acquireEntry would catch it too, but only after a needless admission.
+    if (this.drained) throw new PoolDrainedError("ConnectionPool was drained");
+    return this.admit(config, resolved);
+  }
+
+  // One admission attempt for an already-resolved config. Everything up to the dial's
+  // `pending.set` runs synchronously in the caller's turn; the re-offer in offerCapacity()
+  // relies on that to see whether a woken caller took its slot.
+  private async admit(config: SSHConfig, resolved: ResolvedConfig): Promise<Acquired> {
+    const {
+      entry,
+      reused,
+      resolved: dialed,
+    } = await this.acquireEntry(resolved, new Set(), (err, dialResolved) => {
+      // A PoolFullError can come out of the dial itself: the ProxyJump hop this target needs
+      // found no slot. It passes through undiagnosed so acquireTracked's capacity wait treats
+      // it like any other full pool -- it is one.
+      if (isPoolDrainedError(err) || isPoolFullError(err)) return err;
+      // Deliberately the dial's resolved, not this caller's `resolved`: see the comment on
+      // `pending`. Every waiter on one coalesced dial reports the same reason, because there
+      // was only ever one dial to have a reason.
+      return enhanceSshError(err, config.host, dialResolved);
+    });
+    return { client: entry.client, reused, resolved: dialed };
+  }
+
+  /**
+   * One admission for an already-resolved config: the pooled entry, a join on its in-flight
+   * dial, or a new dial. Shared by top-level acquires and by ProxyJump hops (hopSource), so a
+   * hop is keyed, coalesced, capped, evicted and idle-expired by exactly the same rules as a
+   * target. `visited` is the jump chain this dial sits under (empty for a top-level acquire),
+   * passed through to connectWithProxy for its loop check. Takes a ref on the entry returned.
+   */
+  private async acquireEntry(
+    resolved: ResolvedConfig,
+    visited: ReadonlySet<string>,
+    mapDialError: DialErrorMapper,
+  ): Promise<AcquiredEntry> {
     const cc = resolved.connectConfig;
-    const key = `${cc.username}@${cc.host}:${cc.port}#${poolKeyFingerprint(cc, resolved.proxyJump)}`;
+    // The key folds in the resolved auth material and the route (ProxyJump / ProxyCommand).
+    // For a hop that route is the hop's OWN upstream chain, so two targets share a bastion
+    // connection only when they would reach it with the same credentials the same way.
+    const key = poolKey(resolved);
 
     // Bound the dead-race retry loop. In practice the loop exits on the first
     // iteration; the retry only fires when a connection dies between the time
@@ -287,7 +529,7 @@ export class ConnectionPool {
       const existing = this.entries.get(key);
       if (existing) {
         this.takeRef(existing);
-        return existing.client;
+        return { entry: existing, reused: true, resolved };
       }
 
       // Slow path: share a single in-flight connect across concurrent callers.
@@ -305,80 +547,35 @@ export class ConnectionPool {
         if (this.entries.size + this.pending.size >= this.maxPoolSize) {
           const victim = this.findEvictable();
           if (!victim) {
-            throw new PoolFullError(this.maxPoolSize);
+            throw poolFullFor(this.maxPoolSize, [key]);
           }
           if (victim.idleTimer) clearTimeout(victim.idleTimer);
-          try {
-            victim.client.end();
-          } catch {
-            /* already closed */
-          }
+          endQuietly(victim.client);
           this.entries.delete(victim.key);
           // No notifyCapacity() on eviction: this acquire takes the freed slot in the same
-          // synchronous segment (pending.set below), so nothing opened up for anyone else.
+          // synchronous segment (pending.set in dial), so nothing opened up for anyone else.
         }
-
-        const promise = (async () => {
-          let registered = false;
-          try {
-            const client = await connectWithProxy(resolved);
-            // If drain() ran while we were dialing, do not register this client
-            // into the just-cleared map — close it and propagate a rejection so
-            // the awaiting acquire() bails out instead of holding a phantom ref.
-            // Invariant: the block from `if (this.drained)` through `this.entries.set(key, entry)`
-            // MUST remain synchronous. Inserting an `await` between the drained check and the
-            // entries.set would re-open the drain race this guard closes.
-            if (this.drained) {
-              try {
-                client.end();
-              } catch {
-                // already closed
-              }
-              throw new PoolDrainedError("ConnectionPool was drained while connecting");
-            }
-            this._connectCount++;
-            const entry: PoolEntry = { client, key, refCount: 0, idleTimer: null, claimed: false };
-
-            const markDead = () => {
-              if (entry.idleTimer) {
-                clearTimeout(entry.idleTimer);
-                entry.idleTimer = null;
-              }
-              if (this.entries.get(key) === entry) {
-                this.entries.delete(key);
-                this.notifyCapacity();
-              }
-            };
-            client.on("close", markDead);
-            client.on("end", markDead);
-            client.on("error", markDead);
-
-            this.entries.set(key, entry);
-            registered = true;
-            return client;
-          } finally {
-            this.pending.delete(key);
-            // A failed dial frees its slot outright. A successful one only moves it from
-            // `pending` to `entries` (unclaimed, so not evictable until its first ref), so
-            // waking waiters there would free nothing.
-            if (!registered) this.notifyCapacity();
-          }
-        })();
-        // `resolved` here is this caller's, and it is the one the factory above dials
-        // with -- so it is also the one whose hostVerifier writes the rejection.
-        inflight = { promise, resolved };
-        this.pending.set(key, inflight);
+        inflight = this.dial(key, resolved, visited);
       }
 
       let client: Client;
       try {
         client = await inflight.promise;
       } catch (err: unknown) {
-        if (isPoolDrainedError(err)) throw err;
-        // Deliberately `inflight.resolved`, not this caller's `resolved`: see the
-        // comment on `pending`. Every waiter on one coalesced dial reports the same
-        // reason, because there was only ever one dial to have a reason.
-        throw enhanceSshError(err, config.host, inflight.resolved);
+        // A capacity refusal from inside the dial came from a hop further up the chain. This
+        // key's slot is needed on a retry too (the dial failed, so nothing is mapped for it),
+        // so the count grows by one per level. A NEW error per level, never a mutation: every
+        // joiner of this dial sees the same rejection object.
+        if (isPoolFullError(err)) {
+          const below = refusedKeys.get(err);
+          throw await mapDialError(
+            below
+              ? poolFullFor(this.maxPoolSize, [...below, key])
+              : new PoolFullError(this.maxPoolSize, undefined, err.slotsNeeded + 1),
+            inflight.resolved,
+          );
+        }
+        throw await mapDialError(err, inflight.resolved);
       }
 
       // NOTE: There is a narrow window between `connectWithProxy` resolving and
@@ -391,7 +588,8 @@ export class ConnectionPool {
         continue;
       }
       this.takeRef(entry);
-      return client;
+      // A joined in-flight dial counts as fresh too: it was dialed for this very burst.
+      return { entry, reused: false, resolved: inflight.resolved };
     }
     // Names the target, not `key`: the auth fingerprint is internal and stays out of
     // anything that reaches a caller.
@@ -400,6 +598,120 @@ export class ConnectionPool {
         lastErr instanceof Error ? lastErr.message : String(lastErr)
       }`,
     );
+  }
+
+  // Starts the dial for `key` and records it in `pending` BEFORE the dial body runs.
+  // connectWithProxy reaches a ProxyJump hop's acquire synchronously (no await before it), so
+  // the hop's admission check runs inside this call: had the target's own slot not been in
+  // `pending` yet, a target and its hop could both pass a cap with room for only one.
+  private dial(key: string, resolved: ResolvedConfig, visited: ReadonlySet<string>): Inflight {
+    // `resolved` is this caller's, and it is the one the dial runs with -- so it is also the
+    // one whose hostVerifier writes the rejection. `promise` is filled in on the next line;
+    // nothing reads it in between (runDial reaches no reader of `pending` before its first
+    // await except a hop acquire, which looks the HOP's key up, never this one).
+    const inflight = { resolved } as Inflight;
+    this.pending.set(key, inflight);
+    inflight.promise = this.runDial(key, inflight, visited);
+    return inflight;
+  }
+
+  private async runDial(key: string, inflight: Inflight, visited: ReadonlySet<string>): Promise<Client> {
+    const resolved = inflight.resolved;
+    let registered = false;
+    // The pooled hop the target ends up tunnelled through (the one adjacent to it; deeper hops
+    // are linked by their own dials). Set by hopSource; left set if the dial later fails, which
+    // is harmless -- connectWithProxy already released the ref on that path.
+    let via: PoolEntry | undefined;
+    const hopSource: JumpHopSource = {
+      acquire: async (hopResolved, chain) => {
+        const acquired = await this.acquireEntry(hopResolved, chain, (err, dialResolved) => {
+          // A joined hop dial ran with the FIRST requester's hop config: its verifier wrote any
+          // host-key rejection and its connectWithProxy recorded any deeper failed hop. This
+          // requester's connectWithProxy reports from its own hop config, so copy both across;
+          // the target-level mapper (acquireNow) does the diagnosing.
+          if (dialResolved !== hopResolved) {
+            const rejection = dialResolved.hostKeyRejection?.current;
+            if (rejection && hopResolved.hostKeyRejection) hopResolved.hostKeyRejection.current = rejection;
+            if (dialResolved.failedJumpHop) hopResolved.failedJumpHop = dialResolved.failedJumpHop;
+          }
+          return err;
+        });
+        via = acquired.entry;
+        return acquired.entry.client;
+      },
+      release: (client) => this.release(client),
+    };
+    try {
+      const client = await connectWithProxy(resolved, visited, hopSource);
+      // If drain() ran while we were dialing, do not register this client
+      // into the just-cleared map — close it and propagate a rejection so
+      // the awaiting acquire() bails out instead of holding a phantom ref.
+      // Invariant: the block from `if (this.drained)` through `this.entries.set(key, entry)`
+      // MUST remain synchronous. Inserting an `await` between the drained check and the
+      // entries.set would re-open the drain race this guard closes.
+      if (this.drained) {
+        // Ending a tunnelled client also releases its hop ref (connectWithProxy's close handler).
+        endQuietly(client);
+        throw new PoolDrainedError("ConnectionPool was drained while connecting");
+      }
+      this._connectCount++;
+      const entry: PoolEntry = {
+        client,
+        key,
+        refCount: 0,
+        idleTimer: null,
+        claimed: false,
+        dead: false,
+        dependents: new Set(),
+      };
+      const markDead = () => this.markDead(entry);
+      client.on("close", markDead);
+      client.on("end", markDead);
+      client.on("error", markDead);
+
+      this.entries.set(key, entry);
+      registered = true;
+      if (via) {
+        entry.via = via;
+        via.dependents.add(entry);
+        // The hop died after handing over its client: this target's forwarded channel died
+        // with it. Pull it now; the caller sees it gone and redials (acquireEntry's retry).
+        if (via.dead) {
+          this.markDead(entry);
+          endQuietly(client);
+        }
+      }
+      return client;
+    } finally {
+      if (this.pending.get(key) === inflight) this.pending.delete(key);
+      // A failed dial frees its slot outright. A successful one only moves it from
+      // `pending` to `entries` (unclaimed, so not evictable until its first ref), so
+      // waking waiters there would free nothing.
+      if (!registered) this.notifyCapacity();
+    }
+  }
+
+  // An entry's client closed, ended or errored: out of the map (if still mapped), and every
+  // target tunnelled through it goes too -- their forwarded channels ran over this connection.
+  private markDead(entry: PoolEntry): void {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+    if (this.entries.get(entry.key) === entry) {
+      this.entries.delete(entry.key);
+      this.notifyCapacity();
+    }
+    if (entry.dead) return;
+    entry.dead = true;
+    entry.via?.dependents.delete(entry);
+    const dependents = [...entry.dependents];
+    entry.dependents.clear();
+    for (const dependent of dependents) {
+      this.markDead(dependent);
+      // Its close handler in connectWithProxy releases its ref on this (dead) hop.
+      endQuietly(dependent.client);
+    }
   }
 
   private takeRef(entry: PoolEntry): void {
@@ -442,6 +754,13 @@ export class ConnectionPool {
         return;
       }
     }
+    const retired = this.retired.get(client);
+    if (retired) {
+      retired.refCount = Math.max(0, retired.refCount - 1);
+      if (retired.refCount > 0) return;
+      this.retired.delete(client);
+      // Fall through: the last holder closes it.
+    }
     // NOTE: The client was never pooled (or already evicted via markDead).
     // Close it directly so callers of `pool.release(client)` can treat release
     // as always safe, regardless of whether the entry is still tracked.
@@ -452,13 +771,74 @@ export class ConnectionPool {
     }
   }
 
-  /** `acquire()` + `fn` + `release()`, with the same optional bounded wait for a slot. */
+  /**
+   * `acquire()` + `fn` + `release()`, with the same optional bounded wait for a slot.
+   *
+   * Dead-connection retry: the fast path hands out a pooled client without a liveness probe,
+   * and a peer that vanished silently is only caught by the keepalive (15s x 3). When `fn`'s
+   * FIRST channel open on a REUSED client fails before the channel opened (see
+   * `preChannelFailureClient` in ssh.ts), nothing reached the remote, so the entry is retired
+   * and `fn` runs once more on a fresh dial. Never retried: a failure after a channel opened
+   * (the command may have run; ssh_exec / ssh_write_file / ssh_delete are not idempotent), a
+   * failure after an earlier channel op in the same `fn`, a client this call dialed itself,
+   * and the retry itself. A pre-channel failure that is not retried is diagnosed like a
+   * connect failure.
+   */
   async withConnection<T>(config: SSHConfig, fn: (client: Client) => Promise<T>, options?: AcquireOptions): Promise<T> {
-    const client = await this.acquire(config, options);
+    const first = await this.acquireTracked(config, options);
+    // Counts THIS call's opens only (see countChannelOpens in ssh.ts): concurrent holders of
+    // the same client open channels of their own, and those never ran anything for this call.
+    const counter: ChannelOpenCounter = { opens: 0 };
     try {
-      return await fn(client);
+      return await countChannelOpens(counter, () => fn(first.client));
+    } catch (err: unknown) {
+      const retryable =
+        first.reused &&
+        preChannelFailureClient(err) === first.client &&
+        // Exactly one open attempted by this fn: the failing one. More means an earlier op
+        // of this call already ran on the remote, so repeating fn is not provably safe.
+        counter.opens === 1;
+      if (!retryable) throw await this.diagnosePreChannel(err, config, first);
+      // Out of the map BEFORE the finally's release, so that release ends it (or leaves it
+      // to the other holders) instead of parking it idle for the next caller to trip on.
+      this.retire(first.client);
     } finally {
-      this.release(client);
+      this.release(first.client);
+    }
+
+    const second = await this.acquireTracked(config, options);
+    try {
+      // No scope of its own: the retry is never retried, and its opens already land in the
+      // caller's scope (an enclosing withConnection's counter), which is what that one needs.
+      return await fn(second.client);
+    } catch (err: unknown) {
+      throw await this.diagnosePreChannel(err, config, second);
+    } finally {
+      this.release(second.client);
+    }
+  }
+
+  // A connection that could not open a channel is an SSH failure, so it gets the same
+  // diagnostics a failed dial does. Anything else from `fn` (a non-zero exit is not even an
+  // error; a timeout, an SFTP status) is the operation's own result and passes through.
+  private async diagnosePreChannel(err: unknown, config: SSHConfig, acquired: Acquired): Promise<unknown> {
+    if (preChannelFailureClient(err) !== acquired.client) return err;
+    return enhanceSshError(err, config.host, acquired.resolved);
+  }
+
+  // Moves `client`'s entry from `entries` to `retired` (see the field). A no-op when
+  // markDead already removed it, which is the usual case for a connection that closed.
+  private retire(client: Client): void {
+    for (const entry of this.entries.values()) {
+      if (entry.client !== client) continue;
+      if (entry.idleTimer) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = null;
+      }
+      this.entries.delete(entry.key);
+      this.retired.set(client, entry);
+      this.notifyCapacity();
+      return;
     }
   }
 
@@ -477,9 +857,18 @@ export class ConnectionPool {
       }
     }
     this.entries.clear();
+    for (const client of this.retired.keys()) {
+      try {
+        client.end();
+      } catch {
+        // already closed
+      }
+    }
+    this.retired.clear();
     this.pending.clear();
     // Parked callers must not sit out their timeout against a pool that will never free a
-    // slot: wake them, and their retry sees the drained pool and rejects.
+    // slot: wake them (all of them, see notifyCapacity), and their retry sees the drained pool
+    // and rejects.
     this.notifyCapacity();
   }
 
@@ -500,13 +889,50 @@ export class ConnectionPool {
    * new host would fit right now. A wake that lands first still resolves `true`. A caller that
    * gives up on its own (`ssh_multi_exec` declaring the call starved) aborts rather than racing
    * this promise against another: the race would add a promise hop to every wake.
+   *
+   * Waiters are served in arrival order, one per capacity signal: a signal wakes the first
+   * parked caller the freed capacity fits, and if that caller leaves it unused (it gives up,
+   * or its retry needs no new slot or fails) it is offered to the next. A caller that timed
+   * out or aborted has already left the line, so no signal is spent on it. So a `true`
+   * means it is this caller's turn; retry `acquire()` right away, in the same turn, or the
+   * slot is passed on.
+   *
+   * `slots` is how many new connections the caller needs: pass the rejection's
+   * {@link PoolFullError.slotsNeeded} (more than 1 for a target behind a bastion that is not
+   * pooled yet). A caller is woken only once that many fit, both at the at-once re-check and
+   * on a signal, so one that needs two is not woken (and does not spin) while one is free; the
+   * single slot goes to a later caller that needs only one.
+   *
+   * Prefer passing the {@link PoolFullError} itself as `slots`: the pool then knows which keys
+   * the refusal counted and re-counts them against the pool as it is when a signal lands, so a
+   * hop another caller has pooled since costs nothing. A bare number is trusted as-is, and
+   * goes stale once that hop is pooled: the caller would sit out its timeout with the one
+   * slot it now needs free.
    */
-  waitForCapacity(timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+  waitForCapacity(timeoutMs: number, signal?: AbortSignal, slots: number | PoolFullError = 1): Promise<boolean> {
+    const seq = this.nextWaiterSeq++;
+    if (typeof slots === "number") return this.parkForCapacity(timeoutMs, signal, slots, seq);
+    return this.parkForCapacity(timeoutMs, signal, slots.slotsNeeded, seq, undefined, refusedKeys.get(slots));
+  }
+
+  // waitForCapacity() with the place in line (`seq`) and, for the pool's own waits, the pool
+  // key the caller will retry with (see CapacityWaiter).
+  private parkForCapacity(
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+    slots: number,
+    seq: number,
+    key?: string,
+    needs?: readonly string[],
+  ): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const settle = (woken: boolean) => {
         if (timer !== undefined) clearTimeout(timer);
-        this.capacityWaiters.delete(wake);
+        // Out of the line, so a waiter that timed out or aborted is never the one a later
+        // signal is spent on: offerCapacity() only ever wakes a waiter still in it.
+        const at = this.capacityWaiters.indexOf(waiter);
+        if (at !== -1) this.capacityWaiters.splice(at, 1);
         signal?.removeEventListener("abort", abort);
         resolve(woken);
       };
@@ -515,15 +941,20 @@ export class ConnectionPool {
       // single-host call next in line inside a fan-out.
       const wake = () => settle(true);
       const abort = () => settle(false);
-      this.capacityWaiters.add(wake);
+      const waiter: CapacityWaiter = { seq, slots, key, needs, wake };
+      // Inserted by `seq`, not appended: a re-park keeps the place of the acquire's first park.
+      let at = this.capacityWaiters.length;
+      while (at > 0 && this.capacityWaiters[at - 1].seq > seq) at--;
+      this.capacityWaiters.splice(at, 0, waiter);
       if (this.drained) {
         wake();
         return;
       }
       // Re-check AFTER registering. The caller's acquire() rejected some microtasks before
       // this call, and a slot freed in between notified nobody; without this check the
-      // caller would sleep through capacity that is already there.
-      if (this.hasCapacity()) {
+      // caller would sleep through capacity that is already there. The same test a signal
+      // applies (canServe), so a waiter is never parked in a state a signal would wake it from.
+      if (this.canServe(waiter, this.freeSlots())) {
         wake();
         return;
       }
@@ -537,27 +968,79 @@ export class ConnectionPool {
     });
   }
 
-  // acquireNow()'s admission test for a new key: below the cap, or an entry to evict.
-  private hasCapacity(): boolean {
-    return this.entries.size + this.pending.size < this.maxPoolSize || this.findEvictable() !== undefined;
-  }
-
-  // The eviction rule, in one place: the first entry (insertion order) no caller holds. Both
-  // acquireNow()'s eviction and hasCapacity() read it, so waitForCapacity's re-check can never
-  // disagree with what an acquire would actually evict. An unclaimed entry -- just registered,
-  // its dialer's ref not yet taken -- is in use, not idle (see PoolEntry.claimed).
+  // The eviction rule: the first entry (insertion order) that isEvictable() accepts. Both
+  // acquireEntry()'s eviction and freeSlots() use that one predicate, so a capacity wait's
+  // re-check can never disagree with what an acquire would actually evict.
   private findEvictable(): PoolEntry | undefined {
     for (const e of this.entries.values()) {
-      if (e.refCount === 0 && e.claimed) return e;
+      if (isEvictable(e)) return e;
     }
     return undefined;
   }
 
+  // acquireEntry()'s admission test as a count: how many new keys fit right now, free room
+  // under the cap plus every entry an acquire could evict. Taken once per offer, not once per
+  // waiter scanned.
+  private freeSlots(): number {
+    let free = this.maxPoolSize - (this.entries.size + this.pending.size);
+    for (const e of this.entries.values()) if (isEvictable(e)) free++;
+    return free;
+  }
+
+  // Whether `waiter`'s retry would get past admission: enough new slots for it, or (when its
+  // key is known) a pooled entry or in-flight dial on that key, which it reuses or joins
+  // without taking a slot -- capacity no signal announces, since registering a dial frees
+  // nothing.
+  //
+  // With `needs` known, the slot count is taken from the pool as it is NOW: a hop someone else
+  // has pooled or is dialing since this waiter's refusal costs it nothing (it reuses or joins
+  // it). Re-counting cannot cycle the offer chain: a retry that still fails re-parks with the
+  // keys of its new refusal, re-counted at the at-once re-check, and stays parked only when
+  // they do not fit. The count is a lower bound -- a hop beyond the level that was refused was
+  // never reached, so it is not in `needs` -- the same bound `slotsNeeded` always had.
+  private canServe(waiter: CapacityWaiter, free: number): boolean {
+    if (waiter.key !== undefined && (this.entries.has(waiter.key) || this.pending.has(waiter.key))) return true;
+    if (!waiter.needs) return waiter.slots <= free;
+    let need = 0;
+    let room = free;
+    for (const k of waiter.needs) {
+      if (this.pending.has(k)) continue;
+      const pooled = this.entries.get(k);
+      if (pooled === undefined) need++;
+      // An idle entry this waiter will REUSE is not a slot it can also evict: freeSlots()
+      // counted it as free, so take it back out.
+      else if (isEvictable(pooled)) room--;
+    }
+    return need <= room;
+  }
+
   private notifyCapacity(): void {
-    if (this.capacityWaiters.size === 0) return;
-    const waiters = [...this.capacityWaiters];
-    this.capacityWaiters.clear();
-    for (const wake of waiters) wake();
+    if (this.capacityWaiters.length === 0) return;
+    if (this.drained) {
+      // Nothing will ever free again: every waiter is woken, and its retry rejects.
+      for (const waiter of [...this.capacityWaiters]) waiter.wake();
+      return;
+    }
+    this.offerCapacity();
+  }
+
+  // Wakes the first waiter in line that the pool can serve now, if any, and queues a re-offer
+  // for whatever capacity that waiter leaves unused (see handoffQueued). The chain ends when no
+  // waiter left in line can be served: every wake removes a waiter, and one that loses its
+  // retry re-parks only in a state canServe() rejects (the at-once re-check), so the chain
+  // cannot cycle on microtasks.
+  private offerCapacity(): void {
+    if (this.capacityWaiters.length === 0) return;
+    const free = this.freeSlots();
+    const next = this.capacityWaiters.find((w) => this.canServe(w, free));
+    if (!next) return;
+    next.wake();
+    if (this.capacityWaiters.length === 0 || this.handoffQueued) return;
+    this.handoffQueued = true;
+    queueMicrotask(() => {
+      this.handoffQueued = false;
+      this.offerCapacity();
+    });
   }
 
   get size(): number {

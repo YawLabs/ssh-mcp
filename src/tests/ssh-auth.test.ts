@@ -10,7 +10,9 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 // Three branches in ssh.ts that nothing else asserts, and that between them decide
 // whether identity-file auth happens AT ALL on Windows:
 //
-//   1. isEncryptedKey()      -- the private-key format classifier.
+//   1. ssh2CanUseKey()       -- "can ssh2 parse this with no passphrase" (it was
+//                               isEncryptedKey(), a hand-rolled classifier; the
+//                               encrypted/malformed cases below still pin it).
 //   2. looksLikePrivateKey() -- "is this file a key at all", the filter in front of
 //                               it.
 //   3. the resolveConfig auth block -- the agent-AND-key invariant, plus a walk that
@@ -25,13 +27,12 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 // The two filters differ ON PURPOSE, and the tests below hold them apart:
 // looksLikePrivateKey rejects ALWAYS -- a `.pub` or a zero-byte file is not a
 // credential in any format, so offering it can only shadow a real key later in the
-// list. isEncryptedKey rejects only when an agent is configured, because with no
+// list. ssh2CanUseKey rejects only when an agent is configured, because with no
 // agent an encrypted key is still the best thing left to offer and ssh2's own
 // passphrase error is the one worth showing.
 //
-// Fixtures are REAL `ssh-keygen` output written to a temp dir. isEncryptedKey
-// parses the OpenSSH v1 container and reads its ciphername field, so a
-// hand-written string fixture would only pin this file's guess about the format.
+// Fixtures are REAL `ssh-keygen` output written to a temp dir, so the parser is
+// asked about bytes OpenSSH actually writes, not this file's guess at the format.
 // ---------------------------------------------------------------------------
 
 // `ssh -G` is the only impure edge resolveConfig touches here (known_hosts is read
@@ -52,8 +53,9 @@ vi.mock("node:os", async (importOriginal) => {
 });
 
 vi.mock("../diagnose.js", async (importOriginal) => {
+  const { withRunArgsAsync } = await import("./helpers/exec-file-from-sync.js");
   const actual = await importOriginal<typeof import("../diagnose.js")>();
-  return {
+  return withRunArgsAsync({
     ...actual,
     runArgs: (cmd: string, args: string[]) => {
       stubs.runArgsCalls.push({ cmd, args });
@@ -66,7 +68,7 @@ vi.mock("../diagnose.js", async (importOriginal) => {
       // hostVerifier accepts and which these tests never invoke anyway.
       return { stdout: "", ok: false };
     },
-  };
+  });
 });
 
 // ---------------------------------------------------------------- fixtures
@@ -234,13 +236,13 @@ afterEach(() => {
  * Ask the classifier about ONE key, through the only path that exposes it.
  *
  * With an agent configured, `resolveConfig` folds an on-disk key in only when
- * `isEncryptedKey` says no. So: privateKey absent => classified ENCRYPTED,
+ * ssh2 can parse it (`ssh2CanUseKey`). So: privateKey absent => classified ENCRYPTED,
  * privateKey present => classified PLAIN. The agent is passed explicitly, which
  * keeps this answer independent of platform and of $SSH_AUTH_SOCK.
  *
  * ONLY MEANINGFUL FOR A FILE THAT CARRIES PRIVATE-KEY ARMOR. The walk runs two
  * filters now, and an absent privateKey no longer identifies which one fired: a
- * candidate that `looksLikePrivateKey` rejects never reaches `isEncryptedKey` at
+ * candidate that `looksLikePrivateKey` rejects never reaches `ssh2CanUseKey` at
  * all. Ask about those with `offeredKey` below, which puts the question the way the
  * walk actually answers it.
  */
@@ -288,7 +290,7 @@ describe("private-key fixtures", () => {
   });
 });
 
-describe("isEncryptedKey classification (via the agent-configured skip)", () => {
+describe("encrypted/malformed classification (via the agent-configured skip)", () => {
   it("calls an unencrypted OpenSSH v1 key PLAIN -- ed25519, rsa and ecdsa alike", () => {
     // All three are the same container with ciphername "none". Misreading any of
     // them as encrypted silently removes identity-file auth on every Windows box.
@@ -318,8 +320,8 @@ describe("isEncryptedKey classification (via the agent-configured skip)", () => 
   });
 
   it("is conservative about a truncated OpenSSH container (the catch)", () => {
-    // 17 bytes: the magic fits, the ciphername length field does not, so
-    // readUInt32BE throws and the catch answers "encrypted" -- don't fold it in.
+    // 17 bytes: the magic fits, the ciphername length field does not, so ssh2
+    // answers "Malformed OpenSSH private key" -- don't fold it in.
     expect(classifiedAsEncrypted(fixtures.truncatedContainer)).toBe(true);
   });
 
@@ -334,8 +336,8 @@ describe("isEncryptedKey classification (via the agent-configured skip)", () => 
     // "unparseable -> be conservative" comment always claimed.
     expect(classifiedAsEncrypted(fixtures.garbageInMarkers)).toBe(true);
 
-    // Premise: the body really does decode, so this is the MISMATCH branch and not
-    // the catch. The catch still needs the truncated container from the test above.
+    // Premise: the body really does decode, so this is the MISMATCH case and not the
+    // truncation one from the test above.
     const body = readFileSync(fixtures.garbageInMarkers, "utf8").match(
       /-----BEGIN OPENSSH PRIVATE KEY-----([\s\S]+?)-----END/,
     ) as RegExpMatchArray;
@@ -380,7 +382,7 @@ describe("resolveConfig identity walk -- candidates that are not keys at all", (
 
   it("skips markers-around-garbage when an agent is present, reaching the key behind it", () => {
     // Armor IS present here, so looksLikePrivateKey passes it through; what rejects
-    // it is isEncryptedKey's newly conservative answer to a magic mismatch.
+    // it is ssh2's own parser refusing the magic mismatch.
     expect(offeredKey([fixtures.garbageInMarkers, fixtures.rsaPlain], { agent: true })).toEqual(
       readFileSync(fixtures.rsaPlain),
     );
@@ -395,11 +397,19 @@ describe("resolveConfig identity walk -- candidates that are not keys at all", (
     expect(offeredKey(junk, { agent: false })).toBeUndefined();
   });
 
-  it("does NOT skip a PuTTY-format key -- ssh2 parses that format, so it is a key", () => {
-    // The predicate asks "is a key present here", not "is this PEM". Narrowing it to
-    // the PEM armor alone would silently drop a working .ppk identity, which is the
-    // exact failure mode this whole describe block exists to prevent.
-    expect(offeredKey([fixtures.ppk, fixtures.rsaPlain], { agent: true })).toEqual(readFileSync(fixtures.ppk));
+  it("treats a PuTTY header as key-shaped: with NO agent it is loaded, not filtered as junk", () => {
+    // looksLikePrivateKey asks "is a key present here", not "is this PEM". Narrowing
+    // it to the PEM armor alone would make the no-agent walk silently drop a .ppk
+    // identity. (A VALID .ppk is also kept WITH an agent -- ssh-auth-unparsable.test.ts
+    // pins that with a real MAC'd key.)
+    expect(offeredKey([fixtures.ppk, fixtures.rsaPlain], { agent: false })).toEqual(readFileSync(fixtures.ppk));
+  });
+
+  it("CHANGED: with an agent, a shape-only PuTTY file ssh2 cannot parse is skipped", () => {
+    // This fixture's MAC is bogus, so ssh2's parser rejects it, and Client.connect()
+    // would throw "Cannot parse privateKey" before the agent was ever tried. It used
+    // to be loaded; the agent-gated skip now asks ssh2 itself.
+    expect(offeredKey([fixtures.ppk, fixtures.rsaPlain], { agent: true })).toEqual(readFileSync(fixtures.rsaPlain));
   });
 });
 

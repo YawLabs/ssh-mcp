@@ -56,12 +56,13 @@ vi.mock("ssh2", async () => {
 });
 
 vi.mock("../diagnose.js", async () => {
+  const { withRunArgsAsync } = await import("./helpers/exec-file-from-sync.js");
   const actual = await vi.importActual<typeof import("../diagnose.js")>("../diagnose.js");
   const diag = (name: string) => () => {
     rec.diagnostics.push(name);
     return { status: "warning" as const, message: `TEST-DIAG-${name}` };
   };
-  return {
+  return withRunArgsAsync({
     ...actual,
     runArgs: (cmd: string, args: string[]) => {
       rec.spawns.push({ cmd, args });
@@ -81,7 +82,7 @@ vi.mock("../diagnose.js", async () => {
     checkSshKeys: diag("keys"),
     checkSshConfig: diag("config"),
     checkKnownHosts: diag("known_hosts"),
-  };
+  });
 });
 
 const { createServer, ConnectionPool, isInvalidHostError, InvalidHostError, connect, resolveConfig } = await import(
@@ -236,11 +237,16 @@ describe("valid hosts are not regressed", () => {
     expect(rec.dials.map((d) => `${d.host}:${d.port}`)).toEqual(["odd:name:2200"]);
   });
 
-  it("an internationalized host is dialed as given, with no ssh -G or known_hosts spawn -- as before the check", async () => {
+  it("an internationalized host is dialed as given, with no ssh -G spawn and no Unicode in any argv", async () => {
     const result = await call("ssh_exec", { host: "bücher.de", command: "id", password: "x" });
     expect(result.isError).toBeFalsy();
     expect(rec.dials.map((d) => d.host)).toEqual(["bücher.de"]);
-    expect(rec.spawns).toEqual([]);
+    expect(rec.spawns.some((s) => s.cmd === "ssh")).toBe(false);
+    // known_hosts is looked up by the punycode, the spelling ssh-keyscan records.
+    const lookups = rec.spawns.filter((s) => s.cmd === "ssh-keygen");
+    expect(lookups.length).toBeGreaterThan(0);
+    for (const s of lookups) expect(s.args[1]).toBe("xn--bcher-kva.de");
+    for (const s of rec.spawns) for (const a of s.args) expect(a).toMatch(/^[\x20-\x7e]*$/);
   });
 
   it("a bracketed IPv6 literal with a zone id is dialed bare, since the resolver refuses the brackets", async () => {
