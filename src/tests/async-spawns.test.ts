@@ -2,8 +2,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Server, utils } from "ssh2";
+import { Server } from "ssh2";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ed25519KeyPair } from "./helpers/keys.js";
 
 // ---------------------------------------------------------------------------
 // The MCP server is ONE event loop. A synchronous child process (execFileSync) freezes
@@ -102,7 +103,7 @@ const hasOpenSsh = (() => {
 
 /** An ed25519 host key in OpenSSH format (what ssh2 parses), and its known_hosts base64 blob. */
 function hostKeyPair(): { privatePem: string; b64: string } {
-  const { private: priv, public: pub } = utils.generateKeyPairSync("ed25519");
+  const { private: priv, public: pub } = ed25519KeyPair();
   return { privatePem: priv, b64: pub.split(" ")[1] };
 }
 
@@ -166,13 +167,6 @@ async function worstTickGap<T>(work: () => Promise<T> | T): Promise<{ gap: numbe
   }
 }
 
-let servers: LocalServer[] = [];
-
-beforeAll(async () => {
-  servers = [await startServer(), await startServer(), await startServer()];
-  writeFileSync(knownHostsFile, servers.map((s) => `[127.0.0.1]:${s.port} ssh-ed25519 ${s.b64}\n`).join(""));
-});
-
 afterEach(() => {
   slow.active = false;
   slow.mode = "real";
@@ -180,8 +174,7 @@ afterEach(() => {
   delete process.env.SSH_MCP_STRICT_HOSTKEYS;
 });
 
-afterAll(async () => {
-  await Promise.all(servers.map((s) => s.close()));
+afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -190,6 +183,20 @@ const SLOW_MS = 2000;
 const MAX_GAP_MS = 700;
 
 describe.skipIf(!hasOpenSsh)("the dial path never blocks the event loop on a subprocess", () => {
+  // Only this block dials, so only it starts servers: a startServer failure (a port bind
+  // error) must not take down the diagnostics and runArgsAsync blocks, and a machine with
+  // no OpenSSH (this block skipped) starts none.
+  let servers: LocalServer[] = [];
+
+  beforeAll(async () => {
+    servers = [await startServer(), await startServer(), await startServer()];
+    writeFileSync(knownHostsFile, servers.map((s) => `[127.0.0.1]:${s.port} ssh-ed25519 ${s.b64}\n`).join(""));
+  });
+
+  afterAll(async () => {
+    await Promise.all(servers.map((s) => s.close()));
+  });
+
   it("a connect whose ssh -G and known_hosts lookups are slow keeps a 50ms interval ticking", async () => {
     clearSshConfigCache();
     clearKnownHostTypeCache();

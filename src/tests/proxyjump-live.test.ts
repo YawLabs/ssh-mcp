@@ -1,8 +1,9 @@
 import { rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
-import { Server, utils } from "ssh2";
+import { Server } from "ssh2";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectWithProxy, exec, type ResolvedConfig } from "../ssh.js";
+import { ed25519KeyPair } from "./helpers/keys.js";
 
 // Isolate the JUMP hop from the developer's machine. connectWithProxy builds each hop via
 // resolveConfig, which runs `ssh -G` (a `Host *` ProxyJump would reroute it), consults
@@ -61,7 +62,7 @@ afterEach(() => {
 // which is what makes a passing jump meaningful rather than incidental.
 // ---------------------------------------------------------------------------
 
-const HOST_KEY = utils.generateKeyPairSync("ed25519").private;
+const HOST_KEY = ed25519KeyPair().private;
 
 /** Anything authenticates: these servers exist to exercise transport, not auth. */
 function acceptAnyAuth(client: import("ssh2").Connection): void {

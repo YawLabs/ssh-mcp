@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Client } from "ssh2";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { INVALID_HOSTNAME_SUGGESTION } from "../diagnose.js";
 import type { AgentResult, ConfigLookupResult, KeyInfo, SshKeyListing } from "../env.js";
 import { ConnectionPool } from "../pool.js";
@@ -39,6 +39,11 @@ import { registerTools } from "../tools.js";
 // tools.ts imports, so ssh.ts's own imports from diagnose.js (isValidHostname, runArgs)
 // stay intact. Every fixture below is the real return shape copied out of env.ts /
 // diagnose.ts, not an invented one.
+//
+// The one block that drives a REAL env.ts function (listSshKeysDetailed, below) would
+// otherwise run `ssh-add -l` against the developer's own agent and `ssh-keygen -lf` per
+// key, so node:child_process is mocked too: every subprocess fails at once, as on a
+// machine with no OpenSSH client. That is what keeps the "hermetic" claim true.
 
 type ToolResult = { content: { type: string; text: string }[]; isError?: boolean };
 type ToolHandler = (args: Record<string, unknown>) => Promise<ToolResult>;
@@ -66,6 +71,17 @@ const {
   testConnectionSpy: vi.fn(),
   checkGitSshSpy: vi.fn(),
 }));
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const { withAsyncExecFile } = await import("./helpers/exec-file-from-sync.js");
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return withAsyncExecFile({
+    ...actual,
+    execFileSync: (cmd: string) => {
+      throw Object.assign(new Error(`spawn ${cmd} ENOENT (no subprocess in this suite)`), { code: "ENOENT" });
+    },
+  });
+});
 
 vi.mock("../diagnose.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../diagnose.js")>();
@@ -438,8 +454,38 @@ describe("ssh_agent_ensure renders the AgentResult", () => {
     expect((await run("ssh_agent_ensure")).isError).toBe(true);
   });
 
-  it("takes no arguments", () => {
-    expect(getTool("ssh_agent_ensure").schema).toEqual({});
+  it("takes OPTIONAL host, username and port -- calling it bare still works", async () => {
+    // `host` picks the agent ssh_config's IdentityAgent names for that host (the only one
+    // ssh_exec offers then); without it the plain SSH_AUTH_SOCK / pipe order applies.
+    const schema = getTool("ssh_agent_ensure").schema;
+    expect(Object.keys(schema)).toEqual(["host", "username", "port"]);
+    const host = schema.host as ZodLike;
+    expect(host.safeParse(undefined).success).toBe(true);
+    ensureAgentSpy.mockReturnValue(runningWithKeys);
+    await run("ssh_agent_ensure");
+    expect(ensureAgentSpy).toHaveBeenCalledWith();
+  });
+
+  it("passes host through to ensureAgent", async () => {
+    ensureAgentSpy.mockReturnValue(runningWithKeys);
+    await run("ssh_agent_ensure", { host: "web" });
+    expect(ensureAgentSpy).toHaveBeenCalledWith("web");
+  });
+
+  it("refuses an invalid host before any agent work", async () => {
+    const result = await run("ssh_agent_ensure", { host: "-oProxyCommand=x" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("Invalid hostname");
+    expect(ensureAgentSpy).not.toHaveBeenCalled();
+  });
+
+  it("the description does not promise to start an agent on every platform", () => {
+    const { description } = getTool("ssh_agent_ensure");
+    // On Windows nothing is started (the OpenSSH service has to be), and a force-killed
+    // server leaves its agent behind.
+    expect(description).not.toContain("Starts a new agent if needed");
+    expect(description).toContain("On Windows");
+    expect(description).toContain("IdentityAgent");
   });
 });
 
@@ -541,7 +587,13 @@ describe("ssh_key_list renders a SshKeyListing", () => {
     expect(result.content[0].text).not.toContain("No SSH private keys found");
   });
 
-  it("an UNREADABLE ~/.ssh is an ERROR that names the directory and the errno reason", async () => {
+  it("an UNREADABLE ~/.ssh is an ERROR that names the directory and the errno reason (POSIX advice)", async () => {
+    // The ls / chmod advice is the POSIX branch; Windows gets icacls (pinned below).
+    const saved = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "linux" });
+    onTestFinished(() => {
+      if (saved) Object.defineProperty(process, "platform", saved);
+    });
     // status "unreadable": EACCES on ~/.ssh, or a plain file where the directory should be.
     // This is the case the old single empty-message branch reported as a success while
     // advising ssh-keygen -- advice that cannot help, since the keys may well be right there.
@@ -601,8 +653,43 @@ describe("ssh_key_list renders a SshKeyListing", () => {
     expect(listSshKeysDetailedSpy).toHaveBeenCalledWith();
   });
 
-  it("takes no arguments", () => {
-    expect(getTool("ssh_key_list").schema).toEqual({});
+  it("takes OPTIONAL host, username and port, and a bare call passes none", async () => {
+    expect(Object.keys(getTool("ssh_key_list").schema)).toEqual(["host", "username", "port"]);
+    listSshKeysDetailedSpy.mockReturnValue(ok(keys));
+    await run("ssh_key_list", { host: "web" });
+    expect(listSshKeysDetailedSpy).toHaveBeenCalledWith("web");
+  });
+
+  it("prints the listing's IdentityAgent caveat after the keys", async () => {
+    const caveat = 'Note: IdentityAgent "/home/jeff/.1password/agent.sock" is set in ssh_config for web, ...';
+    listSshKeysDetailedSpy.mockReturnValue({ ...ok(keys), caveat });
+    const text = await textOf("ssh_key_list", { host: "web" });
+    expect(text.trimEnd().endsWith(caveat)).toBe(true);
+    listSshKeysDetailedSpy.mockReturnValue({ ...ok([]), caveat });
+    const empty = await textOf("ssh_key_list", { host: "web" });
+    // A real newline before the caveat, never a literal backslash-n.
+    expect(empty).toContain(`"\n${caveat}`);
+    expect(empty).not.toContain("\\n");
+    expect(empty.endsWith(caveat)).toBe(true);
+  });
+
+  it("an unreadable ~/.ssh on Windows gets icacls advice, not ls/chmod", async () => {
+    const saved = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      listSshKeysDetailedSpy.mockReturnValue({
+        status: "unreadable",
+        dir: "C:\\Users\\jeff\\.ssh",
+        keys: [],
+        reason: "EPERM: operation not permitted, scandir",
+      } satisfies SshKeyListing);
+      const text = await textOf("ssh_key_list");
+      expect(text).toContain("icacls");
+      expect(text).not.toContain("chmod");
+      expect(text).not.toContain("ls -ld");
+    } finally {
+      if (saved) Object.defineProperty(process, "platform", saved);
+    }
   });
 });
 
@@ -698,6 +785,15 @@ describe("listSshKeysDetailed tells the three empty results apart", () => {
 // ---------------------------------------------------------------------------
 
 describe("ssh_key_load surfaces loadKey's message and status", () => {
+  it("passes host through to loadKey, and a bare call passes the keyPath alone", async () => {
+    loadKeySpy.mockReturnValue({ status: "ok", message: "Key loaded: /home/jeff/.ssh/id_ed25519" });
+    await run("ssh_key_load", { keyPath: "~/.ssh/id_ed25519", host: "web" });
+    expect(loadKeySpy).toHaveBeenCalledWith("~/.ssh/id_ed25519", "web");
+    const invalid = await run("ssh_key_load", { keyPath: "~/.ssh/id_ed25519", host: "bad host" });
+    expect(invalid.isError).toBe(true);
+    expect(loadKeySpy).toHaveBeenCalledTimes(1);
+  });
+
   it("passes the keyPath through verbatim -- no ~ expansion in the handler", async () => {
     // loadKey owns the ~ resolution (env.ts). The handler must not pre-resolve it, or a
     // path would be expanded twice against different homedirs.
@@ -960,8 +1056,27 @@ describe("ssh_config_lookup renders ConfigLookupResult", () => {
     configLookupSpy.mockReturnValue(resolved);
     await run("ssh_config_lookup", { host: "prod-web" });
     expect(configLookupSpy).toHaveBeenCalledWith("prod-web");
-    // No port parameter on this tool -- it resolves an alias, it does not connect.
+    // Neither username nor port given: the bare `ssh -G <host>` it always ran.
     expect(configLookupSpy.mock.calls[0]).toHaveLength(1);
+  });
+
+  it("resolves for the login and port ssh_exec would use (Match user, %r, %p)", async () => {
+    // `Match host web user deploy` / IdentityFile ~/.ssh/deploy_key: ssh_exec {username:
+    // deploy} offers deploy_key, so the lookup must be able to ask as deploy too.
+    configLookupSpy.mockReturnValue(resolved);
+    const text = await textOf("ssh_config_lookup", { host: "prod-web", username: "deploy", port: 2222 });
+    expect(configLookupSpy).toHaveBeenCalledWith("prod-web", { user: "deploy", port: 2222 });
+    expect(text.split("\n")[0]).toBe('SSH config for "prod-web" (as user deploy, port 2222):');
+    await run("ssh_config_lookup", { host: "prod-web", username: "deploy" });
+    expect(configLookupSpy).toHaveBeenLastCalledWith("prod-web", { user: "deploy" });
+  });
+
+  it("declares username and port with the shared schemas", () => {
+    const { schema } = getTool("ssh_config_lookup");
+    expect(Object.keys(schema)).toEqual(["host", "username", "port"]);
+    const port = schema.port as ZodLike;
+    expect(port.safeParse(65536).success).toBe(false);
+    expect(port.safeParse(undefined).success).toBe(true);
   });
 });
 
@@ -1300,5 +1415,82 @@ describe("none of the eight local handlers touch the connection pool", () => {
     ]) {
       expect(spy).toHaveBeenCalledTimes(1);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The agent tools resolve `host` as ssh_exec does: the same hosts (isValidSshHost: a bare
+// IPv6 literal and an IDN connect, so they are accepted here too) and the same login and
+// port (`username` / `port`, passed to ensureAgent / listSshKeysDetailed / loadKey as the
+// sshGArgs target), because an IdentityAgent in a `Match user` block depends on them.
+// ---------------------------------------------------------------------------
+
+describe("agent tools: host, username and port as ssh_exec resolves them", () => {
+  const agentUp: AgentResult = {
+    running: true,
+    reachable: true,
+    socket: "/tmp/a.sock",
+    keys: [],
+    started: false,
+    message: "ssh-agent running but no keys loaded.",
+  };
+  const okListing: SshKeyListing = { status: "ok", dir: "/home/jeff/.ssh", keys: [] };
+
+  it.each(["::1", "[fe80::1]", "b\u00fccher.de"])("accepts %s, which ssh_exec connects to", async (host) => {
+    ensureAgentSpy.mockReturnValue(agentUp);
+    listSshKeysDetailedSpy.mockReturnValue(okListing);
+    loadKeySpy.mockReturnValue({ status: "ok", message: "Key loaded: /k" });
+    expect((await run("ssh_agent_ensure", { host })).isError).toBe(false);
+    expect((await run("ssh_key_list", { host })).isError).toBe(false);
+    expect((await run("ssh_key_load", { keyPath: "/k", host })).isError).toBe(false);
+    expect(ensureAgentSpy).toHaveBeenCalledWith(host);
+    expect(listSshKeysDetailedSpy).toHaveBeenCalledWith(host);
+    expect(loadKeySpy).toHaveBeenCalledWith("/k", host);
+  });
+
+  it("passes username and port through as the ssh -G target", async () => {
+    ensureAgentSpy.mockReturnValue(agentUp);
+    listSshKeysDetailedSpy.mockReturnValue(okListing);
+    loadKeySpy.mockReturnValue({ status: "ok", message: "Key loaded: /k" });
+    await run("ssh_agent_ensure", { host: "web", username: "deploy", port: 2222 });
+    await run("ssh_key_list", { host: "web", username: "deploy" });
+    await run("ssh_key_load", { keyPath: "/k", host: "web", port: 2222 });
+    expect(ensureAgentSpy).toHaveBeenCalledWith("web", { user: "deploy", port: 2222 });
+    expect(listSshKeysDetailedSpy).toHaveBeenCalledWith("web", { user: "deploy" });
+    expect(loadKeySpy).toHaveBeenCalledWith("/k", "web", { port: 2222 });
+  });
+
+  it("refuses username or port without host, and a leading-dash username, before any agent work", async () => {
+    for (const [tool, extra] of [
+      ["ssh_agent_ensure", {}],
+      ["ssh_key_list", {}],
+      ["ssh_key_load", { keyPath: "/k" }],
+    ] as const) {
+      const noHost = await run(tool, { ...extra, username: "deploy" });
+      expect(noHost.isError).toBe(true);
+      expect(noHost.content[0].text).toContain("`username` and `port` apply only with `host`");
+      const dash = await run(tool, { ...extra, host: "web", username: "-oProxyCommand=x" });
+      expect(dash.isError).toBe(true);
+      expect(dash.content[0].text).toBe('Invalid username: "-oProxyCommand=x"');
+    }
+    expect(ensureAgentSpy).not.toHaveBeenCalled();
+    expect(listSshKeysDetailedSpy).not.toHaveBeenCalled();
+    expect(loadKeySpy).not.toHaveBeenCalled();
+  });
+
+  it("the port is range-checked by the schema", () => {
+    for (const tool of ["ssh_agent_ensure", "ssh_key_list", "ssh_key_load"]) {
+      const port = getTool(tool).schema.port as ZodLike;
+      expect(port.safeParse(0).success).toBe(false);
+      expect(port.safeParse(65536).success).toBe(false);
+      expect(port.safeParse(22).success).toBe(true);
+    }
+  });
+
+  it("the host description says IdentityAgent replaces SSH_AUTH_SOCK, and what happens when it is dead", () => {
+    const host = getTool("ssh_agent_ensure").schema.host as { description?: string };
+    expect(host.description).toContain("the only agent");
+    expect(host.description).toContain("does not answer");
+    expect(host.description).not.toContain("offer first");
   });
 });

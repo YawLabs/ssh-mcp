@@ -89,6 +89,11 @@ const OPTION_LINES = [
   `UserKnownHostsFile ${PROBE_USER_KNOWN_HOSTS}`,
   "GlobalKnownHostsFile /dev/null",
   "UpdateHostKeys no",
+  // Multiplexing and the host-key sources ssh_exec never reads are off too (probeOptions).
+  "ControlMaster no",
+  "ControlPath none",
+  "ControlPersist no",
+  "VerifyHostKeyDNS no",
 ];
 
 describe("probeConfigText", () => {
@@ -99,6 +104,12 @@ describe("probeConfigText", () => {
       "Include ~/.ssh/config",
       "Include /etc/ssh/ssh_config",
     ]);
+  });
+
+  it("adds KnownHostsCommand none only when asked, after the fixed options", () => {
+    expect(probeConfigText([], undefined, false)).not.toContain("KnownHostsCommand");
+    const lines = probeConfigText([], undefined, false, [], true).split("\n").filter(Boolean);
+    expect(lines).toEqual([...OPTION_LINES, "KnownHostsCommand none"]);
   });
 
   it("uses StrictHostKeyChecking yes in strict mode", () => {

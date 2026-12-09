@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Server, utils } from "ssh2";
+import { Server } from "ssh2";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConnectionPool } from "../pool.js";
 import {
@@ -26,6 +26,7 @@ import {
   resolveConfig,
 } from "../ssh.js";
 import { expandSshTokens, PROXY_COMMAND_TOKENS } from "../ssh-config.js";
+import { ed25519KeyPair } from "./helpers/keys.js";
 
 // ---------------------------------------------------------------------------
 // ProxyCommand support, against a REAL ssh2 server reached only through a real
@@ -54,7 +55,7 @@ vi.mock("../diagnose.js", async (importOriginal) => {
   });
 });
 
-const HOST_KEY = utils.generateKeyPairSync("ed25519").private;
+const HOST_KEY = ed25519KeyPair().private;
 
 let workDir = "";
 let bridgeScript = "";
@@ -402,7 +403,12 @@ describe("ProxyCommand failure diagnostics", () => {
 // be driven exactly: a second 'error', an exit Node observed before our own kill.
 describe("ProxyCommand child events (fake child)", () => {
   const realPlatform = process.platform;
+  // Every fake child is closed after its test, so none stays in the module's `live` set: the
+  // exit hook each fresh module installs would otherwise signal the made-up PID 4242 -- a
+  // real process group on a POSIX machine -- when the test worker exits.
+  const fakeChildren: import("node:events").EventEmitter[] = [];
   afterEach(() => {
+    for (const c of fakeChildren.splice(0)) c.emit("close", null, "SIGTERM");
     Object.defineProperty(process, "platform", { value: realPlatform, configurable: true });
     vi.doUnmock("node:child_process");
     vi.resetModules();
@@ -419,6 +425,7 @@ describe("ProxyCommand child events (fake child)", () => {
       stderr: new PassThrough(),
       kill: () => true,
     });
+    fakeChildren.push(child);
     vi.resetModules();
     vi.doMock("node:child_process", async (importOriginal) => ({
       ...(await importOriginal<typeof import("node:child_process")>()),
@@ -449,6 +456,50 @@ describe("ProxyCommand child events (fake child)", () => {
     child.emit("close", 1, null);
     expect(isProxyCommandError(await pending.catch((e: unknown) => e))).toBe(true);
     expect(spawned.map((s) => s.command)).toEqual(["relay"]);
+  });
+
+  it("on POSIX, the exit backstop follows SIGTERM with SIGKILL for a group still alive", async () => {
+    // A relay that ignores SIGTERM (SIG_IGN inherited across exec, a wrapper trapping TERM)
+    // outlived ssh-mcp: killProxyTree's SIGKILL escalation is an unref'd 2s timer, and the
+    // process exits long before it -- the exit hook is the last moment there is.
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+    const { mod, child } = await loadWithFakeSpawn();
+    const pending = mod.connectViaProxyCommand({ host: "x", port: 22, username: "u", password: "p" }, "relay");
+    const signals: Array<[number, string | number | undefined]> = [];
+    const killSpy = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      signals.push([pid, signal]);
+      return true; // every group still alive, as with a TERM-ignoring relay
+    });
+    try {
+      mod.killLiveProxyTreesSync();
+    } finally {
+      killSpy.mockRestore();
+    }
+    expect(signals.filter(([pid]) => pid === -4242).map(([, s]) => s)).toEqual(["SIGTERM", 0, "SIGKILL"]);
+    child.emit("exit", null, "SIGKILL");
+    child.emit("close", null, "SIGKILL");
+    await pending.catch(() => {});
+  });
+
+  it("on POSIX, the exit backstop sends no SIGKILL to a group that is already gone", async () => {
+    Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+    const { mod, child } = await loadWithFakeSpawn();
+    const pending = mod.connectViaProxyCommand({ host: "x", port: 22, username: "u", password: "p" }, "relay");
+    const signals: Array<string | number | undefined> = [];
+    const killSpy = vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
+      signals.push(signal);
+      if (signal === 0) throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+      return true;
+    });
+    try {
+      mod.killLiveProxyTreesSync();
+    } finally {
+      killSpy.mockRestore();
+    }
+    expect(signals).toEqual(["SIGTERM", 0]);
+    child.emit("exit", 0, null);
+    child.emit("close", 0, null);
+    await pending.catch(() => {});
   });
 
   it("on Windows, a child still running is taskkill'ed with its tree", async () => {
@@ -823,7 +874,7 @@ setInterval(() => {}, 1e6);
     const onUncaught = (e: unknown) => uncaught.push(e);
     process.on("uncaughtException", onUncaught);
     try {
-      const encrypted = utils.generateKeyPairSync("ed25519", { passphrase: "pw", cipher: "aes256-cbc", rounds: 16 });
+      const encrypted = ed25519KeyPair({ passphrase: "pw", cipher: "aes256-cbc", rounds: 16 });
       for (const privateKey of ["garbage, not a key", encrypted.private]) {
         const err = await connectViaProxyCommand(
           { host: "x", port: server.port, username: "u", privateKey },

@@ -98,11 +98,13 @@ describe("exec channel errors", () => {
 
 describe("exec exit status", () => {
   it("captures signal name and returns code=-1 when the channel closes signal-only", async () => {
-    // ssh2 emits close(code, signal). Signal-only close has code=null.
-    const client = fakeClient({ code: null, signal: "TERM" });
+    // ssh2 emits close(code, signal). Signal-only close has code=null, and the signal
+    // arrives SIG-prefixed: ssh2 1.17 sets exit.signal = `SIG${name}` from the wire's bare
+    // name (client.js), which connect-settle.test.ts pins against a real ssh2 server.
+    const client = fakeClient({ code: null, signal: "SIGTERM" });
     const result = await exec(client, "killed-cmd");
     expect(result.code).toBe(-1);
-    expect(result.signal).toBe("TERM");
+    expect(result.signal).toBe("SIGTERM");
   });
 
   it("uses code=0 (not -1) when the channel closes with a real zero exit", async () => {
@@ -136,6 +138,7 @@ describe("exec timeout", () => {
     } as any;
 
     await expect(exec(client, "sleep 60", 50)).rejects.toThrow(/timed out/);
+    // stream.signal() takes the BARE name (ssh2 adds nothing); only the close event's is prefixed.
     expect(signalCalledWith).toBe("TERM");
     expect(closeCalled).toBe(true);
   });

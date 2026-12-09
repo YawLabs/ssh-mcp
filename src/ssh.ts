@@ -39,6 +39,7 @@ import {
   knownHostsFilesFromSshGAsync,
   knownHostsLookupArgs,
   knownHostsSpellings,
+  type RunArgsResult,
   runArgs,
   runArgsAsync,
   type SshGTarget,
@@ -73,7 +74,10 @@ export interface ExecResult {
   stdoutTruncated?: boolean;
   /** True when stderr was truncated at the byte cap. */
   stderrTruncated?: boolean;
-  /** Signal name (e.g. "TERM") if the remote channel closed via signal instead of exit. */
+  /**
+   * Signal name if the remote channel closed via signal instead of exit, as ssh2 reports
+   * it: SIG-prefixed ("SIGTERM", "SIGKILL"), not the bare name on the wire.
+   */
   signal?: string;
 }
 
@@ -112,7 +116,14 @@ export type HostKeyRejectionReason =
    * diagnose.ts). Refused whatever the mode: OpenSSH would look the host up under it,
    * and treating it as unknown would accept any key for a host that may be pinned.
    */
-  | "host-key-alias-unusable";
+  | "host-key-alias-unusable"
+  /**
+   * `ssh -G` ran and failed for this host (a bad option, a timeout), so its ssh_config --
+   * UserKnownHostsFile, HostKeyAlias -- could not be read, and the default known_hosts
+   * files have no entry. Refused whatever the mode: the host may well be pinned where
+   * the unread config says, and treating it as unknown would accept any key.
+   */
+  | "ssh-config-unreadable";
 
 export interface HostKeyRejection {
   reason: HostKeyRejectionReason;
@@ -197,9 +208,58 @@ export interface ResolvedConfig {
 // as -l / -p (sshGArgs), and the answer depends on them -- `Match user deploy` hands
 // deploy its own IdentityFile / ProxyJump, and IdentityAgent's %r / %p expand with them.
 // A host-only key gave every user the answer computed for whoever asked first.
+//
+// Both maps are BOUNDED (SSH_CONFIG_MEMO_MAX, oldest-used out first) and an expired
+// failure is deleted when it is next read: host, user and port are caller input, so an
+// agent sweeping ports or hosts would otherwise grow them for the life of the process.
 const SSH_CONFIG_FAILURE_TTL_MS = 30_000;
+const SSH_CONFIG_MEMO_MAX = 512;
 const sshConfigCache = new Map<string, SshConfigResult>();
-const sshConfigFailures = new Map<string, number>();
+/**
+ * `unreadable`: set when `ssh -G` RAN and failed (see sshGUnreadable), as opposed to ssh
+ * not being installed. resolveConfig then fails the host-key check closed for that host.
+ */
+const sshConfigFailures = new Map<string, { at: number; unreadable?: string }>();
+
+/** Insert or refresh `key` as the most recently used entry, evicting the oldest past `max`. */
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next();
+    if (oldest.done) break;
+    map.delete(oldest.value);
+  }
+}
+
+/**
+ * Why `ssh -G` could not be used although ssh RAN: it exited non-zero (a bad option, an
+ * unreadable Include), our timeout killed it (a slow `Match exec`), a signal killed it or
+ * it overflowed runArgs' 1 MB buffer. Undefined otherwise -- above all for a spawn failure
+ * (ENOENT, ssh is not installed), where there is no ssh_config to honour and the default
+ * known_hosts files under the caller's name are the right lookup, as before.
+ *
+ * A signal or buffer kill carries no exit code and no timeout note (runArgs, diagnose.ts),
+ * so they are recognised by the text Node leaves: "Command failed: ..." is the message of
+ * a child that RAN (a spawn error reads "spawnSync ssh ENOENT"), ENOBUFS / "maxBuffer
+ * length exceeded" name the overflow, and an output of a megabyte or more can only be one.
+ * Narrow on purpose: an exit-code-less failure with other text keeps the fallback.
+ */
+function sshGUnreadable(result: RunArgsResult): string | undefined {
+  const out = result.stdout;
+  const ranAndDied =
+    /\btimed out after\b/.test(out) ||
+    /^Command failed:/.test(out.trimStart()) ||
+    /\bENOBUFS\b|maxBuffer length exceeded/.test(out) ||
+    out.length >= 1024 * 1024;
+  if (typeof result.exitCode !== "number" && !ranAndDied) return undefined;
+  const first = result.stdout
+    .split("\n")
+    .map((l) => l.trim())
+    .find(Boolean);
+  const reason = first ?? `exit status ${result.exitCode}`;
+  return reason.length > 200 ? `${reason.slice(0, 200)}...` : reason;
+}
 
 /** Test-only: drop memoized `ssh -G` results so a suite can vary ssh_config. */
 export function clearSshConfigCache(): void {
@@ -216,19 +276,36 @@ function sshConfigKey(host: string, target: SshGTarget): string {
 /** The memoized answer for `key`: a result, null for a failure still inside its TTL, or undefined (ask). */
 function sshConfigMemo(key: string): SshConfigResult | null | undefined {
   const cached = sshConfigCache.get(key);
-  if (cached) return cached;
-  const failedAt = sshConfigFailures.get(key);
-  if (failedAt !== undefined && Date.now() - failedAt < SSH_CONFIG_FAILURE_TTL_MS) return null;
+  if (cached) {
+    setBounded(sshConfigCache, key, cached, SSH_CONFIG_MEMO_MAX); // most recently used
+    return cached;
+  }
+  const failed = sshConfigFailures.get(key);
+  if (failed !== undefined) {
+    if (Date.now() - failed.at < SSH_CONFIG_FAILURE_TTL_MS) return null;
+    sshConfigFailures.delete(key);
+  }
   return undefined;
 }
 
-function rememberSshConfig(key: string, result: SshConfigResult | null): void {
-  if (result) {
-    sshConfigCache.set(key, result);
+function rememberSshConfig(key: string, outcome: SshConfigOutcome): void {
+  if (outcome.result) {
+    setBounded(sshConfigCache, key, outcome.result, SSH_CONFIG_MEMO_MAX);
     sshConfigFailures.delete(key);
   } else {
-    sshConfigFailures.set(key, Date.now());
+    setBounded(
+      sshConfigFailures,
+      key,
+      { at: Date.now(), ...(outcome.unreadable !== undefined ? { unreadable: outcome.unreadable } : {}) },
+      SSH_CONFIG_MEMO_MAX,
+    );
   }
+}
+
+/** One `ssh -G` lookup: the parsed answer, or null and -- when ssh ran and failed -- why. */
+interface SshConfigOutcome {
+  result: SshConfigResult | null;
+  unreadable?: string;
 }
 
 // SYNC, and deliberately left so: resolveConfig() is synchronous and called from a dozen
@@ -242,9 +319,14 @@ function resolveFromSshConfig(host: string, target: SshGTarget = {}): SshConfigR
   const key = sshConfigKey(host, target);
   const memo = sshConfigMemo(key);
   if (memo !== undefined) return memo;
-  const result = resolveFromSshConfigUncached(host, target);
-  rememberSshConfig(key, result);
-  return result;
+  const outcome = resolveFromSshConfigUncached(host, target);
+  rememberSshConfig(key, outcome);
+  return outcome.result;
+}
+
+/** Why the memoized `ssh -G` for this lookup ran and failed, if it did (see sshGUnreadable). */
+function sshConfigUnreadable(host: string, target: SshGTarget): string | undefined {
+  return sshConfigFailures.get(sshConfigKey(host, target))?.unreadable;
 }
 
 // Validate before spawning, and put `--` before the host as well: a host such as
@@ -255,23 +337,23 @@ function sshGHostIsArgvSafe(host: string): boolean {
   return isValidHostname(bare.includes(":") ? `[${bare}]` : bare);
 }
 
-function resolveFromSshConfigUncached(host: string, target: SshGTarget): SshConfigResult | null {
-  if (!sshGHostIsArgvSafe(host)) return null;
+function resolveFromSshConfigUncached(host: string, target: SshGTarget): SshConfigOutcome {
+  if (!sshGHostIsArgvSafe(host)) return { result: null };
   // runArgs never throws (it folds every spawn failure into ok:false) and the
   // parser is pure string work, so there is nothing here to catch.
-  const { stdout, ok } = runArgs("ssh", sshGArgs(host, target));
-  if (!ok) return null;
-  const { all, identityFiles } = parseSshConfigOutput(stdout);
-  return sshConfigResult(host, all, identityFiles, knownHostsFilesFromSshG(all));
+  const run = runArgs("ssh", sshGArgs(host, target));
+  if (!run.ok) return { result: null, unreadable: sshGUnreadable(run) };
+  const { all, identityFiles } = parseSshConfigOutput(run.stdout);
+  return { result: sshConfigResult(host, all, identityFiles, knownHostsFilesFromSshG(all)) };
 }
 
 // resolveFromSshConfigUncached without blocking: the same validation, argv and answer.
-async function resolveFromSshConfigAsync(host: string, target: SshGTarget): Promise<SshConfigResult | null> {
-  if (!sshGHostIsArgvSafe(host)) return null;
-  const { stdout, ok } = await runArgsAsync("ssh", sshGArgs(host, target));
-  if (!ok) return null;
-  const { all, identityFiles } = parseSshConfigOutput(stdout);
-  return sshConfigResult(host, all, identityFiles, await knownHostsFilesFromSshGAsync(all));
+async function resolveFromSshConfigAsync(host: string, target: SshGTarget): Promise<SshConfigOutcome> {
+  if (!sshGHostIsArgvSafe(host)) return { result: null };
+  const run = await runArgsAsync("ssh", sshGArgs(host, target));
+  if (!run.ok) return { result: null, unreadable: sshGUnreadable(run) };
+  const { all, identityFiles } = parseSshConfigOutput(run.stdout);
+  return { result: sshConfigResult(host, all, identityFiles, await knownHostsFilesFromSshGAsync(all)) };
 }
 
 // One `ssh -G` lookup in flight per argv, so a burst of acquires of one host shares a spawn.
@@ -283,10 +365,10 @@ function warmSshConfigEntry(host: string, target: SshGTarget): Promise<SshConfig
   if (memo !== undefined) return Promise.resolve(memo);
   let inFlight = sshConfigInFlight.get(key);
   if (!inFlight) {
-    inFlight = resolveFromSshConfigAsync(host, target).then((result) => {
-      rememberSshConfig(key, result);
+    inFlight = resolveFromSshConfigAsync(host, target).then((outcome) => {
+      rememberSshConfig(key, outcome);
       sshConfigInFlight.delete(key);
-      return result;
+      return outcome.result;
     });
     sshConfigInFlight.set(key, inFlight);
   }
@@ -805,16 +887,21 @@ async function cachedKnownHostTypes(
   const cacheKey = `${hosts.join(" ")}:${port ?? ""}:${sources.hostKeyAlias ?? ""}:${fileKey}`;
   const now = Date.now();
   const hit = knownHostTypeCache.get(cacheKey);
-  if (hit && now - hit.at < KNOWN_HOST_TYPE_TTL_MS) return hit.types;
+  if (hit && now - hit.at < KNOWN_HOST_TYPE_TTL_MS) {
+    // Refresh recency (not the TTL clock): the memo is bounded least-recently-used.
+    setBounded(knownHostTypeCache, cacheKey, hit, SSH_CONFIG_MEMO_MAX);
+    return hit.types;
+  }
+  if (hit) knownHostTypeCache.delete(cacheKey);
   const targets = verifierTargets(hosts, port, sources.hostKeyAlias);
   const lookups: KnownHostsLookupCache = new Map();
-  let entries = (
+  let entries: KnownHostEntry[] = decidingEntries(
     await readKnownHostsTargetsAsync(
       targets.map((t) => t[0]),
       sources.files,
       lookups,
-    )
-  ).flatMap((r) => r.entries);
+    ),
+  );
   if (entries.length === 0) {
     entries = (
       await readKnownHostsTargetsAsync(
@@ -825,7 +912,7 @@ async function cachedKnownHostTypes(
     ).flatMap((r) => r.entries);
   }
   const types = [...new Set(entries.map((e) => e.type))];
-  knownHostTypeCache.set(cacheKey, { at: now, types });
+  setBounded(knownHostTypeCache, cacheKey, { at: now, types }, SSH_CONFIG_MEMO_MAX);
   return types;
 }
 
@@ -844,11 +931,15 @@ async function cachedKnownHostTypes(
 // call. Only hosts a user (or ssh-keyscan) put into known_hosts out of band get MITM
 // protection. Set SSH_MCP_STRICT_HOSTKEYS=1 to require an entry.
 //
-// Checks known_hosts under both the user-supplied host (e.g. a ssh_config alias) and
-// the resolved hostname, matching OpenSSH's CheckHostIP behavior -- unless ssh_config
-// sets HostKeyAlias, which OpenSSH looks up INSTEAD of every name. For a non-22 port
-// only the `[host]:port` entries can reject; a bare-host entry can only accept (see
-// the comment inside buildHostVerifier).
+// Looks the host up under the resolved HostName and, as a FALLBACK only, under the
+// user-supplied host (e.g. a ssh_config alias) -- unless ssh_config sets HostKeyAlias,
+// which OpenSSH looks up INSTEAD of every name. OpenSSH itself looks up the HostName
+// alone (CheckHostIP adds the host's IP address, never the alias); the alias is still
+// consulted because ssh_known_hosts_fix once recorded entries under it, but only when
+// the HostName has no entry of its own (decidingEntries), so a leftover alias line
+// cannot accept a key the HostName's entry contradicts. For a non-22 port only the
+// `[host]:port` entries can reject; a bare-host entry can only accept (see the comment
+// inside buildHostVerifier).
 // isStrictHostKeyMode lives in diagnose.ts so the ssh_test / ssh_diagnose probe
 // can honour it too (diagnose.ts cannot import this module); re-exported here.
 // keyscanCommand lives in diagnose.ts (one implementation for both modules) and
@@ -869,12 +960,31 @@ function verifierTargets(hosts: ReadonlyArray<string>, port: number | undefined,
   return hosts.map((h) => knownHostsSpellings(h, port)).filter((t) => t.length > 0);
 }
 
+/**
+ * The authoritative entries that decide, from one lookup per verifier host (in
+ * verifierTargets order). resolveConfig orders the verifier hosts [caller's host,
+ * resolved HostName], and the HostName is the name OpenSSH looks up: its entries, when
+ * it has any, decide alone. The caller's alias decides only when the HostName has
+ * none. Taking the union instead let a stale alias line accept a key the HostName's own
+ * entry rejects. With one host (no `ssh -G`, a HostKeyAlias, or alias == HostName)
+ * this is simply that host's entries.
+ */
+function decidingEntries<E>(perTarget: ReadonlyArray<{ target: string; entries: E[] }>): Array<E & { target: string }> {
+  for (let i = perTarget.length - 1; i >= 0; i--) {
+    const { target, entries } = perTarget[i];
+    if (entries.length > 0) return entries.map((e) => ({ ...e, target }));
+  }
+  return [];
+}
+
 function buildHostVerifier(
   hosts: ReadonlyArray<string>,
   port: number | undefined,
   rejection: { current: HostKeyRejection | null },
   remediation: { host: string; port: number | undefined },
   sources: { files: KnownHostsFiles; hostKeyAlias?: string } = { files: defaultKnownHostsFiles() },
+  /** Why `ssh -G` ran and failed for this host (sshGUnreadable): an unknown host is then refused. */
+  sshConfigFailure?: string,
 ): (key: Buffer, verify: (valid: boolean) => void) => void {
   const strict = isStrictHostKeyMode();
   const alias = sources.hostKeyAlias;
@@ -927,14 +1037,13 @@ function buildHostVerifier(
     // host costs no extra spawns. `lookups` lives for this one handshake.
     const problems: string[] = [];
     const lookups: KnownHostsLookupCache = new Map();
-    const known: Array<KnownHostEntry & { target: string }> = (
-      await readKnownHostsTargetsAsync(
-        targets.map((t) => t[0]),
-        files,
-        lookups,
-        problems,
-      )
-    ).flatMap(({ target, entries }) => entries.map((e) => ({ ...e, target })));
+    const authoritative = await readKnownHostsTargetsAsync(
+      targets.map((t) => t[0]),
+      files,
+      lookups,
+      problems,
+    );
+    const known: Array<KnownHostEntry & { target: string }> = decidingEntries(authoritative);
     if (known.length === 0) {
       const fallback = (
         await readKnownHostsTargetsAsync(
@@ -945,6 +1054,17 @@ function buildHostVerifier(
         )
       ).flatMap((r) => r.entries);
       if (fallback.some((e) => e.key.equals(key))) return true;
+      // Fails CLOSED whatever the mode: the host's ssh_config exists and could not be
+      // read, so "unknown" here may be a host pinned in a UserKnownHostsFile or under a
+      // HostKeyAlias we never saw. The default files were read and pinned nothing.
+      if (sshConfigFailure !== undefined) {
+        const subject = remediation.host === hosts[0] ? hosts[0] : `${hosts[0]} (${remediation.host})`;
+        rejection.current = {
+          reason: "ssh-config-unreadable",
+          message: `\`ssh -G ${hosts[0]}\` failed (${sshConfigFailure}), so the ssh_config for ${subject} -- its UserKnownHostsFile, HostKeyAlias and ProxyJump -- could not be read, and the default known_hosts files have no entry for ${label}. The host key cannot be checked, so the connection is refused. Fix the ssh_config error (run: ssh -G ${hosts[0]}), or add the key: ${keyscan}`,
+        };
+        return false;
+      }
       if (strict) {
         const unread = problems.length > 0 ? ` (Could not read: ${problems.join("; ")}.)` : "";
         rejection.current = {
@@ -975,7 +1095,13 @@ function buildHostVerifier(
     //
     // And the exact FILE: `ssh-keygen -R` edits ~/.ssh/known_hosts unless told otherwise,
     // so an entry in known_hosts2 or the global file needs its `-f`.
-    const sameType = known.filter((e) => e.type === offered);
+    //
+    // And EVERY name's stale same-type entry, not only the deciding one's: once the
+    // HostName's line is removed, a stale line under the alias decides next and refuses
+    // the host again. A line that matches the offered key is no stale line.
+    const sameType = authoritative
+      .flatMap(({ target, entries }) => entries.map((e) => ({ ...e, target })))
+      .filter((e) => e.type === offered && !e.key.equals(key));
     const removal = [
       ...new Set(
         (sameType.length > 0 ? sameType : known).map((e) => `ssh-keygen -R "${e.target}"${knownHostsFileFlag(e.file)}`),
@@ -1175,7 +1301,10 @@ export function resolveConfig(
   // Resolve SSH config for the host (hostname aliases, user, port, identity files, proxy)
   // with the caller's own username and port, as `ssh -l user -p port host` would: a
   // `Match user` block and the %r / %p in IdentityAgent depend on them.
-  const sshConfig = resolveFromSshConfig(config.host, { user: config.username || undefined, port: config.port });
+  const sshGTarget = { user: config.username || undefined, port: config.port };
+  const sshConfig = resolveFromSshConfig(config.host, sshGTarget);
+  // ssh RAN and failed (not "ssh is not installed"): the verifier fails closed, see buildHostVerifier.
+  const sshConfigFailure = sshConfig ? undefined : sshConfigUnreadable(config.host, sshGTarget);
 
   const port = config.port || (sshConfig ? Number.parseInt(sshConfig.port, 10) : 22);
   // Dedupe on the unbracketed form, not the raw string: `ssh -G '[::1]'` answers
@@ -1213,7 +1342,14 @@ export function resolveConfig(
     username: config.username || sshConfig?.user || process.env.USER || process.env.USERNAME || "root",
     keepaliveInterval: 15_000,
     keepaliveCountMax: 3,
-    hostVerifier: buildHostVerifier(verifierHosts, port, hostKeyRejection, { host: dialHost, port }, knownHosts),
+    hostVerifier: buildHostVerifier(
+      verifierHosts,
+      port,
+      hostKeyRejection,
+      { host: dialHost, port },
+      knownHosts,
+      sshConfigFailure,
+    ),
   };
 
   // ProxyCommand, expanded now (not at dial time) so the pool key can fold in the exact
@@ -1587,9 +1723,10 @@ const NETWORK_CODE_IN_MESSAGE = new RegExp(`\\b(?:${[...NETWORK_ERROR_CODES].joi
  * that tag is read FIRST: it is the only thing that tells an agent socket that
  * refused (`level: "agent"`, possibly with code ECONNREFUSED or ENOENT) from a server
  * that refused (`level: "client-socket"`). ssh2 tries the agent last, after any key
- * file, and our config enables nothing after it, so an agent-level error means
- * authentication has already failed -- connectRaw rejects on it, ahead of ssh2's own
- * "All configured authentication methods failed". Codes and message text are the
+ * file, and our config enables nothing after it, so an agent-level error that ends a
+ * dial means authentication failed -- settleConnection waits past it (ssh2 may still
+ * succeed with the next agent key) and, if ssh2 then gives up, rejects with it rather
+ * than ssh2's generic "All configured authentication methods failed". Codes and message text are the
  * fallback for errors that carry no level (a ProxyJump channel failure, a
  * privateKey ssh2 could not parse, an error built elsewhere).
  */
@@ -1865,16 +2002,109 @@ export async function formatDiagnostics(
   }
 }
 
+/** Message of the error a dial settles with when the transport closes before `ready` with no error of its own. */
+export const CLOSED_BEFORE_HANDSHAKE_MESSAGE = "Connection closed before the SSH handshake completed";
+
+/**
+ * True for an error ssh2 emits and then RECOVERS from by trying the next key or method:
+ * an agent that failed to connect or sign (`level: "agent"`, followed by tryNextAuth /
+ * tryNextAgentKey in ssh2 1.17 lib/client.js), or a local key that failed to sign
+ * (`level: "client-authentication"`, "Error signing data with key" / "Error while signing
+ * with key", followed by tryNextAuth). ssh2's own terminal auth error, "All configured
+ * authentication methods failed", carries the same level and is NOT recoverable: ssh2
+ * ends the connection right after it.
+ */
+function isRecoverableAuthError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const { level, message } = err as { level?: unknown; message?: unknown };
+  if (level === "agent") return true;
+  return (
+    level === "client-authentication" &&
+    typeof message === "string" &&
+    !message.startsWith("All configured authentication methods failed")
+  );
+}
+
+/**
+ * Starts `client` (via `start`, which calls client.connect) and settles once: resolve on
+ * `ready`, reject on a terminal error or on `close` before `ready`. Shared by connectRaw
+ * and connectWithProxy's tunnel, which used to settle on `ready` / the FIRST `error` only:
+ *
+ * - A recoverable auth error (isRecoverableAuthError) does not settle. ssh2 goes on to the
+ *   next agent key or method and can still reach `ready` -- OpenSSH connects there too.
+ *   Rejecting on it reported an auth failure for a connection ssh2 then completed, and left
+ *   that authenticated Client open with nobody holding it. If authentication does fail in
+ *   the end, the rejection carries the FIRST recoverable error (the specific cause, e.g.
+ *   "Failed to connect to agent") rather than ssh2's generic "All configured authentication
+ *   methods failed" -- but only when the terminal error IS that auth failure: a non-auth
+ *   error, or a bare close, settles as itself (a network failure, below).
+ * - `close` before `ready` rejects. A server that sends its banner and then closes makes
+ *   ssh2 emit `close` with no error ("Connection lost before handshake" fires only BEFORE a
+ *   banner) and clear its own readyTimeout, so nothing else would ever settle the dial.
+ *   Tagged `level: "client-socket"` so classifySshFailure calls it a network failure.
+ * - Every rejection ends the client, so a failed dial leaves nothing open.
+ *
+ * The listeners stay attached after settling: a later `error` must never be unhandled.
+ */
+function settleConnection(client: Client, start: () => void, onFail?: () => void): Promise<Client> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let recovered: unknown;
+    const fail = (terminal: unknown) => {
+      if (settled) return;
+      settled = true;
+      try {
+        client.end();
+      } catch {
+        // already ended
+      }
+      onFail?.();
+      // Only ssh2's own terminal auth failure is replaced by the earlier, specific cause.
+      // A bare close (the socket dropped mid-auth, a server reset) is a network failure
+      // even after a recoverable agent error: reporting that agent error made
+      // classifySshFailure diagnose a network drop as an auth problem.
+      const terminalIsAuth =
+        typeof terminal === "object" &&
+        terminal !== null &&
+        (terminal as { level?: unknown }).level === "client-authentication";
+      if (recovered !== undefined && terminalIsAuth) {
+        reject(recovered);
+        return;
+      }
+      reject(
+        terminal ?? Object.assign(new Error(CLOSED_BEFORE_HANDSHAKE_MESSAGE), { level: "client-socket" as const }),
+      );
+    };
+    client
+      .on("ready", () => {
+        if (settled) return;
+        settled = true;
+        resolve(client);
+      })
+      .on("error", (err) => {
+        if (settled) return;
+        if (isRecoverableAuthError(err)) {
+          recovered ??= err;
+          return;
+        }
+        fail(err);
+      })
+      .on("close", () => fail(undefined));
+    // ssh2 validates the config inside connect() itself, so a bad one ("Cannot parse
+    // privateKey") throws synchronously before any event can fire.
+    try {
+      start();
+    } catch (err) {
+      fail(err);
+    }
+  });
+}
+
 // Connects with the exact ConnectConfig as given — no hostVerifier is applied unless the
 // caller supplied one. Use connect() for known_hosts-verified connections.
 export function connectRaw(connectConfig: ConnectConfig): Promise<Client> {
-  return new Promise((resolve, reject) => {
-    const client = new Client();
-    client
-      .on("ready", () => resolve(client))
-      .on("error", (err) => reject(err))
-      .connect(connectConfig);
-  });
+  const client = new Client();
+  return settleConnection(client, () => client.connect(connectConfig));
 }
 
 /** One hop of a ProxyJump chain, split into the fields `resolveConfig` accepts. */
@@ -1920,8 +2150,10 @@ function parsePort(text: string): number | undefined {
  *     password-style "user@domain@host" spelling keeps the trailing host).
  *   - brackets come off FIRST, so only a ":port" that follows "]" is a port. A
  *     BARE IPv6 literal is all colons and no port -- never split it.
- *   - a ":" suffix that is not a valid port number is left as part of the host, so
- *     a typo fails loudly instead of quietly dialing somewhere else.
+ *   - on an unbracketed host, a ":" suffix that is not a valid port number is left
+ *     as part of the host, so a typo fails loudly instead of quietly dialing
+ *     somewhere else. After a "]", anything but a valid ":port" keeps the whole text
+ *     as the host the same way.
  */
 export function parseJumpSpec(spec: string): JumpHop[] {
   const hops: JumpHop[] = [];
@@ -1950,10 +2182,21 @@ function parseJumpHop(piece: string): JumpHop | null {
     const close = host.indexOf("]");
     // Unterminated bracket: leave the string alone rather than guess. It will fail
     // `isValidHostname` downstream, which is the correct outcome for a malformed spec.
+    // Anything after the `]` other than a valid `:port` (`[::1]junk`, `[::1]:abc`,
+    // `[::1]:0`, a bare `[::1]:`) leaves the WHOLE text as the host, which
+    // isValidSshHost refuses -- dropping the suffix would quietly dial port 22, the same
+    // reasoning as the unbracketed `host:notaport` case below.
     if (close !== -1) {
       const after = host.slice(close + 1);
-      host = host.slice(1, close);
-      if (after.startsWith(":")) port = parsePort(after.slice(1));
+      if (after === "") {
+        host = host.slice(1, close);
+      } else if (after.startsWith(":")) {
+        const parsed = parsePort(after.slice(1));
+        if (parsed !== undefined) {
+          port = parsed;
+          host = host.slice(1, close);
+        }
+      }
     }
   } else if (host.indexOf(":") !== -1 && host.indexOf(":") === host.lastIndexOf(":")) {
     // Exactly one colon -> host:port. Two or more means a bare IPv6 literal, which
@@ -2004,7 +2247,30 @@ export interface JumpHopSource {
 }
 
 /**
- * `visited` is internal recursion state: the `host:port` of every hop already on
+ * A dial's identity on a jump chain: the resolved `user@host:port` plus the route it
+ * is reached by (its ProxyJump, else its ProxyCommand). The recursion below is a pure
+ * function of that route, so a repeat of this key on one chain is a loop that would
+ * never end -- and nothing short of a repeat is. Keyed on `host:port` alone, one
+ * private address reached twice through different bastions (overlapping RFC 1918
+ * space: 10.0.0.5 behind gw-a, and a different 10.0.0.5 behind gw-b) was refused as a
+ * loop that ssh itself connects through.
+ *
+ * Every field here is also in the pool key (pool.ts poolKey), so two dials the pool
+ * would coalesce always share this key: the loop check fires before a hop acquire
+ * could join an in-flight dial of its own ancestor and wait on itself.
+ */
+function jumpChainKey(resolved: ResolvedConfig): string {
+  const cc = resolved.connectConfig;
+  const route = resolved.proxyJump
+    ? `j:${resolved.proxyJump}`
+    : resolved.proxyCommand
+      ? `c:${resolved.proxyCommand}`
+      : "";
+  return JSON.stringify([String(cc.username ?? ""), String(cc.host), cc.port ?? 22, route]);
+}
+
+/**
+ * `visited` is internal recursion state: the jumpChainKey of every dial already on
  * this chain, target included. `ssh -G` catches a self-referential ProxyJump
  * ("jumphost loop via bastion") but not a cycle of two or more hosts (`Host a`
  * ProxyJump b / `Host b` ProxyJump a), which used to recurse until "Maximum call
@@ -2064,7 +2330,7 @@ export async function connectWithProxy(
     });
   }
   const chain = new Set(visited);
-  chain.add(`${resolved.connectConfig.host}:${resolved.connectConfig.port ?? 22}`);
+  chain.add(jumpChainKey(resolved));
 
   // OpenSSH visits a ProxyJump list left to right, so the LAST hop is the one
   // adjacent to the target -- it is the client that opens the forwarded channel
@@ -2089,8 +2355,8 @@ export async function connectWithProxy(
   if (hops.length > 1) {
     jumpResolved.proxyJump = hops.slice(0, -1).map(formatJumpHop).join(",");
   }
-  const jumpKey = `${jumpResolved.connectConfig.host}:${jumpResolved.connectConfig.port ?? 22}`;
-  if (chain.has(jumpKey)) {
+  // Keyed only once the hop's route is final (the explicit chain above).
+  if (chain.has(jumpChainKey(jumpResolved))) {
     throw new Error(`ProxyJump loop via ${jumpLabel}: it is already on this connection's jump chain`);
   }
   // `chain` holds the target PLUS every hop so far, so it is one larger than the hop
@@ -2143,12 +2409,12 @@ export async function connectWithProxy(
   //
   // A pooled hop is shared, so this target lets go of its reference instead of ending
   // it, and exactly once: ssh2 emits close after error, and a second release would steal
-  // a sibling target's reference.
+  // a sibling target's reference. A private hop is ended exactly once too.
   let jumpReleased = false;
   const endJump = () => {
+    if (jumpReleased) return;
+    jumpReleased = true;
     if (hopSource) {
-      if (jumpReleased) return;
-      jumpReleased = true;
       hopSource.release(jumpClient);
       return;
     }
@@ -2186,34 +2452,37 @@ export async function connectWithProxy(
     }
   });
 
-  // Connect through the tunnel
-  return new Promise((resolve, reject) => {
-    const client = new Client();
-    client
-      .on("ready", () => resolve(client))
-      .on("error", (err) => {
-        endJump();
-        reject(err);
-      })
-      .on("close", () => {
-        endJump();
-      });
-    // ssh2 validates the config inside connect() itself, so a bad one ("Cannot parse
-    // privateKey") throws synchronously before any event can fire. Neither handler
-    // above runs then: without this teardown the throw still rejects, but the
-    // forwarded channel and the bastion connection behind it stay open.
-    try {
-      client.connect({ ...resolved.connectConfig, sock: stream });
-    } catch (err) {
+  // Connect through the tunnel. settleConnection decides when the dial is over (see it):
+  // a recoverable agent error keeps the hop, a close before `ready` rejects. On failure
+  // the forwarded channel is closed too -- a synchronous connect() throw ("Cannot parse
+  // privateKey") fires no event, and without that the channel and the bastion connection
+  // behind it stayed open.
+  const client = new Client();
+  let ready = false;
+  client
+    .on("ready", () => {
+      ready = true;
+    })
+    // After ready, an error or close on the target lets go of the hop: the documented
+    // "jump connections close with the target". Before ready, settleConnection's onFail does.
+    .on("error", () => {
+      if (ready) endJump();
+    })
+    .on("close", () => {
+      endJump();
+    });
+  return settleConnection(
+    client,
+    () => client.connect({ ...resolved.connectConfig, sock: stream }),
+    () => {
       try {
         stream.close?.();
       } catch {
         // channel already gone
       }
       endJump();
-      reject(err);
-    }
-  });
+    },
+  );
 }
 
 /**
@@ -2657,7 +2926,18 @@ function sftpRead(
 export const DEFAULT_MAX_READ_BYTES = 10 * 1024 * 1024; // 10 MB
 const READ_CHUNK_BYTES = 256 * 1024;
 
-const mb = (bytes: number, digits: number) => (bytes / 1024 / 1024).toFixed(digits);
+/**
+ * A byte count in the largest unit (MB, KB, bytes) that leaves it at least 1, to one
+ * decimal with a trailing ".0" dropped: "10 MB", "3.5 MB", "9.8 KB", "1000 bytes", "1 byte". A cap
+ * below 1 MB used to print as "the 0 MB limit".
+ */
+function formatSize(bytes: number): string {
+  const rounded = (unit: number) => Number((bytes / unit).toFixed(1));
+  // Pick the unit AFTER rounding: 1048566 bytes is 1023.99 KB, which would print "1024 KB".
+  if (bytes >= 1024 * 1024 || rounded(1024) >= 1024) return `${rounded(1024 * 1024)} MB`;
+  if (bytes >= 1024) return `${rounded(1024)} KB`;
+  return bytes === 1 ? "1 byte" : `${bytes} bytes`;
+}
 
 export async function readFile(
   client: Client,
@@ -2670,7 +2950,7 @@ export async function readFile(
     // Cheap early refusal for a file that SAYS it is too big -- no bytes move.
     if (stats.size > maxBytes) {
       throw new Error(
-        `File is ${mb(stats.size, 1)} MB, exceeds ${mb(maxBytes, 0)} MB limit. Read it a page at a time with ssh_read_file's offset and length arguments (byte offsets; the file is ${stats.size} bytes).`,
+        `File is ${formatSize(stats.size)}, exceeds ${formatSize(maxBytes)} limit. Read it a page at a time with ssh_read_file's offset and length arguments (byte offsets; the file is ${stats.size} bytes).`,
       );
     }
     // ...but stat.size is not a bound. /dev/zero, /dev/urandom, a FIFO or a /proc
@@ -2690,7 +2970,7 @@ export async function readFile(
       }
       if (got > maxBytes) {
         throw new Error(
-          `File exceeds the ${mb(maxBytes, 0)} MB limit: more than ${maxBytes} bytes were read although it reported a size of ${stats.size} bytes (a special file such as a device or FIFO, or one still growing). Read it a page at a time with ssh_read_file's offset and length arguments.`,
+          `File exceeds the ${formatSize(maxBytes)} limit: more than ${maxBytes} bytes were read although it reported a size of ${stats.size} bytes (a special file such as a device or FIFO, or one still growing). Read it a page at a time with ssh_read_file's offset and length arguments.`,
         );
       }
       return Buffer.concat(chunks, got).toString("utf8");
@@ -2738,7 +3018,7 @@ export async function readFileRange(
   if (!Number.isSafeInteger(length) || length <= 0) throw new Error(`length must be a positive integer, got ${length}`);
   if (length > maxBytes) {
     throw new Error(
-      `length ${length} exceeds the ${mb(maxBytes, 0)} MB limit for one read. Use a smaller length and page with offset.`,
+      `length ${length} exceeds the ${formatSize(maxBytes)} limit for one read. Use a smaller length and page with offset.`,
     );
   }
   return withSftp(client, `read of ${remotePath}`, timeoutMs, async (sftp) => {
@@ -2868,9 +3148,6 @@ export interface FileStats {
 // code. FAILURE (4) is the catch-all for every errno it has no code for (EIO,
 // ESTALE, ...): an unknown error, never evidence that the target is missing.
 const SFTP_NO_SUCH_FILE = 2;
-// The status-less error ssh2's SFTP cleanupRequests() hands every pending callback when
-// the channel goes away (node_modules/ssh2/lib/protocol/SFTP.js).
-const SSH2_SFTP_CHANNEL_LOST = "No response from server";
 
 /**
  * Two calls, deliberately, because one cannot answer both questions.
@@ -2888,10 +3165,11 @@ const SSH2_SFTP_CHANNEL_LOST = "No response from server";
  * dangling link, or a loop) we fall back to the link's own stats, mark the result
  * `targetResolved: false` so the caller knows the metadata is the link's, and still
  * report it rather than failing the call the way `stat` alone did. Only those two
- * outcomes fall back: any other SFTP status on the target -- PERMISSION_DENIED above
- * all -- and ssh2's status-less lost-channel error are rethrown, because "the target
- * is unreadable" (or "never checked") is not "the target is missing" and used to
- * render identically.
+ * outcomes fall back, and both arrive as the NO_SUCH_FILE status: every other error on
+ * the target is rethrown -- another SFTP status (PERMISSION_DENIED above all) and any
+ * status-less error (ssh2's "No response from server" when the channel is lost, or
+ * anything else that carries no status) -- because "the target is unreadable" (or
+ * "never checked") is not "the target is missing" and used to render identically.
  *
  * For a non-symlink the two calls agree by definition, so nothing changes there.
  */
@@ -2917,16 +3195,12 @@ async function statOn(sftp: SFTPWrapper, remotePath: string): Promise<FileStats>
       targetResolved = true;
     } catch (err) {
       // Dangling or looping symlink (both NO_SUCH_FILE from OpenSSH) -- keep the link's
-      // own stats and report it as an unresolved symlink rather than rejecting. Any
-      // other SFTP status (PERMISSION_DENIED, and the FAILURE catch-all for an I/O
-      // error) is a real failure and propagates. A
-      // lost connection carries NO status: ssh2 fails every pending request with a bare
-      // "No response from server" when the channel closes, so that one is matched by
-      // message and rethrown too -- rendering it as "dangling" would report a missing
-      // target that was never checked. Any other status-less error keeps the fallback.
-      const code = (err as { code?: unknown }).code;
-      if (typeof code === "number" && code !== SFTP_NO_SUCH_FILE) throw err;
-      if (code === undefined && err instanceof Error && err.message === SSH2_SFTP_CHANNEL_LOST) throw err;
+      // own stats and report it as an unresolved symlink rather than rejecting. Anything
+      // else propagates: another SFTP status (PERMISSION_DENIED, the FAILURE catch-all for
+      // an I/O error), and every status-less error -- a lost connection, where ssh2 fails
+      // each pending request with a bare "No response from server", never checked the
+      // target, and rendering it as "dangling" would report a missing target.
+      if ((err as { code?: unknown }).code !== SFTP_NO_SUCH_FILE) throw err;
       targetResolved = false;
     }
   }

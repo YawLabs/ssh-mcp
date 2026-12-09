@@ -5,6 +5,7 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -167,6 +168,43 @@ describe("launcher: findNodeOnPath() vets each candidate's version", () => {
       versions: { "/a/node": [18, 0, 0] },
     });
     expect(find()).toBe("/a/node");
+  });
+
+  it("keeps the floor at Node 18, which nothing the server loads rules out", () => {
+    // A round once raised engines to >=20 because @hono/node-server, a dependency
+    // of the MCP SDK, declares node >=20. But that package serves the SDK's HTTP
+    // transports, and this server is stdio-only: a traced stdio session (initialize,
+    // tools/list, tools/call) loads no module from it. Raising the floor for it
+    // would drop Node 18 users for a package they never run. So: the floor is 18,
+    // the ONLY runtime package in the lockfile asking for more is that one, and
+    // nothing under src/ reaches the SDK's HTTP side. A new dependency that does
+    // need a newer Node fails here and forces the decision to be made on purpose.
+    const root = resolve(HERE, "..", "..");
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    expect(pkg.engines.node).toBe(">=18");
+    const lock = JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8"));
+    const aboveFloor: string[] = [];
+    for (const [path, entry] of Object.entries(
+      lock.packages as Record<string, { dev?: boolean; engines?: { node?: string } }>,
+    )) {
+      if (!path || entry.dev) continue;
+      const min = /^\s*>=?\s*(\d+)/.exec(entry.engines?.node ?? "")?.[1];
+      if (min !== undefined && Number(min) > 18) aboveFloor.push(`${path} (${entry.engines?.node})`);
+    }
+    expect(aboveFloor.filter((p) => !p.startsWith("node_modules/@hono/node-server "))).toEqual([]);
+    for (const file of readdirSync(join(root, "src")).filter((f) => f.endsWith(".ts"))) {
+      const text = readFileSync(join(root, "src", file), "utf8");
+      expect(text, `src/${file} imports an HTTP transport`).not.toMatch(
+        /["']@modelcontextprotocol\/sdk\/server\/(?:streamableHttp|webStandardStreamableHttp|sse)(?:\.js)?["']|["'](?:@hono\/node-server|hono|express)["']/,
+      );
+    }
+    const { find } = loadFindNodeOnPath({
+      path: "/old:/new",
+      win: false,
+      exists: ["/old/node", "/new/node"],
+      versions: { "/old/node": [16, 20, 2], "/new/node": [18, 0, 0] },
+    });
+    expect(find()).toBe("/new/node");
   });
 
   it("prefers any supported Node over an unreadable one, and falls back to the unreadable one alone", () => {

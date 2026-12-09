@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { isolatedGitEnv } from "./release-git-env.js";
 
 // release.sh cannot be run in a test (it pushes, tags and publishes), so its
 // guard helpers are lifted out of the file by name and run in bash on their
@@ -20,6 +21,11 @@ function extractFn(name: string): string {
 }
 
 const hasBash = spawnSync("bash", ["-c", "exit 0"]).status === 0;
+
+// Every git and bash spawn below runs with the developer's global and system git
+// config shut out (see release-git-env.ts), so a global hook or URL rewrite
+// cannot fail a case.
+const GIT_ENV = isolatedGitEnv();
 
 // Each case spawns several git processes; on a loaded Windows box their setup
 // alone ran past vitest's 10 s hook default, and a case past the 30 s one.
@@ -50,6 +56,7 @@ function runBash(body: string, cwd?: string): { status: number | null; out: stri
   // brace and every case failed with a syntax error.
   const r = spawnSync("bash", ["-s"], {
     cwd,
+    env: GIT_ENV,
     input: `set -euo pipefail\n${prelude}\n${body}`,
     encoding: "utf8",
   });
@@ -57,7 +64,7 @@ function runBash(body: string, cwd?: string): { status: number | null; out: stri
 }
 
 function initRepo(dir: string): (...args: string[]) => Buffer {
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe", env: GIT_ENV });
   git("init", "-q");
   // release.sh insists on main; pin it rather than depend on init.defaultBranch.
   git("symbolic-ref", "HEAD", "refs/heads/main");
@@ -71,12 +78,36 @@ function initRepo(dir: string): (...args: string[]) => Buffer {
 // A work repo under <root>/work with a temp bare repo at <root>/origin.git as
 // its origin, so the ls-remote and fetch paths run with no network.
 function initRepoWithOrigin(root: string): (...args: string[]) => Buffer {
-  execFileSync("git", ["init", "-q", "--bare", join(root, "origin.git")], { stdio: "pipe" });
+  execFileSync("git", ["init", "-q", "--bare", join(root, "origin.git")], { stdio: "pipe", env: GIT_ENV });
   mkdirSync(join(root, "work"));
   const git = initRepo(join(root, "work"));
   git("remote", "add", "origin", join(root, "origin.git"));
   return git;
 }
+
+describe.skipIf(!hasBash)("release-guard test harness", { timeout: GIT_TIMEOUT }, () => {
+  // A global hook, template or URL rewrite on the developer's machine must not
+  // reach these repos: git and the bash helpers both see only the repo config.
+  it("runs git, directly and from bash, with no global or system config", () => {
+    const root = mkdtempSync(join(tmpdir(), "f5-env-"));
+    try {
+      const git = initRepo(root);
+      const origins = (out: string) =>
+        out
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => l.split("\t")[0]);
+      for (const o of origins(git("config", "--show-origin", "--list").toString())) {
+        expect(o).toMatch(/^file:\.git[\\/]config$/);
+      }
+      const r = runBash("git config --show-origin --list", root);
+      expect(r.status).toBe(0);
+      for (const o of origins(r.out)) expect(o).toMatch(/^file:\.git[\\/]config$/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe.skipIf(!hasBash)("release.sh version_gt", () => {
   const gt = (a: string, b: string) => runBash(`version_gt "${a}" "${b}"`);
@@ -645,7 +676,7 @@ describe.skipIf(!hasBash)("release.sh resume after the push", { timeout: GIT_TIM
   const step4 = (shim = "") => runBash(`${fns()}\n${shim}\nVERSION=0.20.1\npush_release\necho step4-done`, work);
   const rev = (ref: string) => git("rev-parse", ref).toString().trim();
   const originRev = (ref: string) =>
-    execFileSync("git", ["rev-parse", ref], { cwd: join(root, "origin.git"), stdio: "pipe" })
+    execFileSync("git", ["rev-parse", ref], { cwd: join(root, "origin.git"), stdio: "pipe", env: GIT_ENV })
       .toString()
       .trim();
   // Only ls-remote fails; fetch and push still reach origin, so a refusal is

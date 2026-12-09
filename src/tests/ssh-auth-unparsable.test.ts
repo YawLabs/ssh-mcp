@@ -192,9 +192,20 @@ function fixture(name: string, content: string): string {
   return path;
 }
 
-/** The usable fallback: a real ssh-keygen ed25519 key, ciphername "none". */
+/**
+ * The usable fallback: a real ssh-keygen ed25519 key, ciphername "none". Generated inside
+ * a try: an unguarded module-level spawn turned a box without ssh-keygen (a minimal CI
+ * container) into an opaque file-level ENOENT. Now the premise test below fails with the
+ * reason, and the tests that need the key are skipped.
+ */
 const GOOD_KEY = join(KEYS, "id_ed25519");
-execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-C", "", "-f", GOOD_KEY, "-q"], { stdio: "ignore" });
+let keygenError: string | null = null;
+try {
+  execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-C", "", "-f", GOOD_KEY, "-q"], { stdio: "ignore" });
+} catch (e) {
+  keygenError = e instanceof Error ? e.message : String(e);
+}
+const hasGoodKey = keygenError === null;
 
 const pkcs8 = (type: "ed25519" | "rsa") =>
   (type === "rsa"
@@ -267,7 +278,8 @@ describe("premise: what ssh2's own parser accepts", () => {
     expect(parsed).not.toBeInstanceOf(Error);
   });
 
-  it("ssh2 accepts the ssh-keygen fallback key", () => {
+  it("ssh2 accepts the ssh-keygen fallback key (needs a real ssh-keygen on PATH)", () => {
+    expect(keygenError, "ssh-keygen could not generate the fallback key").toBeNull();
     expect(utils.parseKey(readFileSync(GOOD_KEY))).not.toBeInstanceOf(Error);
   });
 
@@ -279,13 +291,16 @@ describe("premise: what ssh2's own parser accepts", () => {
 });
 
 describe("resolveConfig identity walk -- a key ssh2 cannot parse", () => {
-  it.each(Object.entries(UNPARSABLE))("with an agent, skips %s and offers the key behind it", (_label, path) => {
-    const { key, keyFile } = offered([path, GOOD_KEY], { agent: true });
-    expect(keyFile).toBe(GOOD_KEY);
-    expect(key).toEqual(readFileSync(GOOD_KEY));
-  });
+  it.runIf(hasGoodKey).each(Object.entries(UNPARSABLE))(
+    "with an agent, skips %s and offers the key behind it",
+    (_label, path) => {
+      const { key, keyFile } = offered([path, GOOD_KEY], { agent: true });
+      expect(keyFile).toBe(GOOD_KEY);
+      expect(key).toEqual(readFileSync(GOOD_KEY));
+    },
+  );
 
-  it.each(Object.entries(UNPARSABLE))(
+  it.runIf(hasGoodKey).each(Object.entries(UNPARSABLE))(
     "with NO agent, still loads %s (ssh2's error is the one shown)",
     (_label, path) => {
       const { key, keyFile } = offered([path, GOOD_KEY], { agent: false });
@@ -300,7 +315,7 @@ describe("resolveConfig identity walk -- a key ssh2 cannot parse", () => {
     expect(keyFile).toBeUndefined();
   });
 
-  it.each(Object.entries(PARSABLE))("with an agent, does NOT skip a parsable %s", (_label, path) => {
+  it.runIf(hasGoodKey).each(Object.entries(PARSABLE))("with an agent, does NOT skip a parsable %s", (_label, path) => {
     const { key, keyFile } = offered([path, GOOD_KEY], { agent: true });
     expect(keyFile).toBe(path);
     expect(key).toEqual(readFileSync(path));

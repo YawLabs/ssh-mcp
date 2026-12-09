@@ -115,6 +115,7 @@ const {
   unbracketHost,
 } = await import("../ssh.js");
 const { ConnectionPool } = await import("../pool.js");
+const { isValidSshHost } = await import("../diagnose.js");
 
 // ---------------------------------------------------------------- helpers
 
@@ -1285,9 +1286,9 @@ describe("exec timeout releases the capture", () => {
     expect(ok).toMatchObject({ stdout: "out", stderr: "err", code: 0 });
     expect(ok.signal).toBeUndefined();
 
-    const signaled = await exec(streamFor(null, "TERM") as any, "killed", 5000);
+    const signaled = await exec(streamFor(null, "SIGTERM") as any, "killed", 5000);
     expect(signaled.code).toBe(-1);
-    expect(signaled.signal).toBe("TERM");
+    expect(signaled.signal).toBe("SIGTERM");
     expect(signaled.stdout).toBe("out");
   });
 });
@@ -1346,8 +1347,13 @@ describe("parseJumpSpec", () => {
     expect(parseJumpSpec("bastion.example.com:notaport")).toEqual([{ host: "bastion.example.com:notaport" }]);
     expect(parseJumpSpec("bastion.example.com:99999")).toEqual([{ host: "bastion.example.com:99999" }]);
     expect(parseJumpSpec("bastion.example.com:0")).toEqual([{ host: "bastion.example.com:0" }]);
-    // Bracketed form: the address is unambiguous, so only the bad port is dropped.
-    expect(parseJumpSpec("[::1]:abc")).toEqual([{ host: "::1" }]);
+    // Bracketed form too: dropping the bad port would quietly dial port 22, so the WHOLE
+    // text stays the host, which isValidSshHost then refuses (pinned below).
+    expect(parseJumpSpec("[::1]:abc")).toEqual([{ host: "[::1]:abc" }]);
+    expect(parseJumpSpec("[::1]:0")).toEqual([{ host: "[::1]:0" }]);
+    expect(parseJumpSpec("[::1]:")).toEqual([{ host: "[::1]:" }]);
+    expect(parseJumpSpec("jeff@[2001:db8::1]:99999")).toEqual([{ host: "[2001:db8::1]:99999", username: "jeff" }]);
+    expect(isValidSshHost("[::1]:abc")).toBe(false);
   });
 
   it("accepts the ssh:// URI spelling ssh_config also allows", () => {
@@ -1618,9 +1624,82 @@ describe("a ProxyJump cycle fails clearly instead of recursing forever", () => {
       },
     });
     const err = await connect({ host: "alpha" }).catch((e: unknown) => e);
-    expect((err as Error).message).toContain("ProxyJump loop via beta");
+    // The loop key is the resolved user@host:port PLUS the hop's own route, so the trip
+    // fires where the recursion provably repeats: `beta` (shared.test:22 via alpha) is a
+    // different hop from the target `alpha` (shared.test:22 via beta), and the NEXT hop,
+    // alpha via beta again, is the repeat. One level later than a host:port-only key, and
+    // still before any dial.
+    expect((err as Error).message).toContain("ProxyJump loop via alpha");
     expect(stubs.dials).toEqual([]);
   });
+
+  // Overlapping RFC 1918 space: one 10.0.0.5:22 behind gw-a (the "inner" alias) and a
+  // DIFFERENT 10.0.0.5:22 behind gw-b, which is itself reached through the first one.
+  // ssh connects there; a host:port-only loop key refused it as a loop. The pool keys
+  // these two hops apart already (the route is in its key), so they are two machines.
+  const OVERLAP = {
+    db: { hostname: "10.0.0.5", port: "22", user: "jeff", proxyjump: "gw-b" },
+    "gw-b": { hostname: "gw-b.test", port: "22", user: "jeff", proxyjump: "gw-a-inner" },
+    "gw-a-inner": { hostname: "10.0.0.5", port: "22", user: "jeff", proxyjump: "gw-a" },
+    "gw-a": { hostname: "gw-a.test", port: "22", user: "jeff" },
+  };
+  const OVERLAP_DIALS = ["gw-a.test", "10.0.0.5", "gw-b.test", "10.0.0.5"];
+
+  it("allows one private address twice on a chain when the routes to it differ", async () => {
+    stubSshEnvironment({ sshConfig: OVERLAP });
+    const client = await connect({ host: "db" });
+    client.end();
+    expect(stubs.dials.map((d) => d.host)).toEqual(OVERLAP_DIALS);
+  });
+
+  it("allows it through the pool too, which keys the two hops apart", async () => {
+    stubSshEnvironment({ sshConfig: OVERLAP });
+    const pool = new ConnectionPool();
+    try {
+      await pool.acquire({ host: "db" });
+      expect(stubs.dials.map((d) => d.host)).toEqual(OVERLAP_DIALS);
+    } finally {
+      pool.drain();
+    }
+  });
+
+  it.each([
+    [
+      "two aliases on one HostName:port",
+      {
+        alpha: { hostname: "shared.test", port: "22", proxyjump: "beta" },
+        beta: { hostname: "shared.test", port: "22", proxyjump: "alpha" },
+      },
+      "alpha",
+      "alpha",
+    ],
+    [
+      "two hosts",
+      {
+        "loop-a.test": { hostname: "loop-a.test", port: "22", proxyjump: "loop-b.test" },
+        "loop-b.test": { hostname: "loop-b.test", port: "22", proxyjump: "loop-a.test" },
+      },
+      "loop-a.test",
+      "loop-a.test",
+    ],
+  ])(
+    "pool.acquire refuses a route cycle (%s) instead of joining its own in-flight hop dial",
+    async (_label, sshConfig, host, via) => {
+      // The pool joins an in-flight dial with the same pool key, so a cycle that reached
+      // acquire would wait on itself forever. A pool key repeat implies a loop key repeat
+      // (the loop key is user@host:port + route, all inside the pool key), so the loop
+      // check fires first, synchronously, before any dial.
+      stubSshEnvironment({ sshConfig });
+      const pool = new ConnectionPool();
+      try {
+        const err = await pool.acquire({ host }).catch((e: unknown) => e);
+        expect((err as Error).message).toContain(`ProxyJump loop via ${via}`);
+        expect(stubs.dials).toEqual([]);
+      } finally {
+        pool.drain();
+      }
+    },
+  );
 });
 
 describe("exec when client.exec throws synchronously", () => {

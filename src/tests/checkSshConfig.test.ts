@@ -117,7 +117,10 @@ describe("checkSshConfig matches the way ssh -G does", () => {
     const host = "a".repeat(250);
     const start = performance.now();
     const r = checkSshConfig(host);
-    expect(performance.now() - start).toBeLessThan(50);
+    // Generous on purpose: backtracking 12 wildcards over 250 chars takes far longer
+    // than a second, while linear code under a loaded full-suite run (GC pauses,
+    // CPU starvation from the spawn-heavy files) can pass a tight 50ms bound.
+    expect(performance.now() - start).toBeLessThan(1000);
     expect(r.message).not.toContain("Port 5");
     expect(checkSshConfig(`${host}b`).message).toContain("Port 5");
   });

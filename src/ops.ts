@@ -2,15 +2,37 @@ import type { Client } from "ssh2";
 import { type ConnectionPool, isPoolFullError, PoolFullError } from "./pool.js";
 import { exec } from "./ssh.js";
 
-// POSIX single-quote wrapping. Used by every helper that interpolates user input into
-// a remote shell command -- safe against any byte sequence including embedded quotes.
-// Exported so tools.ts can build env-var prefixes for ssh_exec without duplicating the rule.
+// POSIX single-quote wrapping: `'` becomes `'\''` (close, escaped quote, reopen) and nothing
+// else is touched. Exported (and re-exported by server.ts) so tools.ts can build the
+// `KEY='value'` env prefix for ssh_exec. That prefix is POSIX assignment syntax to begin
+// with, and its exact shape is what documented command-policy patterns match (README's
+// `'(?:[^']|'\\'')*'` value group, in the whitelist example and in the `rm` blacklist that
+// skips env prefixes), so this output is deliberately left as it is: escaping `\` here too
+// would make a value containing a backslash slip past that blacklist entry.
+//
+// NOT safe for an operand that may reach a non-POSIX login shell: fish reads `\'` and `\\`
+// as escapes INSIDE single quotes. ops.ts's own operands use shellQuoteAnyShell.
 export function shellQuote(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
 
-// shellQuote for a remote PATH operand that may start with the current user's `~`. A fully
-// quoted `'~/app.log'` reaches the remote literally (`tail: cannot open '~/app.log'`), so a
+// Single-quote wrapping for a remote login shell of unknown flavor -- what every find / tail /
+// service-status operand goes through. Both characters that can mean something inside single
+// quotes are moved OUTSIDE them: `'` becomes `'\''` and `\` becomes `'\\'` (close the quote,
+// an unquoted escaped backslash, reopen). POSIX sh gives `\` no meaning inside single quotes,
+// but fish reads `\'` and `\\` there as escapes: with only `'` handled, ssh_tail's grep value
+// `x\' ; echo INJECTED #` became `'x\'\'' ; echo INJECTED #'`, one literal word to sh but
+// `x''` plus a second command to fish, and a value ending in `\` left the quote open. An
+// unquoted `\\` is one backslash in sh, bash, zsh, fish and csh alike, so no run inside the
+// quotes ever holds a backslash. A value with no `\` is quoted exactly as shellQuote quotes
+// it. Still not covered: a newline inside the value under csh/tcsh, which rejects it within
+// quotes (an error, not an injection).
+export function shellQuoteAnyShell(s: string): string {
+  return `'${s.replace(/['\\]/g, (c) => (c === "'" ? "'\\''" : "'\\\\'"))}'`;
+}
+
+// shellQuoteAnyShell for a remote PATH operand that may start with the current user's `~`. A
+// fully quoted `'~/app.log'` reaches the remote literally (`tail: cannot open '~/app.log'`), so a
 // leading `~` or `~/` is rewritten to "$HOME": double-quoted, so the remote shell expands it
 // without word-splitting a home containing spaces, with the rest still single-quoted.
 //
@@ -27,8 +49,8 @@ export function shellQuote(s: string): string {
 // becomes `"$HOME"/...`, which never starts with `-` as the remote command sees it.
 export function quoteRemotePath(path: string): string {
   if (path === "~") return '"$HOME"';
-  if (path.startsWith("~/")) return `"$HOME"/${shellQuote(path.slice(2))}`;
-  return shellQuote(path);
+  if (path.startsWith("~/")) return `"$HOME"/${shellQuoteAnyShell(path.slice(2))}`;
+  return shellQuoteAnyShell(path);
 }
 
 // --- Multi-host execution ---
@@ -39,11 +61,12 @@ export interface MultiExecResult {
   stderr: string;
   code: number;
   /**
-   * Signal name (e.g. "TERM") when the remote channel closed via signal instead of exit --
-   * mirrors ExecResult.signal (src/ssh.ts). A signal-killed command reports `code: -1`, the
-   * same sentinel exec() uses for "no exit code", so without the signal name a caller cannot
-   * tell "the remote was killed" from "the channel died". ssh_exec already surfaces it; this
-   * field is what lets ssh_multi_exec do the same instead of printing a bare `[exit code: -1]`.
+   * Signal name, SIG-prefixed as ssh2 reports it (e.g. "SIGTERM"), when the remote channel
+   * closed via signal instead of exit -- mirrors ExecResult.signal (src/ssh.ts). A
+   * signal-killed command reports `code: -1`, the same sentinel exec() uses for "no exit
+   * code", so without the signal name a caller cannot tell "the remote was killed" from
+   * "the channel died". ssh_exec already surfaces it; this field is what lets
+   * ssh_multi_exec do the same instead of printing a bare `[exit code: -1]`.
    */
   signal?: string;
   error?: string;
@@ -237,12 +260,41 @@ export interface FindOptions {
   newer?: string;
 }
 
-// GNU findutils -size units: c=bytes, w=2-byte words, b=512-byte blocks
-// (default), k=kibibytes, M=mebibytes, G=gibibytes. BSD/macOS find also accepts
-// T and P, but GNU does not, so we allow only the intersection-safe GNU set --
-// a remote host's find implementation is not known ahead of time.
+// Accepted size units, in find's own spelling: c=bytes, w=2-byte words, b=512-byte blocks
+// (the default with no unit), k=kibibytes, M=mebibytes, G=gibibytes. The value never reaches
+// find in that spelling: findSizePredicate converts it to exact bytes (`c`), the one unit
+// GNU and BSD/macOS find both read without rounding (BSD has no w or b suffix at all).
 // Keep the operator-facing strings below in sync with this character class.
-const VALID_FIND_SIZE = /^\d+[cwbkMG]?$/;
+const VALID_FIND_SIZE = /^(\d+)([cwbkMG]?)$/;
+
+const FIND_SIZE_UNIT_BYTES: Readonly<Record<string, bigint>> = {
+  "": 512n,
+  c: 1n,
+  w: 2n,
+  b: 512n,
+  k: 1024n,
+  M: 1024n ** 2n,
+  G: 1024n ** 3n,
+};
+
+// The `-size` operand for an INCLUSIVE bound, in bytes, or null for no bound at all.
+// Passing `-size -10M` through made find round each file's size UP to whole MiB before
+// comparing, so `-1M` matched only empty files and `-10M` stopped at 9 MiB (measured, GNU
+// findutils 4.11.0): a "maximum" that silently dropped files at and under it. With bytes
+// there is nothing to round: `+<n-1>c` is "at least n bytes", `-<n+1>c` "at most n bytes".
+// BigInt, so a digit string past 2^53 still converts exactly. A minimum of 0 is no bound.
+function findSizePredicate(value: string, bound: "min" | "max"): string | null {
+  const m = VALID_FIND_SIZE.exec(value);
+  if (!m) throw new Error(`Invalid ${bound}size format: "${value}"`); // unreachable: validated by the caller
+  const bytes = BigInt(m[1]) * FIND_SIZE_UNIT_BYTES[m[2]];
+  if (bound === "max") return `-${bytes + 1n}c`;
+  return bytes === 0n ? null : `+${bytes - 1n}c`;
+}
+
+// How a remote command ended, for an error with nothing on stderr to quote.
+function describeExit(what: string, result: { code: number; signal?: string }): string {
+  return result.signal ? `${what} was killed by signal ${result.signal}` : `${what} exited with status ${result.code}`;
+}
 
 // find's expression operators that do NOT start with `-`. Both GNU and BSD match these as
 // operators only when the operand is EXACTLY the token, so the set is exact-match, not a
@@ -288,7 +340,7 @@ export async function find(client: Client, options: FindOptions, timeoutMs = 300
   // treated as a path: one starting with `-` (read as an option), and one that is exactly an
   // expression operator -- `(`, `)`, `!` or `,` -- none of which start with `-`. `find '('`
   // fails with "find: paths must precede expression", which surfaces below as a stderr throw.
-  // shellQuote alone doesn't help either case -- it only blocks shell-level injection; the
+  // Quoting alone doesn't help either case -- it only blocks shell-level injection; the
   // operand still reaches find intact.
   //
   // `find -- <path>` fixes both on GNU findutils but is NOT portable: `--` is a GNU
@@ -310,11 +362,13 @@ export async function find(client: Client, options: FindOptions, timeoutMs = 300
   // Every operand is quoted, the validated ones included: validation is what gives a bad
   // value a clear error, quoting is what keeps the shell out of it even if a check is ever
   // loosened.
-  if (options.maxdepth !== undefined) args.push("-maxdepth", shellQuote(String(options.maxdepth)));
-  if (options.type) args.push("-type", shellQuote(options.type));
-  if (options.name) args.push("-name", shellQuote(options.name));
-  if (options.minsize) args.push("-size", shellQuote(`+${options.minsize}`));
-  if (options.maxsize) args.push("-size", shellQuote(`-${options.maxsize}`));
+  if (options.maxdepth !== undefined) args.push("-maxdepth", shellQuoteAnyShell(String(options.maxdepth)));
+  if (options.type) args.push("-type", shellQuoteAnyShell(options.type));
+  if (options.name) args.push("-name", shellQuoteAnyShell(options.name));
+  const minPredicate = options.minsize ? findSizePredicate(options.minsize, "min") : null;
+  if (minPredicate) args.push("-size", shellQuoteAnyShell(minPredicate));
+  const maxPredicate = options.maxsize ? findSizePredicate(options.maxsize, "max") : null;
+  if (maxPredicate) args.push("-size", shellQuoteAnyShell(maxPredicate));
   // Same `./`-defusing as the path operand above (the reasoning lives there). Measured on
   // GNU findutils 4.10.0: an -newer operand is consumed as a path either way, but a bare
   // leading-dash token sits in the same position find parses predicates, so `./` removes
@@ -325,12 +379,14 @@ export async function find(client: Client, options: FindOptions, timeoutMs = 300
   const command = `find ${args.join(" ")}`;
   const result = await exec(client, command, timeoutMs);
 
-  // If find produced no usable output and only errors, surface the error so the
-  // caller can tell "empty directory" from "path doesn't exist" or "permission
-  // denied". Partial errors (some subtrees denied, others readable) still return
-  // the readable results — stderr is dropped in that case.
-  if (!result.stdout.trim() && result.stderr.trim()) {
-    throw new Error(result.stderr.trim());
+  // With no output, the EXIT STATUS decides: find exits 0 for "nothing matched" and non-zero
+  // for "path doesn't exist" / "permission denied", and only then is stderr the error. stderr
+  // alone is not failure: a login shell's rc file (stty on a non-tty) writes there on every
+  // exec, and an empty result used to throw that noise as find's error. Partial errors (some
+  // subtrees denied, others readable) still return the readable results -- stderr is
+  // dropped in that case.
+  if (!result.stdout.trim() && result.code !== 0) {
+    throw new Error(result.stderr.trim() || describeExit("find", result));
   }
 
   return result.stdout.split("\n").filter(Boolean);
@@ -353,19 +409,27 @@ export async function tail(
   let command = `tail -n ${lines} -- ${quoteRemotePath(path)}`;
   if (grep) {
     // `-e PATTERN` so a grep pattern starting with `-` isn't parsed as a flag.
-    command += ` | grep -i -e ${shellQuote(grep)}`;
+    command += ` | grep -i -e ${shellQuoteAnyShell(grep)}`;
   }
 
   const result = await exec(client, command, timeoutMs);
-  // Surface real errors from tail (file missing, permission denied, etc.) -- but only
-  // when there is no output, matching find(). stderr alone is not failure: a login
-  // shell's .bashrc (stty on a non-tty) or a GNU grep "stray \" warning writes there
-  // while the real lines arrive on stdout, and throwing would lose them. stdout is
-  // returned as-is in that case; the noise is dropped. grep returning no matches
-  // exits with code 1 but writes nothing to stderr -- that's not an error and we
-  // pass through the empty output.
-  if (!result.stdout.trim() && result.stderr.trim()) {
-    throw new Error(result.stderr.trim());
+  // Surface real errors (file missing, permission denied, a bad grep pattern) -- but only
+  // when there is no output, matching find(). stdout is returned as-is otherwise and stderr
+  // dropped: a login shell's rc file (stty on a non-tty) or a GNU grep "stray \" warning
+  // writes there while the real lines arrive on stdout.
+  //
+  // With no output, stderr alone is still not failure -- that same rc noise arrives with an
+  // empty file or a grep that matched nothing, and used to be thrown as the error. The exit
+  // status decides instead. Without grep it is tail's own. With grep it is grep's, the last
+  // command of the pipeline in every shell: 0/1 is "matched" / "no match", 2+ an error. A
+  // failing tail feeds grep empty input, so grep exits 1 then, and tail's own message --
+  // `tail: ...`, its program name, not translated -- is what tells the two apart. The
+  // pipeline is not restructured to report tail's status instead: `{ ...; }` and `pipefail`
+  // do not exist in csh or fish.
+  const stderr = result.stderr.trim();
+  const failed = grep ? result.code !== 0 && (result.code !== 1 || /^tail: /m.test(stderr)) : result.code !== 0;
+  if (!result.stdout.trim() && failed) {
+    throw new Error(stderr || describeExit(grep ? "tail | grep" : "tail", result));
   }
   return result.stdout;
 }
@@ -403,7 +467,8 @@ const HEADER_KEY_LINE = /^[ \t]+(?:Loaded|Active):/m;
  * The unit's status header from `systemctl status` output. It is anchored on the first
  * indented `Loaded:`/`Active:` key, starting one line earlier when that line is the unit
  * line, rather than at offset 0: a login shell's rc noise ("stty: 'standard input':
- * Inappropriate ioctl for device") arrives first via 2>&1, often followed by a blank line, and
+ * Inappropriate ioctl for device") comes first (serviceStatus puts stderr ahead of stdout; rc
+ * output on stdout precedes systemctl's anyway), often followed by a blank line, and
  * must not become the header. UNIT_LINE alone is not the anchor because it also matches any
  * dotted token on its own line (a hostname, `v1.2.3` from `node -v` in .bashrc); a bare
  * UNIT_LINE match is used only when no key line exists (a masked or minimal unit). It ends at
@@ -430,12 +495,20 @@ function serviceStatusHeader(raw: string): string {
 
 export async function serviceStatus(client: Client, serviceName: string, timeoutMs = 30000): Promise<ServiceStatus> {
   // `--` so a service name starting with `-` isn't parsed as a systemctl flag.
-  // LC_ALL=C is a literal env assignment prefix, deliberately not shellQuoted: it pins
-  // systemctl's output language so the English-anchored parsing below holds on hosts
-  // whose default locale is not English (there, a RUNNING service parsed as
-  // active:false with the status falling back to "active" and no error anywhere).
-  const result = await exec(client, `LC_ALL=C systemctl status -- ${shellQuote(serviceName)} 2>&1`, timeoutMs);
-  const raw = result.stdout;
+  // `env LC_ALL=C` pins systemctl's output language so the English-anchored parsing below
+  // holds on hosts whose default locale is not English (there, a RUNNING service parsed as
+  // active:false with the status falling back to "active" and no error anywhere). It is the
+  // `env` form, not a bare `LC_ALL=C cmd` assignment prefix, and stderr is NOT folded in
+  // with `2>&1`: the command runs in the remote user's login shell, and csh/tcsh reject the
+  // prefix ("LC_ALL=C: Command not found.") and read `2>&1` as an argument `2` plus `>&1`,
+  // sending both streams to a file named `1` -- a running service then read as unknown.
+  // exec() returns stderr separately, so it is joined here instead: first, where `2>&1`
+  // put a login shell's rc noise, which the header search below already skips.
+  const result = await exec(client, `env LC_ALL=C systemctl status -- ${shellQuoteAnyShell(serviceName)}`, timeoutMs);
+  const raw =
+    result.stderr && result.stdout
+      ? `${result.stderr}${result.stderr.endsWith("\n") ? "" : "\n"}${result.stdout}`
+      : result.stderr || result.stdout;
   // Every field is parsed from the status header only, and only as a line's own key. The
   // journal tail below the header is arbitrary log text: an inactive unit whose log quotes
   // "Main PID: 1234" or "Active: active (running)" must not report those as its own.

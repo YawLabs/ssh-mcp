@@ -112,10 +112,49 @@ function nativeBinary() {
   const direct = join(repoRoot, "node_modules", ...pkg.split("/"), `biome${exe}`);
   if (existsSync(direct)) return direct;
   // musl and other suffixed variants (cli-linux-x64-musl) don't match the plain
-  // name above; fall back to the shim npm links, which is correct everywhere the
-  // native binary is not itself broken.
+  // name above; fall back to @biomejs/biome's own JS entry, which picks the right
+  // variant, run through THIS node with no shell (see run below). That is what
+  // npm's `.bin` shim runs too, but on Windows the shim is a .cmd, and a .cmd
+  // needs cmd.exe -- the argv re-splitting npmCliPath documents.
+  const entry = join(repoRoot, "node_modules", "@biomejs", "biome", "bin", "biome");
+  if (existsSync(entry)) return entry;
   const shim = join(repoRoot, "node_modules", ".bin", isWindows ? "biome.cmd" : "biome");
   return existsSync(shim) ? shim : null;
+}
+
+/** @biomejs/biome's JS launcher, run with node rather than executed directly. */
+const isBiomeJsEntry = (p) => /[\\/]@biomejs[\\/]biome[\\/]bin[\\/]biome$/.test(p);
+
+/**
+ * The spawn for a .cmd/.bat target, with every word quoted by hand.
+ *
+ * Node refuses a batch file without a shell (EINVAL on Node 22), and
+ * `shell: true` joins the command and its arguments UNQUOTED for cmd.exe, so a
+ * repo path containing a space arrived as two words -- `C:\Users\John` was run
+ * as the command. This builds the line cmd.exe would get from a careful user,
+ * `cmd.exe /d /v:off /s /c ""<bat>" "<arg>" ..."`, and passes it verbatim.
+ *
+ * Inside double quotes cmd.exe still expands `%VAR%`, and a `"` cannot be
+ * escaped at all, so an argument holding either (or a line break) is refused
+ * rather than passed on altered. `!VAR!` is expanded too when delayed expansion
+ * is on, and `/d` does not turn that off: it skips only AutoRun, while the
+ * registry's DelayedExpansion value still applies. `/v:off` does, so a `!`
+ * passes through intact.
+ */
+function batchSpawn(bat, args) {
+  const bad = [bat, ...args].find((a) => /["%\r\n]/.test(a));
+  if (bad !== undefined) {
+    throw new Error(
+      `cannot pass ${JSON.stringify(bad)} through cmd.exe intact (it holds a quote, a % or a line break).\n` +
+        "Point YAWLABS_BIOME_BIN at the native biome.exe instead of a batch file.",
+    );
+  }
+  const line = [bat, ...args].map((a) => `"${a}"`).join(" ");
+  return {
+    command: process.env.ComSpec || "cmd.exe",
+    args: ["/d", "/v:off", "/s", "/c", `"${line}"`],
+    options: { windowsVerbatimArguments: true },
+  };
 }
 
 /**
@@ -239,12 +278,27 @@ try {
 // Exit with biome's own status so `npm run lint` stays a usable gate, and so a
 // non-zero result is a real finding rather than this wrapper's opinion.
 //
-// `shell` is enabled ONLY for a .cmd/.bat target: spawning one with shell:false
-// throws EINVAL on Node 22 (the `.bin/biome.cmd` shim fallback, and any
-// YAWLABS_BIOME_BIN pointing at a batch file). Everything else -- including
-// every normal .exe path -- stays shell-free so arguments are passed verbatim.
-const needsShell = /\.(cmd|bat)$/i.test(binary);
-const run = spawnSync(binary, process.argv.slice(2), { stdio: "inherit", shell: needsShell, timeout: LINT_TIMEOUT_MS });
+// No shell, ever. A .cmd/.bat target (the `.bin/biome.cmd` shim fallback, or a
+// YAWLABS_BIOME_BIN batch file) goes through cmd.exe with its words quoted by
+// hand (batchSpawn); biome's JS entry runs under this node; everything else --
+// every normal .exe path -- is executed directly, arguments passed verbatim.
+let spawnArgs;
+try {
+  const args = process.argv.slice(2);
+  if (/\.(cmd|bat)$/i.test(binary)) {
+    const b = batchSpawn(binary, args);
+    spawnArgs = [b.command, b.args, b.options];
+  } else if (isBiomeJsEntry(binary)) {
+    spawnArgs = [process.execPath, [binary, ...args], {}];
+  } else {
+    spawnArgs = [binary, args, {}];
+  }
+} catch (err) {
+  console.error(`[lint] ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
+const [command, commandArgs, extra] = spawnArgs;
+const run = spawnSync(command, commandArgs, { ...extra, stdio: "inherit", shell: false, timeout: LINT_TIMEOUT_MS });
 // Checked BEFORE the generic error and crash branches: a timeout kill sets
 // `signal` to SIGTERM, which the crash check below would otherwise report as
 // the known native-binary crash -- the wrong diagnosis entirely.

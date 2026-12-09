@@ -233,6 +233,21 @@ describe("ssh_exec policy enforced against the env-PREFIXED command (gap 2)", ()
     expect(execSpy).not.toHaveBeenCalled();
   });
 
+  it("a ^-anchored blacklist still denies the command behind an env prefix", async () => {
+    // A blacklist is also tested against the command with leading assignments stripped, so the
+    // `env` parameter no longer moves the verb off a `^rm ` anchor. Deny-only: a whitelist still
+    // sees the prefixed string (pinned above).
+    vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "^rm ");
+    const { handler } = await getExecHandler();
+    await expect(handler({ ...baseConn, command: "rm -rf /data", env: { A: "1", B: "it's; rm" } })).rejects.toThrow(
+      /Command blocked by SSH_MCP_COMMAND_BLACKLIST: pattern "\^rm "/,
+    );
+    expect(execSpy).not.toHaveBeenCalled();
+    // The same deny leaves an unrelated command with env alone.
+    await expect(handler({ ...baseConn, command: "ls", env: { A: "1" } })).resolves.toBeDefined();
+    expect(recorder.command).toBe("A='1' ls");
+  });
+
   it("policy runs against finalCommand even with no env (baseline: ^ls allows plain ls)", async () => {
     vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "^ls$");
     const { handler } = await getExecHandler();

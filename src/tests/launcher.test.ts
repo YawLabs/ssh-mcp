@@ -560,10 +560,12 @@ describe("launcher: runtimePlan() with AUTO_PREFERS_OAM = false", () => {
   it("leaves SSH_MCP_RUNTIME=oam exactly as it was", () => {
     // The switch governs `auto` only: an explicit `oam` still serves on an oam at
     // or above the floor and discovers one otherwise.
-    for (const hostOam of ["0.23.1", "0.23.2", "0.100.0", "1.0.0", "0.23.1-dev"]) {
+    for (const hostOam of ["0.23.1", "0.23.2", "0.100.0", "1.0.0", "0.23.2-dev"]) {
       expect(runtimePlan({ mode: "oam", hostOam }), `hostOam=${hostOam}`).toBe("in-process");
     }
     for (const hostOam of [
+      // A pre-release of the floor release precedes it (semver), so it is below.
+      "0.23.1-dev",
       "0.23.0",
       "0.22.0",
       "0.21.1",
@@ -1724,4 +1726,158 @@ describe("launcher: source hygiene", () => {
     });
     expect(offenders).toEqual([]);
   });
+});
+
+describe("launcher: a pre-release of the floor is below the floor", () => {
+  // parseVersion truncated "0.23.1-rc.1" to its base, so a release candidate of
+  // the floor release cleared OAM_MIN -- though in semver it is OLDER than the
+  // release that was verified. It is now below the floor; a pre-release of a
+  // LATER release (0.24.0-dev) still clears it, its base being newer.
+  const load = () =>
+    new Function(
+      `${extract([
+        OAM_MIN_DECL,
+        /function parseVersion\(text\) \{[\s\S]*?\n\}/,
+        /function oamBanner\(text\) \{[\s\S]*?\n\}/,
+        ATLEAST_DECL,
+        /function pickNewest\(candidates\) \{[\s\S]*?\n\}/,
+      ])}\nreturn { parseVersion, oamBanner, pickNewest };`,
+    )() as {
+      parseVersion: (t: string) => number[] | null;
+      oamBanner: (t: string) => number[] | null;
+      pickNewest: PickNewest;
+    };
+
+  it("plans discovery, not an in-process serve, on an oam host at the floor's release candidate", () => {
+    const runtimePlan = loadRuntimePlan();
+    for (const mode of ["auto", "oam"]) {
+      expect(runtimePlan({ mode, hostOam: "0.23.1-rc.1" }), mode).toBe("discover");
+      expect(runtimePlan({ mode, hostOam: "0.23.2-rc.1" }), mode).toBe("in-process");
+      expect(runtimePlan({ mode, hostOam: "0.23.1+build.5" }), `${mode}: build metadata is not a pre-release`).toBe(
+        "in-process",
+      );
+    }
+  });
+
+  it("passes over a discovered oam reporting the floor's release candidate", () => {
+    const { oamBanner, pickNewest } = load();
+    const rc = oamBanner("oam 0.23.1-rc.1\n");
+    expect(rc, "still read as a version").toEqual([0, 23, 1]);
+    expect(pickNewest([{ path: "rc", version: rc }])).toBeNull();
+    const release = oamBanner("oam 0.23.1\n");
+    expect(
+      pickNewest([
+        { path: "rc", version: rc },
+        { path: "release", version: release },
+      ])?.path,
+    ).toBe("release");
+    // A later release's pre-release is newer than the floor, and loses only to its own release.
+    const next = oamBanner("oam 0.24.0-rc.1\n");
+    expect(
+      pickNewest([
+        { path: "floor", version: release },
+        { path: "next-rc", version: next },
+      ])?.path,
+    ).toBe("next-rc");
+    expect(
+      pickNewest([
+        { path: "next-rc", version: next },
+        { path: "next", version: oamBanner("oam 0.24.0\n") },
+      ])?.path,
+    ).toBe("next");
+  });
+
+  it("names the pre-release in the stderr note", () => {
+    const layout = makeLayout();
+    const r = run(layout, { mode: "oam", oamBin: process.execPath, oamBinAnswers: "oam 0.23.1-rc.1\n" });
+    expect(r.status, JSON.stringify(r)).toBe(1);
+    expect(r.stderr).toMatch(/OAM_BIN=.* is oam 0\.23\.1-rc\.1, older than 0\.23\.1/);
+  });
+});
+
+describe("launcher: OAM_BIN given as a bare command name", () => {
+  // OAM_BIN=oam was existsSync-checked against the cwd only, so an oam that IS on
+  // PATH was reported as "does not exist". A name with no directory part is now
+  // looked up on PATH, as a shell would (with .exe added on Windows).
+  const TIMEOUT_MS = 45_000;
+  const fakeName = isWin ? "fakeoam.exe" : "fakeoam";
+  /** The launcher's `--version` probe of any `fakeoam*` answers as an oam at the floor. */
+  const POSE_FAKEOAM = [
+    'import poseCp from "node:child_process";',
+    'import { syncBuiltinESMExports as poseSync } from "node:module";',
+    'import { basename as poseBase } from "node:path";',
+    "const poseReal = poseCp.execFileSync;",
+    "poseCp.execFileSync = function (cmd, args, opts) {",
+    `  if (poseBase(String(cmd)).startsWith("fakeoam") && args?.[0] === "--version") return ${JSON.stringify(OAM_AT_FLOOR)};`,
+    "  return poseReal.call(this, cmd, args, opts);",
+    "};",
+    "poseSync();",
+    "",
+  ].join("\n");
+
+  it(
+    "resolves the name on PATH and uses that binary",
+    () => {
+      const layout = makeLayout();
+      // Not a real program, so the spawn after the (posed) version probe fails,
+      // and the failure message names the path OAM_BIN resolved to.
+      const dir = dirWith(layout, fakeName, "not a program\n");
+      if (!isWin) chmodSync(join(dir, fakeName), 0o755);
+      const r = run(layout, { mode: "auto", oamBin: "fakeoam", pathDirs: [dir], preload: POSE_FAKEOAM });
+      expect(r.stderr).not.toMatch(/does not exist/);
+      expect(r.stderr).toContain(`failed to launch oam at ${join(dir, fakeName)}`);
+      // auto on a Node host: the failed spawn falls back to Node in-process.
+      expect(r.status, JSON.stringify(r)).toBe(0);
+      expect(r.stdout).toContain(MARKER);
+    },
+    TIMEOUT_MS,
+  );
+
+  it("says the name was not found on PATH, rather than that it does not exist", () => {
+    const r = run(makeLayout(), { mode: "oam", oamBin: "nosuchoam" });
+    expect(r.status, JSON.stringify(r)).toBe(1);
+    expect(r.stderr).toMatch(/OAM_BIN=nosuchoam was not found on PATH/);
+    expect(r.stderr).toMatch(/Point OAM_BIN at an existing oam binary/);
+  });
+});
+
+describe("launcher: piped mode drains stdout before exiting", () => {
+  // On an oam host the child's stdout is piped through this process. The exit
+  // used to follow the child's 'close' at once, while the copied bytes could
+  // still sit in process.stdout's write queue -- and process.exit drops them.
+  // The preload makes every stdout write in the LAUNCHER complete 300 ms late,
+  // which is what a slow pipe reader looks like; the child (a Node handoff)
+  // gets no preload.
+  const SLOW_STDOUT = [
+    "const slowWrite = process.stdout._write;",
+    "process.stdout._write = function (chunk, enc, cb) { setTimeout(() => slowWrite.call(this, chunk, enc, cb), 300); };",
+    "const slowWritev = process.stdout._writev;",
+    "if (slowWritev) process.stdout._writev = function (chunks, cb) { setTimeout(() => slowWritev.call(this, chunks, cb), 300); };",
+    "",
+  ].join("\n");
+
+  it("delivers the child's last stdout bytes after the child has exited", () => {
+    const layout = makeLayout();
+    const r = run(layout, { mode: "node", hostOam: "0.23.1", pathDirs: [nodeDir(layout)], preload: SLOW_STDOUT });
+    expect(r.status, JSON.stringify(r)).toBe(0);
+    const payload = stubPayload(r.stdout);
+    expect(payload.pid, "served by a Node child").not.toBe(r.pid);
+  }, 45_000);
+
+  // A host that has already closed its end of the pipe makes every write to the
+  // launcher's stdout fail (EPIPE). With no 'error' listener on process.stdout
+  // that error was an uncaught exception, and the launcher exited 1 instead of
+  // with the child's status.
+  const BROKEN_STDOUT = [
+    "process.stdout._write = function (chunk, enc, cb) { setImmediate(() => cb(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))); };",
+    "process.stdout._writev = undefined;",
+    "",
+  ].join("\n");
+
+  it("exits with the child's status when the host has closed stdout (EPIPE)", () => {
+    const layout = makeLayout();
+    const r = run(layout, { mode: "node", hostOam: "0.23.1", pathDirs: [nodeDir(layout)], preload: BROKEN_STDOUT });
+    expect(r.stderr, "no uncaught EPIPE").not.toMatch(/EPIPE/);
+    expect(r.status, JSON.stringify(r)).toBe(0);
+  }, 45_000);
 });

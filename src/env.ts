@@ -1,6 +1,6 @@
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   agentChildEnv,
   aliasOnlyPinNote,
@@ -24,8 +24,10 @@ import {
   runArgsAsync,
   runIsolatedSsh,
   type ScanTarget,
+  type SshGTarget,
   type SshProbeOutcome,
   scanPrivateKeyFiles,
+  sshGArgs,
   staleEntryFiles,
   staleKeyFiles,
   WINDOWS_AGENT_PIPE,
@@ -33,6 +35,7 @@ import {
   withProbeNote,
 } from "./diagnose.js";
 import { expandTilde, knownHostsTargets, unbracketHost } from "./ssh.js";
+import { parseSshConfigOutput } from "./ssh-config.js";
 
 export interface KeyInfo {
   name: string;
@@ -64,12 +67,26 @@ type AgentEnv = Record<string, string | undefined>;
 // only for the default Windows pipe, which Windows ssh-add reaches on its own when
 // no SSH_AUTH_SOCK is present. Unsetting (rather than not passing one) keeps a stale
 // SSH_AUTH_SOCK in the parent env from redirecting ssh-add away from that pipe.
-async function probeAgent(socket: string, agentLabel: string, env: AgentEnv): Promise<AgentResult | null> {
-  const { stdout, ok } = await runArgsAsync("ssh-add", ["-l"], { env });
-  const noIdentities = stdout.includes("no identities");
+//
+// `sshAdd` is the binary that reached the agent; follow-up ssh-add calls on the same
+// channel run it too (see win32SshAddFallback for the one case it is not `ssh-add`).
+async function probeAgent(
+  socket: string,
+  agentLabel: string,
+  env: AgentEnv,
+): Promise<{ agent: AgentResult; sshAdd: string } | null> {
+  let sshAdd = "ssh-add";
+  let { stdout, ok } = await runArgsAsync(sshAdd, ["-l"], { env });
+  let noIdentities = stdout.includes("no identities");
+  const fallback = !ok && !noIdentities ? win32SshAddFallback(socket) : undefined;
+  if (fallback !== undefined) {
+    sshAdd = fallback;
+    ({ stdout, ok } = await runArgsAsync(sshAdd, ["-l"], { env }));
+    noIdentities = stdout.includes("no identities");
+  }
   if (!ok && !noIdentities) return null;
   const keys = ok && !noIdentities ? stdout.split("\n").filter(Boolean) : [];
-  return {
+  const agent: AgentResult = {
     running: true,
     reachable: true,
     socket,
@@ -80,6 +97,7 @@ async function probeAgent(socket: string, agentLabel: string, env: AgentEnv): Pr
         ? `${agentLabel} running with ${keys.length} key(s) loaded`
         : `${agentLabel} running but no keys loaded. Use ssh_key_load to add one.`,
   };
+  return { agent, sshAdd };
 }
 
 // PID of an ssh-agent we spawned ourselves, so shutdown can reap it. Without this
@@ -96,6 +114,96 @@ export function killStartedAgent(): void {
   startedAgentPid = null;
 }
 
+/**
+ * On Windows, the default OpenSSH pipe in whatever spelling it arrived in (ssh2 and MSYS
+ * write `//./pipe/openssh-ssh-agent`) becomes WINDOWS_AGENT_PIPE, so agentChildEnv unsets
+ * SSH_AUTH_SOCK for it and win32SshAddFallback recognises it. Any other socket, or any
+ * other platform, is returned unchanged.
+ */
+function canonicalAgentSocket(socket: string): string {
+  if (process.platform !== "win32") return socket;
+  return socket.replace(/\//g, "\\").toLowerCase() === WINDOWS_AGENT_PIPE ? WINDOWS_AGENT_PIPE : socket;
+}
+
+/**
+ * The second ssh-add to try when the bare one could not reach the DEFAULT Windows pipe:
+ * the Win32-OpenSSH build in System32, when it is installed. The pipe is reached by
+ * running ssh-add with SSH_AUTH_SOCK unset, and only Win32-OpenSSH then falls back to
+ * the pipe. An MSYS / Git-for-Windows ssh-add -- the bare `ssh-add` on PATH when the MCP
+ * host was launched from Git Bash -- never tries it (measured: /usr/bin/ssh-add with
+ * SSH_AUTH_SOCK unset -> "Could not open a connection to your authentication agent",
+ * exit 2), so every agent tool reported "not running" while ssh_exec, whose ssh2 dials
+ * the pipe itself, worked. Undefined for any other socket or platform, or with no
+ * System32 copy: the bare name's answer stands.
+ */
+function win32SshAddFallback(socket: string): string | undefined {
+  if (process.platform !== "win32" || socket.toLowerCase() !== WINDOWS_AGENT_PIPE) return undefined;
+  const system32 = join(process.env.SystemRoot || "C:\\Windows", "System32", "OpenSSH", "ssh-add.exe");
+  return existsSync(system32) ? system32 : undefined;
+}
+
+/**
+ * The agent ssh_config's IdentityAgent points connections at, which the connection path
+ * offers INSTEAD of $SSH_AUTH_SOCK and the Windows pipe -- never as well, and with no
+ * fallback when it does not answer (resolveAgentSocket, ssh.ts). `sock` is undefined when
+ * that is no agent at all (`none`, or a `$VAR` that is unset). Null when ssh_config sets
+ * no IdentityAgent (or the SSH_AUTH_SOCK keyword, which means the same) or `ssh -G` could
+ * not answer -- then the plain SSH_AUTH_SOCK / pipe order is the connection's order too.
+ */
+interface ConfiguredAgent {
+  raw: string;
+  sock: string | undefined;
+  /** The host whose `ssh -G` answer this is. */
+  host: string;
+}
+
+// Only when the caller names the host it will connect to: IdentityAgent is per host (a
+// `Host` / `Match` block), and with no host there is no `ssh -G` to ask -- the tools then
+// keep the plain SSH_AUTH_SOCK / pipe order, with no extra spawn.
+//
+// The lookup is the connection path's own (resolveFromSshConfig, ssh.ts): the same
+// `ssh -G` argv, with the caller's login and port (`target`, through sshGArgs), because an
+// IdentityAgent set in a `Match user` block or built from %r / %p depends on them; and the
+// same hosts -- a bare IPv6 literal is looked up as given, while a host that is not
+// argv-safe (an IDN) never reaches ssh -G there, so it gets no IdentityAgent here either.
+// configLookup would refuse the bare IPv6 literal, so it is not used.
+async function configuredIdentityAgent(
+  host: string | undefined,
+  target: SshGTarget = {},
+): Promise<ConfiguredAgent | null> {
+  if (host === undefined) return null;
+  // Mirrors sshGHostIsArgvSafe (ssh.ts): IPv6 is checked in its bracketed form.
+  const bare = unbracketHost(host);
+  if (!isValidHostname(bare.includes(":") ? `[${bare}]` : bare)) return null;
+  const { stdout, ok } = await runArgsAsync("ssh", sshGArgs(host, target));
+  if (!ok) return null;
+  const raw = parseSshConfigOutput(stdout).all.identityagent;
+  if (!raw || raw === "SSH_AUTH_SOCK") return null;
+  if (raw === "none") return { raw, sock: undefined, host };
+  // `$NAME` (no braces) names the variable holding the socket; unset means no agent.
+  if (raw.startsWith("$") && !raw.startsWith("${")) return { raw, sock: process.env[raw.slice(1)] || undefined, host };
+  // Same spelling rules as resolveAgentSocket: ssh -G already expanded ~ and tokens; an
+  // MSYS ssh prints its own `/c/...` drive spelling, which Node on Windows cannot open.
+  let sock = expandTilde(raw, homedir());
+  if (process.platform === "win32") {
+    const msys = /^\/([a-zA-Z])\//.exec(sock);
+    if (msys) sock = `${msys[1].toUpperCase()}:/${sock.slice(3)}`;
+  }
+  return { raw, sock, host };
+}
+
+/** What to tell the operator when the agent the tools reached is not the IdentityAgent one. */
+function identityAgentCaveat(configured: ConfiguredAgent): string {
+  const where = `in ssh_config for ${configured.host}`;
+  if (configured.raw === "none") {
+    return `Note: IdentityAgent none is set ${where}, so connections offer no agent at all and ssh_exec will not see this agent's keys. Remove that line, or pass privateKeyPath.`;
+  }
+  if (configured.sock === undefined) {
+    return `Note: IdentityAgent ${configured.raw} is set ${where}, and ${configured.raw.slice(1)} is not set in this server's environment, so connections offer no agent and ssh_exec will not see this agent's keys.`;
+  }
+  return `Note: IdentityAgent ${JSON.stringify(configured.raw)} is set ${where}, and connections use that agent, but nothing answers there, so ssh_exec will not see this agent's keys. Start the agent that socket belongs to, or correct or remove the IdentityAgent line.`;
+}
+
 /** A reachable agent plus the child-env override that reached it. */
 interface AgentChannel {
   agent: AgentResult;
@@ -104,11 +212,15 @@ interface AgentChannel {
    * the probe found. Undefined means "the inherited process.env already points there".
    */
   env?: AgentEnv;
+  /** The ssh-add binary that reached it (probeAgent); undefined means the bare `ssh-add`. */
+  sshAdd?: string;
   /**
-   * Set when the agent was reached only through the Windows named pipe while
-   * SSH_AUTH_SOCK names a socket where nothing answers. The connection path
-   * (resolveConfig, ssh.ts) still tries SSH_AUTH_SOCK first, so a key reported as
-   * running/loaded here is not what ssh_exec sees. Same caveat as checkSshAgent.
+   * Set when the agent reached is not the one ssh_exec offers: ssh_config's IdentityAgent
+   * names another agent (or none) and that one did not answer, or (no IdentityAgent) the
+   * agent was reached only through the Windows named pipe while SSH_AUTH_SOCK names a
+   * socket where nothing answers -- the connection path (resolveAgentSocket, ssh.ts) uses
+   * SSH_AUTH_SOCK before the pipe. Either way a key reported as running/loaded here is
+   * not what ssh_exec sees. The stale-socket wording is shared with checkSshAgent.
    */
   caveat?: string;
 }
@@ -117,8 +229,19 @@ function staleSockCaveat(sock: string): string {
   return `Note: SSH_AUTH_SOCK is set to "${sock}", where no agent answers, and connections use SSH_AUTH_SOCK first, so ssh_exec will not see this agent's keys. Unset SSH_AUTH_SOCK so every tool reaches the agent through its named pipe.`;
 }
 
-// Finds an agent that answers, without starting one: SSH_AUTH_SOCK first, then (on
-// Windows) the OpenSSH service's named pipe.
+/** findReachableAgent's answer: the channel (null when nothing answered) and any caveat. */
+interface AgentSearch {
+  channel: AgentChannel | null;
+  /** The IdentityAgent caveat, set whenever the configured agent was not the one reached. */
+  configCaveat?: string;
+}
+
+// Finds an agent that answers, without starting one: ssh_config IdentityAgent first (when
+// it names a socket -- the only agent connections to `host` offer), then SSH_AUTH_SOCK,
+// then (on Windows) the OpenSSH service's named pipe, which is the connection path's order
+// when no IdentityAgent applies. When IdentityAgent is set but did not answer, whatever is
+// found after it carries a caveat: connections still offer only the IdentityAgent socket
+// (or, for `none` / an unset `$VAR`, no agent), not this one.
 //
 // The pipe is tried whenever the SSH_AUTH_SOCK path didn't yield a reachable agent --
 // including the case where SSH_AUTH_SOCK is set but stale (e.g. a leftover Unix-style
@@ -128,23 +251,46 @@ function staleSockCaveat(sock: string): string {
 // why the channel's env travels with the result: a follow-up ssh-add with the
 // inherited stale SSH_AUTH_SOCK fails "Error connecting to agent" (measured with
 // Windows' own ssh-add, which honours a stale value).
-async function findReachableAgent(): Promise<AgentChannel | null> {
-  const sock = process.env.SSH_AUTH_SOCK;
-  if (sock) {
+async function findReachableAgent(host?: string, target?: SshGTarget): Promise<AgentSearch> {
+  const configured = await configuredIdentityAgent(host, target);
+  // A socket the IdentityAgent step already probed without an answer (`$SSH_AUTH_SOCK`,
+  // or the pipe itself) is not probed a second time below.
+  const configuredSock = configured?.sock !== undefined ? canonicalAgentSocket(configured.sock) : undefined;
+  if (configuredSock !== undefined) {
+    const env = agentChildEnv(configuredSock);
+    const hit = await probeAgent(configuredSock, "ssh-agent (ssh_config IdentityAgent)", env);
+    if (hit) return { channel: { ...hit, env } };
+  }
+  const configCaveat = configured ? identityAgentCaveat(configured) : undefined;
+  const rawSock = process.env.SSH_AUTH_SOCK;
+  const sock = rawSock ? canonicalAgentSocket(rawSock) : undefined;
+  if (sock && sock !== configuredSock) {
     const env = agentChildEnv(sock);
-    const agent = await probeAgent(sock, "ssh-agent", env);
-    if (agent) return { agent, env };
+    const hit = await probeAgent(sock, "ssh-agent", env);
+    if (hit) return { channel: { ...hit, env, caveat: configCaveat }, configCaveat };
   }
-  if (process.platform === "win32") {
+  // SSH_AUTH_SOCK already named the default pipe and it did not answer: probing it again
+  // would only repeat the same ssh-add calls.
+  if (process.platform === "win32" && sock !== WINDOWS_AGENT_PIPE && configuredSock !== WINDOWS_AGENT_PIPE) {
     const env = agentChildEnv(WINDOWS_AGENT_PIPE);
-    const agent = await probeAgent(WINDOWS_AGENT_PIPE, "Windows OpenSSH agent", env);
-    if (agent) return sock ? { agent, env, caveat: staleSockCaveat(sock) } : { agent, env };
+    const hit = await probeAgent(WINDOWS_AGENT_PIPE, "Windows OpenSSH agent", env);
+    // The IdentityAgent caveat supersedes the stale-socket one: with IdentityAgent set,
+    // SSH_AUTH_SOCK is not what connections use either.
+    const caveat = configCaveat ?? (sock ? staleSockCaveat(sock) : undefined);
+    if (hit) return { channel: { ...hit, env, caveat }, configCaveat };
   }
-  return null;
+  return { channel: null, configCaveat };
 }
 
-export async function ensureAgent(): Promise<AgentResult> {
-  const { agent, caveat } = await ensureAgentChannel();
+/**
+ * `host`, when given, is the host the caller is about to connect to, and `target` the
+ * login and port it will connect with (ssh_exec's `username` / `port`): when that host's
+ * ssh_config IdentityAgent (from `ssh -G`, resolved as ssh_exec resolves it) names a
+ * socket that answers, that agent is used, since it is the only one connections offer.
+ * Otherwise the plain order applies and the result carries a note saying so.
+ */
+export async function ensureAgent(host?: string, target?: SshGTarget): Promise<AgentResult> {
+  const { agent, caveat } = await ensureAgentChannel(host, target);
   return caveat ? { ...agent, message: `${agent.message} ${caveat}` } : agent;
 }
 
@@ -154,15 +300,15 @@ export async function ensureAgent(): Promise<AgentResult> {
 // agent would be orphaned (startedAgentPid keeps only the last one).
 let agentChannelQueue: Promise<unknown> = Promise.resolve();
 
-function ensureAgentChannel(): Promise<AgentChannel> {
-  const run = agentChannelQueue.then(ensureAgentChannelNow);
+function ensureAgentChannel(host?: string, target?: SshGTarget): Promise<AgentChannel> {
+  const run = agentChannelQueue.then(() => ensureAgentChannelNow(host, target));
   agentChannelQueue = run.catch(() => {});
   return run;
 }
 
-async function ensureAgentChannelNow(): Promise<AgentChannel> {
-  const found = await findReachableAgent();
-  if (found) return found;
+async function ensureAgentChannelNow(host?: string, target?: SshGTarget): Promise<AgentChannel> {
+  const { channel, configCaveat } = await findReachableAgent(host, target);
+  if (channel) return channel;
 
   if (process.platform === "win32") {
     // Skip the `ssh-agent -s` spawn below: on win32 it either errors (no Bourne-shell
@@ -177,10 +323,12 @@ async function ensureAgentChannelNow(): Promise<AgentChannel> {
         started: false,
         message: `Windows OpenSSH agent not running. Start it: ${WINDOWS_AGENT_START_COMMAND}`,
       },
+      caveat: configCaveat,
     };
   }
 
-  return { agent: await startAgent() };
+  const agent = await startAgent();
+  return agent.started ? { agent, caveat: configCaveat } : { agent };
 }
 
 async function startAgent(): Promise<AgentResult> {
@@ -205,7 +353,8 @@ async function startAgent(): Promise<AgentResult> {
         message:
           "Started new ssh-agent scoped to the ssh-mcp server process. " +
           "Your shell's environment is NOT modified — this agent is only visible " +
-          "to this MCP server and will terminate when the server exits. " +
+          "to this MCP server and is stopped when the server shuts down normally " +
+          "(a force-killed server leaves it running). " +
           "No keys loaded yet — use ssh_key_load to add one.",
       };
     }
@@ -283,7 +432,7 @@ function guessKeyType(filePath: string, fileName: string, content: string): stri
  * only wants the keys can read it without narrowing first.
  */
 export type SshKeyListing =
-  | { status: "ok"; dir: string; keys: KeyInfo[] }
+  | { status: "ok"; dir: string; keys: KeyInfo[]; caveat?: string }
   | { status: "no-dir"; dir: string; keys: KeyInfo[] }
   | { status: "unreadable"; dir: string; keys: KeyInfo[]; reason: string };
 
@@ -296,7 +445,8 @@ export async function listSshKeys(): Promise<KeyInfo[]> {
   return (await listSshKeysDetailed()).keys;
 }
 
-export async function listSshKeysDetailed(): Promise<SshKeyListing> {
+/** `host` / `target`: as for ensureAgent -- the agent its ssh_config IdentityAgent names decides "loaded". */
+export async function listSshKeysDetailed(host?: string, target?: SshGTarget): Promise<SshKeyListing> {
   const sshDir = join(homedir(), ".ssh");
   if (!existsSync(sshDir)) return { status: "no-dir", dir: sshDir, keys: [] };
 
@@ -304,7 +454,8 @@ export async function listSshKeysDetailed(): Promise<SshKeyListing> {
   // would pick (findReachableAgent), so a stale SSH_AUTH_SOCK beside a live Windows
   // agent does not mark every key "not loaded". Nothing is started here.
   const loadedFingerprints = new Set<string>();
-  for (const line of (await findReachableAgent())?.agent.keys ?? []) {
+  const search = await findReachableAgent(host, target);
+  for (const line of search.channel?.agent.keys ?? []) {
     const match = line.match(/(\S+:\S+)/);
     if (match) loadedFingerprints.add(match[1]);
   }
@@ -337,12 +488,19 @@ export async function listSshKeysDetailed(): Promise<SshKeyListing> {
     }),
   );
 
-  return { status: "ok", dir: sshDir, keys };
+  return search.configCaveat !== undefined
+    ? { status: "ok", dir: sshDir, keys, caveat: search.configCaveat }
+    : { status: "ok", dir: sshDir, keys };
 }
 
-export async function loadKey(keyPath: string): Promise<{ status: "ok" | "error"; message: string }> {
+/** `host` / `target`: as for ensureAgent -- the key goes into the agent its ssh_config IdentityAgent names. */
+export async function loadKey(
+  keyPath: string,
+  host?: string,
+  target?: SshGTarget,
+): Promise<{ status: "ok" | "error"; message: string }> {
   // Ensure agent is running first
-  const { agent, env: agentEnv, caveat } = await ensureAgentChannel();
+  const { agent, env: agentEnv, caveat, sshAdd } = await ensureAgentChannel(host, target);
   if (!agent.reachable) {
     return { status: "error", message: agent.message };
   }
@@ -364,7 +522,7 @@ export async function loadKey(keyPath: string): Promise<{ status: "ok" | "error"
   // runArgsAsync's timeout; with no askpass ssh-add reads the passphrase from stdin, which
   // runArgsAsync closes empty, so it fails at once (measured on MSYS ssh-add: exit 1, the
   // output only "Enter passphrase for <path>: ").
-  const { stdout, ok } = await runArgsAsync("ssh-add", ["--", resolved], {
+  const { stdout, ok } = await runArgsAsync(sshAdd ?? "ssh-add", ["--", resolved], {
     env: { ...agentEnv, SSH_ASKPASS_REQUIRE: "never" },
   });
   if (ok) {
@@ -376,7 +534,10 @@ export async function loadKey(keyPath: string): Promise<{ status: "ok" | "error"
   // which contain "passphrase". Match on those phrases directly so a too-open
   // key surfaces a chmod hint instead of the generic "Failed to load key".
   if (stdout.includes("UNPROTECTED PRIVATE KEY") || stdout.includes("too open") || stdout.includes("bad permissions")) {
-    return { status: "error", message: `Key ${resolved} has too-open permissions. Fix: chmod 600 ${resolved}` };
+    return {
+      status: "error",
+      message: `Key ${resolved} has too-open permissions. Fix: ${tightenKeyCommand(resolved)}`,
+    };
   }
 
   // The tool never prompts (see above), so the only way in is the user's own terminal.
@@ -406,6 +567,18 @@ export async function loadKey(keyPath: string): Promise<{ status: "ok" | "error"
   return { status: "error", message: `Failed to load key: ${stdout}` };
 }
 
+// The remedy for a key ssh-add refuses as too open. On Windows that check is an NTFS ACL
+// check (Win32-OpenSSH: only the owner, SYSTEM and Administrators may have access), which
+// chmod cannot change -- PowerShell and cmd have no chmod, and Git Bash's leaves the ACL
+// as it was. Dropping the inherited entries and granting the current user read access is
+// the fix; the PowerShell spelling, like WINDOWS_AGENT_START_COMMAND.
+function tightenKeyCommand(path: string): string {
+  if (process.platform === "win32") {
+    return `icacls "${path}" /inheritance:r /grant:r "$($env:USERNAME):(R)" (in PowerShell)`;
+  }
+  return `chmod 600 ${/\s/.test(path) ? `"${path}"` : path}`;
+}
+
 // configLookup lives in diagnose.ts (diagnose() needs it, and diagnose.ts cannot import
 // this module back); re-exported so its public home is unchanged.
 export { type ConfigLookupResult, configLookup } from "./diagnose.js";
@@ -431,9 +604,13 @@ type KnownHostRemoval = { result: "removed" | "absent" | "failed"; output: strin
 // marker means "absent" (under-claim), never "removed" (over-claim). That is
 // correct whichever stream a given OpenSSH build uses for the miss line.
 //
-// Both markers are anchored so `target` cannot forge them. isValidHostname
-// permits [a-zA-Z0-9._-] only, so a host can contain neither the space+colon of
-// "found: line" nor a trailing " updated." at end-of-line.
+// Both markers are anchored so `target` cannot forge them, and both need a SPACE
+// (" found: line N", " updated."). Every target passed here is whitespace-free: an
+// isValidHostname host ([a-zA-Z0-9._-]), its knownHostsTargets spelling (which adds
+// only brackets, colons and digits: `[::1]`, `[host]:2222`), or a HostKeyAlias that
+// passed knownHostsAliasName (one word, no whitespace). That whitespace rule is the
+// invariant this depends on -- relaxing either validator to admit a space would let a
+// target forge a "removed" result.
 const KEYGEN_REMOVED = [/(?:^|\s)found: line \d+/m, / updated\.$/m];
 
 // A known_hosts file that does not exist at all is not a failure -- there is simply
@@ -548,7 +725,22 @@ export async function fixKnownHosts(
   const scanHost = unbracketHost(target.host);
   const scanArgs = target.port !== 22 ? ["-H", "-p", String(target.port), scanHost] : ["-H", scanHost];
   const { stdout: scanOut, ok: scanOk } = await runArgsAsync("ssh-keyscan", scanArgs);
-  if (!scanOk || !scanOut.trim()) {
+  // Key lines only. ssh-keyscan writes its `# host:port SSH-2.0-...` banner comments to
+  // STDOUT too (measured on OpenSSH_10.6p2), so a scan that got a banner but no key can
+  // exit 0 (on a build that does not fail on "no keys") with a non-empty stdout. The
+  // guard used to test stdout alone, removed the old key, appended nothing and reported
+  // "Host key refreshed" -- the pin, and its MITM protection, silently gone. So the
+  // scan counts only if it produced at least one key line, decided BEFORE any removal.
+  // ssh-keyscan names what it scanned (hashed, with -H); under a HostKeyAlias each line's
+  // host field becomes the alias, the only name that entry is ever looked up by.
+  const lines = scanOk
+    ? scanOut
+        .trim()
+        .split(/\r?\n/)
+        .filter((l) => l.trim() !== "" && !l.startsWith("#"))
+        .map((l) => (alias !== undefined ? l.replace(/^\S+/, alias) : l))
+    : [];
+  if (lines.length === 0) {
     return {
       status: "error",
       message: `Could not scan host key for ${label}. Host may be unreachable. known_hosts was left unchanged.`,
@@ -595,18 +787,22 @@ export async function fixKnownHosts(
     }
   }
 
-  // ssh-keyscan names what it scanned (hashed, with -H); under a HostKeyAlias each line's
-  // host field becomes the alias, the only name that entry is ever looked up by.
-  const lines = scanOut
-    .trim()
-    .split(/\r?\n/)
-    .filter((l) => l.trim() !== "" && !l.startsWith("#"))
-    .map((l) => (alias !== undefined ? l.replace(/^\S+/, alias) : l));
-
   try {
     const knownHostsPath =
       writeFile === undefined || writeFile.implicit ? join(homedir(), ".ssh", "known_hosts") : writeFile.path;
-    appendFileSync(knownHostsPath, `\n${lines.join("\n")}\n`);
+    const text = `\n${lines.join("\n")}\n`;
+    try {
+      appendFileSync(knownHostsPath, text);
+    } catch (e: unknown) {
+      // appendFileSync creates the file but not its directory: on a fresh machine with
+      // no ~/.ssh (or a UserKnownHostsFile in a missing directory) the write threw
+      // ENOENT and the host could never be pinned through this tool. Create the
+      // directory (0o700, what ssh-keygen gives ~/.ssh) and write once more; any other
+      // error, or a second failure, is reported below.
+      if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
+      mkdirSync(dirname(knownHostsPath), { recursive: true, mode: 0o700 });
+      appendFileSync(knownHostsPath, text);
+    }
     actions.push(`Added new host key for ${label}`);
     return { status: "ok", message: `Host key refreshed for ${label}`, actions };
   } catch (e: unknown) {
@@ -657,17 +853,23 @@ export async function checkGitSsh(
   // The target is resolved first (one `ssh -G`, carrying the probe's login so a `Match
   // user git` block resolves as it does for the probe): ssh verifies against the
   // known_hosts files ssh -G names for it, the files the advice below works on.
+  //
+  // `known.disableCommand` switches off a KnownHostsCommand the target's ssh -G named, in
+  // the -o flags as in the -F file (without a -F file the flags are all there is), as
+  // probeSshConnection does. `{ user }` is the login `ssh -T user@host` dials as, so the
+  // unisolated-hop note's `ssh -G` sees the ProxyJump a `Match user` block sets for it.
   const target = await resolveScanTarget(host, undefined, user);
   const { stdout: text, note } = await runIsolatedSsh(
     host,
     (strict, cfg, known) => [
       "-T",
-      ...probeIsolationArgs(known.user, strict, cfg, known.global),
+      ...probeIsolationArgs(known.user, strict, cfg, known.global, known.disableCommand === true),
       "--",
       `${user}@${host}`,
     ],
     configDirs,
     target.knownHostsFiles,
+    { user },
   );
   return withProbeNote(await gitSshResult(host, text, target), note);
 }

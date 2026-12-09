@@ -1,8 +1,9 @@
 import { rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { type Connection, Server, utils } from "ssh2";
+import { type Connection, Server } from "ssh2";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ed25519KeyPair } from "./helpers/keys.js";
 
 // ---------------------------------------------------------------------------
 // Pooled ProxyJump hops, against REAL in-process ssh2 servers.
@@ -54,7 +55,7 @@ import { multiExec } from "../ops.js";
 import { ConnectionPool, isPoolFullError } from "../pool.js";
 import { clearSshConfigCache, exec } from "../ssh.js";
 
-const HOST_KEY = utils.generateKeyPairSync("ed25519").private;
+const HOST_KEY = ed25519KeyPair().private;
 
 interface TestServer {
   port: number;
@@ -294,8 +295,8 @@ describe("ConnectionPool -- pooled ProxyJump hops", () => {
     const { bastion, t1, t2 } = await topology();
     const keyA = join(fakeHome.path, "key_a");
     const keyB = join(fakeHome.path, "key_b");
-    writeFileSync(keyA, utils.generateKeyPairSync("ed25519").private);
-    writeFileSync(keyB, utils.generateKeyPairSync("ed25519").private);
+    writeFileSync(keyA, ed25519KeyPair().private);
+    writeFileSync(keyB, ed25519KeyPair().private);
     // Same bastion address and login, different identity file.
     sshG.table.set("bastion-a.test", sshGOutput(bastion.port, [`identityfile ${keyA}`]));
     sshG.table.set("bastion-b.test", sshGOutput(bastion.port, [`identityfile ${keyB}`]));
@@ -408,7 +409,7 @@ describe("ConnectionPool -- pooled ProxyJump hops", () => {
       const started = performance.now();
       try {
         const client = await pool?.acquire(target("t1.test"), { waitForCapacityMs: 3_000 });
-        expect(performance.now() - started).toBeLessThan(2_000);
+        expect(performance.now() - started).toBeLessThan(3_000 * 0.75);
         // The event loop kept turning while the call waited.
         expect(probe.ticks()).toBeGreaterThan(0);
         if (client) {
@@ -428,7 +429,7 @@ describe("ConnectionPool -- pooled ProxyJump hops", () => {
         const [result] = await multiExec(pool as ConnectionPool, [target("t1.test")], "hostname", 3_000);
         expect(result.error).toBeUndefined();
         expect(result.stdout.trim()).toBe("i-am-t1");
-        expect(performance.now() - started).toBeLessThan(2_000);
+        expect(performance.now() - started).toBeLessThan(3_000 * 0.75);
         expect(probe.ticks()).toBeGreaterThan(0);
       } finally {
         probe.stop();
@@ -500,9 +501,11 @@ describe("ConnectionPool -- pooled ProxyJump hops", () => {
   // gap between 5ms interval ticks stays far below the budget -- for 1, 2 and 5 waiters, and
   // for bastion waiters interleaved with direct ones.
   describe("concurrent waiters behind one unpooled bastion", () => {
-    // A spin holds the loop for the whole budget; a healthy run never blocks it for more than
-    // a handshake's worth of synchronous crypto.
-    const MAX_LOOP_GAP_MS = 250;
+    // A spin holds the loop for the WHOLE budget; a healthy run never blocks it for more than
+    // a handshake's worth of synchronous crypto. The bound is half the budget (never under
+    // 250ms), not a fixed 250ms: that still tells a spin from a healthy run, and a GC pause or
+    // an AV scan on a loaded machine cannot fail it with no regression.
+    const maxLoopGapFor = (budgetMs: number) => Math.max(250, budgetMs / 2);
 
     function loopMonitor() {
       let ticks = 0;
@@ -576,14 +579,15 @@ describe("ConnectionPool -- pooled ProxyJump hops", () => {
           const hosts = Array.from({ length: n }, (_, i) => `t${i + 1}.test`);
           const results = await parkAll(p, hosts, budget);
           const { ticks, maxGap } = stop();
-          expect(maxGap).toBeLessThan(MAX_LOOP_GAP_MS);
+          expect(maxGap).toBeLessThan(maxLoopGapFor(budget));
           expect(ticks).toBeGreaterThan(0);
           // Arrival order: t1 takes the two slots (its own and the bastion's) once they free.
           const [first, ...rest] = results;
           expect(first.ok).toBe(true);
           if (first.ok) {
             expect(first.out).toBe("i-am-t1");
-            expect(first.at).toBeLessThan(budget / 2);
+            // Won at the release (~100ms), not at the end of the budget.
+            expect(first.at).toBeLessThan(budget * 0.75);
           }
           // Cap 2 is then full of t1 + bastion, held: nobody else can get in.
           for (const r of rest) {
@@ -611,7 +615,7 @@ describe("ConnectionPool -- pooled ProxyJump hops", () => {
           const hosts = Array.from({ length: n }, (_, i) => `t${i + 1}.test`);
           const results = await parkAll(p, hosts, 5_000, 20);
           const { maxGap } = stop();
-          expect(maxGap).toBeLessThan(MAX_LOOP_GAP_MS);
+          expect(maxGap).toBeLessThan(maxLoopGapFor(5_000));
           expect(results.map((r) => (r.ok ? r.out : String(r.err)))).toEqual(
             hosts.map((h) => `i-am-${h.slice(0, -5)}`),
           );
@@ -630,7 +634,7 @@ describe("ConnectionPool -- pooled ProxyJump hops", () => {
         const hosts = ["t1.test", "d1.test", "t2.test", "d2.test", "t3.test"];
         const results = await parkAll(p, hosts, 5_000, 20);
         const { maxGap } = stop();
-        expect(maxGap).toBeLessThan(MAX_LOOP_GAP_MS);
+        expect(maxGap).toBeLessThan(maxLoopGapFor(5_000));
         expect(results.map((r) => (r.ok ? r.out : String(r.err)))).toEqual(hosts.map((h) => `i-am-${h.slice(0, -5)}`));
       } finally {
         clearTimeout(timer);
@@ -651,9 +655,10 @@ describe("ConnectionPool -- pooled ProxyJump hops", () => {
         const results = await multiExec(p, [target("t1.test"), target("t2.test")], "hostname", 2_000);
         const elapsed = performance.now() - started;
         expect(results.map((r) => r.error ?? r.stdout.trim())).toEqual(["i-am-t1", "i-am-t2"]);
-        expect(elapsed).toBeLessThan(1_000);
+        // A stale count left t2 parked for the whole 2_000ms budget.
+        expect(elapsed).toBeLessThan(2_000 * 0.75);
         expect(bastion.sessions).toBe(1);
-        expect(stop().maxGap).toBeLessThan(MAX_LOOP_GAP_MS);
+        expect(stop().maxGap).toBeLessThan(maxLoopGapFor(2_000));
       } finally {
         clearTimeout(timer);
         stop();
@@ -671,7 +676,7 @@ describe("ConnectionPool -- pooled ProxyJump hops", () => {
       try {
         const results = await parkAll(p, ["d1.test", "t1.test", "t2.test"], budget);
         const { maxGap } = stop();
-        expect(maxGap).toBeLessThan(MAX_LOOP_GAP_MS);
+        expect(maxGap).toBeLessThan(maxLoopGapFor(budget));
         expect(results[0].ok).toBe(true);
         for (const r of results.slice(1)) {
           expect(r.ok).toBe(false);
@@ -700,14 +705,48 @@ describe("ConnectionPool -- pooled ProxyJump hops", () => {
         await new Promise((r) => setTimeout(r, 20));
         p.release(other); // one slot: t1 is woken first, but d1 is the one it fits
         const won = await d1;
-        expect(performance.now() - started).toBeLessThan(300);
+        // d1 wins right after the release (~40ms); a missed hand-off waits out the 600ms budget.
+        expect(performance.now() - started).toBeLessThan(600 * 0.75);
         expect((await exec(won, "hostname")).stdout.trim()).toBe("i-am-d1");
         expect(isPoolFullError(await t1)).toBe(true);
-        expect(stop().maxGap).toBeLessThan(MAX_LOOP_GAP_MS);
+        expect(stop().maxGap).toBeLessThan(maxLoopGapFor(600));
       } finally {
         stop();
       }
     });
+  });
+
+  it("a full pool admitting a target behind an idle pooled bastion evicts another idle entry, not the bastion", async () => {
+    // Eviction picked the FIRST idle entry in insertion order, before the dial, without
+    // knowing the route. An idle bastion (its last target gone) is usually the oldest entry,
+    // so it was ended -- and the target's hop acquire then redialed it, evicting a second
+    // entry to do so: an extra bastion login and an idle connection lost for nothing.
+    const { bastion } = await topology();
+    const other = await startEchoServer("i-am-other");
+    servers.push(other);
+    sshG.table.set("other.test", sshGOutput(other.port));
+    pool = new ConnectionPool({ maxPoolSize: 3 });
+    const p = pool;
+
+    // The bastion goes idle once t1 is gone: [bastion (idle)].
+    const t1 = await p.acquire(target("t1.test"));
+    p.release(t1);
+    t1.end();
+    await waitFor(() => p.size === 1);
+    // [bastion (idle), direct (idle), other (held)] -- full.
+    const direct = await p.acquire(target("direct.test"));
+    p.release(direct);
+    const held = await p.acquire(target("other.test"));
+    expect(p.stats).toEqual({ active: 1, idle: 2 });
+
+    const t2 = await p.acquire(target("t2.test"));
+    expect((await exec(t2, "hostname")).stdout.trim()).toBe("i-am-t2");
+    // The bastion was reused, not redialed; the idle direct connection made room.
+    expect(bastion.sessions).toBe(1);
+    expect(p.size).toBe(3);
+    expect(p.connectCount).toBe(5); // bastion, t1, direct, other, t2 -- no second bastion
+    p.release(t2);
+    p.release(held);
   });
 
   it("drain closes hop connections too", async () => {

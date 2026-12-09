@@ -1,10 +1,10 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: the ${VAR} strings here are literal ssh_config text under test, not templates.
-import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ed25519KeyPair } from "./helpers/keys.js";
 
 // ---------------------------------------------------------------------------
 // What this suite pins
@@ -60,10 +60,14 @@ const HOME = join(ROOT, "home");
 mkdirSync(join(HOME, ".ssh"), { recursive: true });
 stubs.home = HOME;
 
+// Keys come from ssh2's own generator (helpers/keys.ts), not a module-level ssh-keygen
+// spawn: on a box without ssh-keygen (a minimal CI container) that spawn threw ENOENT at
+// import and aborted the whole file with "no tests". Neither key's provenance matters
+// here -- one must parse unencrypted, the other must be refused without its passphrase.
 const plainKey = join(ROOT, "plain");
-execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-C", "", "-f", plainKey, "-q"], { stdio: "ignore" });
+writeFileSync(plainKey, ed25519KeyPair().private, { mode: 0o600 });
 const encKey = join(ROOT, "enc");
-execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "hunter2", "-C", "", "-f", encKey, "-q"], { stdio: "ignore" });
+writeFileSync(encKey, ed25519KeyPair({ passphrase: "hunter2" }).private, { mode: 0o600 });
 
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 

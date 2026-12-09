@@ -1427,6 +1427,14 @@ describe("probeSshConnection builds the ssh argv it claims to", () => {
     `GlobalKnownHostsFile=${globalKnownHosts}`,
     "-o",
     "UpdateHostKeys=no",
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ControlPath=none",
+    "-o",
+    "ControlPersist=no",
+    "-o",
+    "VerifyHostKeyDNS=no",
     "-F",
     expect.stringMatching(/ssh-mcp-probe-[^/]+\/ssh_config$/),
     "-p",
@@ -1982,7 +1990,8 @@ describe("G1 -- diagnose() assembles suggestions and the overall ladder", () => 
     // rewording checkConnectivity's message silently drops these two suggestions.
     // Pinned so that coupling is visible rather than accidental.
     scriptMachine({ conn: { fail: true, stderr: "Permission denied (publickey)." } });
-    process.env.SSH_AUTH_SOCK = "/tmp/agent.sock";
+    setPlatform("linux");
+    setEnv("SSH_AUTH_SOCK", "/tmp/agent.sock");
 
     const report = await diagnose("web1.test");
 
@@ -2019,7 +2028,8 @@ describe("G1 -- diagnose() assembles suggestions and the overall ladder", () => 
 
   it("resolves `overall` as error > warning > ok, not by counting", async () => {
     scriptMachine({ conn: { fail: true, stderr: "Connection refused" } });
-    process.env.SSH_AUTH_SOCK = "/tmp/agent.sock";
+    setPlatform("linux");
+    setEnv("SSH_AUTH_SOCK", "/tmp/agent.sock");
     expect((await diagnose("web1.test")).overall).toBe("error");
 
     // No error, one warning (host absent from known_hosts) -> warning, not ok.
@@ -2328,6 +2338,7 @@ describe("G7 -- configLookup's error branch and field mapping", () => {
 
     const result = await configLookup("web1.test");
 
+    expect("error" in result).toBe(false);
     if (!("error" in result)) {
       expect(result.proxyJump).toBeUndefined();
       expect(result.proxyCommand).toBeUndefined();

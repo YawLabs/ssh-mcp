@@ -17,7 +17,10 @@
 // U+2029), so `  rm x` and `ls\nrm x` are caught -- see enforcePolicy. Other separators such as
 // `;` are not. The line split is shell-blind, so it can also deny a heredoc body, a quoted
 // multi-line string or a backslash-newline continuation line that merely starts with a denied
-// word: deny-only false positives, accepted.) A whitelist
+// word: deny-only false positives, accepted. Leading `NAME=value` assignments -- the `env`
+// parameter's prefix included -- the reserved words `!` / `time` / `coproc` and the `eval` /
+// `exec` / `command` / `builtin` / `env` prefixes do not evade it either, nor does a tab in place
+// of a space. Quoted spellings (`'exec' rm`, `\rm`) still do.) A whitelist
 // is stronger, but an allowed program can itself run things (`find -exec`, `awk` system(),
 // `tar --checkpoint-action`), and an agent that has a shell and the credential by any other
 // route is not constrained by anything in this server.
@@ -113,10 +116,138 @@ const SHELL_CONTROL_SYNTAX = /\$[([{]|@\{|[;&|`<>()\r\n\v\f\u0085\u2028\u2029]/;
 // An assignment at the start of the command -- `NAME=`, `NAME+=` or `NAME[i]=` -- which the
 // shell applies to the command that follows, the way LD_PRELOAD and PATH redirect an allowed
 // program. The `export` / `env` spellings are the same redirection by another name
-// (`env LD_PRELOAD=... ls`), so a leading `export ` or `env ` is refused too. The keyword
-// needs a following whitespace, so a word that merely STARTS with one (`environment`) is
-// unaffected, and a later `env` argument (`ls env x`) is untouched because the anchor is `^`.
-const LEADING_ASSIGNMENT = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=|(?:export|env)\s)/;
+// (`env LD_PRELOAD=... ls`), so a leading `export` or `env` followed by another word is refused
+// too. A word that merely STARTS with one (`environment`) is unaffected, and a later `env`
+// argument (`ls env x`) is untouched: only the leading run of words is looked at.
+//
+// That run may hold words the shell looks THROUGH, and the assignment still applies (all measured
+// with GNU bash 5.3 and dash; src/tests/policy-prefix-words.test.ts runs the probes):
+// - the bash reserved words `!`, `time` (with `-p` / `--`) and `coproc`
+//   (`! LD_PRELOAD=x ls`, `time -- LD_PRELOAD=x ls`);
+// - the builtins that run their operands as a command -- `eval` (which also RE-PARSES them, so
+//   `eval 'LD_PRELOAD=x' ls` and `eval ' LD_PRELOAD=x' ls` apply it), `exec`, `command` and
+//   `builtin` -- with their options (`exec -a NAME`, `command -p`, `--`), in front of an
+//   assignment or of `env` (`command env LD_PRELOAD=x ls`, `exec env ...`).
+// So startsWithAssignment walks the blank-separated words, skipping those, and refuses on the
+// first word that is an assignment or `env` / `export`. Quote-blind like SHELL_CONTROL_SYNTAX: a
+// word is compared with every quote, backslash and `$` removed, since a quoted BUILTIN name still
+// runs the builtin (`'eval'`, `e\val`, `$'eval'`, `\env`), and `eval` re-reads quoted text. A word
+// left empty by that (a quoted blank) is skipped too. A word the shell EXPANDS -- a `$` parameter,
+// a `{a,b}` brace or a `*` / `?` / `[` glob (matched against the remote cwd, where the ungated
+// SFTP tools can plant a file named `eval` or `X=1`) -- is unknown: it may become `eval` / `env`
+// (`{eval,} X=1 ls`, `ev?l X=1 ls`), so it is skipped like a prefix word, and it may become the
+// assignment itself under a re-parse (`eval $X ls`, `eval {X=1,} ls`, `eval X?1 ls`). So an
+// unknown word holding `=`, or one after `eval` or after another unknown word, is refused outright.
+// A bare `[` / `[[` is the test command, not a glob. Unknown means fail closed.
+// An external wrapper (`nohup env ...`, `/usr/bin/env ...`, `sudo`) is NOT seen through: that set
+// is open-ended, and the guard rail there is the whitelist pattern.
+// It matters only to a whitelist pattern not anchored at `^`, which can match past the prefix.
+const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/;
+const PREFIX_WORDS = new Set(["!", "time", "coproc", "eval", "exec", "command", "builtin"]);
+const QUOTING_CHARS = /['"\\$]/g;
+// bash splits words on space, tab and newline only: a Unicode blank (NBSP, U+3000, ...) stays
+// inside a word, so JS `\s` here would read one bash word as two (`exec -a N<NBSP>foo env ...`).
+const WORD = /[^ \t\n]+/g;
+// A subscripted name whose `[...]` runs past this word: bash reads `a[ 1 ]=3` as ONE assignment.
+const OPEN_SUBSCRIPT = /^[A-Za-z_][A-Za-z0-9_]*\[[^\]]*$/;
+// What makes a word expand: a parameter, a brace, a glob. Tested on the RAW word for `$` (so a
+// quoted `'$'` counts, which only refuses more) and on the dequoted word for the rest.
+// Tilde is left out: `~+` / `~-` do expand (to $PWD / $OLDPWD, which `eval ~+ ls` re-parses), but
+// a fresh remote shell starts in the login directory with OLDPWD unset, and a caller who could
+// choose either value could already choose the command.
+const EXPANDING_WORD = /[{*?[]/;
+
+// A word that may be the ARGUMENT of an option (`exec -a NAME`, or `env -u NAME` / `-C DIR` hidden
+// in an unknown word): true when the shell may make it more than one word, or it holds `=`. That
+// is an expansion (`$`, backtick, brace, glob), which can split it (`exec -a {N,env,X=1} ls` runs
+// `exec -a N env X=1 ls`), or ANY quote or backslash: `exec -a 'N foo' env X=1 ls` passes `N foo`
+// as one word, so the blank-split walk would read `foo'` as the command word. Quote-blind, so even
+// a balanced quote is refused: shells disagree about where a quoted word ends (fish reads `\'`
+// inside single quotes as an escape), and a NAME never needs quoting.
+function optionArgumentMayHide(raw: string): boolean {
+  if (/[$`'"\\]/.test(raw)) return true;
+  return EXPANDING_WORD.test(raw) || raw.includes("=");
+}
+
+function startsWithAssignment(command: string): boolean {
+  const words = [...command.matchAll(WORD)];
+  let afterPrefix = false;
+  // Set once `eval`, or a word that may expand to it, has been seen: what follows is re-parsed.
+  let mayReparse = false;
+  // Set once an unknown (expanding) word has been seen: it may have been `env`, `exec -a`, or any
+  // option of theirs, so from then on every option word may take the next word as its argument.
+  let afterUnknown = false;
+  // The next word may be an option's argument rather than a command word or a prefix word.
+  let pendingArgument = false;
+  for (let i = 0; i < words.length; i++) {
+    const raw = words[i][0];
+    const word = raw.replace(QUOTING_CHARS, "");
+    const maybeArgument = pendingArgument;
+    pendingArgument = false;
+    // An argument is checked, not skipped unread: it may split into several words. A plain one
+    // is then consumed below. It may equally be the word it looks like (a prefix word, an option,
+    // `env`), so it falls through to those checks first: walking on can only refuse more.
+    if (maybeArgument && optionArgumentMayHide(raw)) return true;
+    if (ASSIGNMENT_WORD.test(word)) return true;
+    // Tested at most once: the walk ends on this word either way.
+    if (OPEN_SUBSCRIPT.test(word)) {
+      return ASSIGNMENT_WORD.test(command.slice(words[i].index).replace(QUOTING_CHARS, ""));
+    }
+    // Followed by another word, or by a trailing blank (`env `), as the old `(?:export|env)\s`
+    // anchor refused. A bare `env` / `export` with nothing after it only prints.
+    if (word === "env" || word === "export") return i < words.length - 1 || /[ \t\n]$/.test(command);
+    // The test command, not a glob. (As an argument it was refused above, as a glob would be.)
+    if (word === "[" || word === "[[") return false;
+    if (raw.includes("$") || EXPANDING_WORD.test(word)) {
+      if (mayReparse || word.includes("=")) return true;
+      afterPrefix = true;
+      mayReparse = true;
+      afterUnknown = true;
+      // It may end in an option that takes the next word (`{exec,-a} N env ...`, `$'-a' N ...`).
+      pendingArgument = true;
+      continue;
+    }
+    if (PREFIX_WORDS.has(word) || word === "") {
+      afterPrefix = true;
+      if (word === "eval") mayReparse = true;
+      continue;
+    }
+    // An option of a prefix word: `time -p`, `command -p`, `exec -cl`, `--`. `exec -a NAME` takes
+    // an argument: the rest of the word after the `a` (`-aNAME`, `-caNAME`), or the NEXT word
+    // when the `a` ends the cluster (`-a NAME`, `-ca NAME`); after an unknown word ANY option
+    // may (`{env,} -u NAME`, `{env,} -C DIR`, `--unset NAME`). That next word is checked by
+    // optionArgumentMayHide above. A quote or backslash in the option word itself is refused:
+    // an attached argument may hold a blank (`-a'N foo'`) and `"-a"` is still `-a`. No option of
+    // a prefix word holds `=`, but after an unknown word (which may become `env`) one can be
+    // env's `--split-string=X=1\ ls` / `-SX=1\ ls`, which applies `X=1` itself: refused too.
+    if (afterPrefix && word.startsWith("-")) {
+      if (word.includes("=") || /['"\\]/.test(raw)) return true;
+      if (afterUnknown || /^-[A-Za-z]*a$/.test(word)) pendingArgument = true;
+      continue;
+    }
+    // A plain word where an argument may stand: consumed as that argument. If it was really the
+    // command word, walking on past it can only refuse more.
+    if (maybeArgument) continue;
+    return false;
+  }
+  return false;
+}
+
+// Blacklist only: a run of leading words the shell runs the command word AFTER -- the reserved
+// words and builtins above (with the options bash accepts: `time -p --`, `exec -cl -a NAME --`
+// with `-aNAME` / `-ca NAME`, `command -p --`), `env` (with `-i`, `-v`, `-`, `--`, and `-u NAME` / `-C DIR` / `--unset=` /
+// `--chdir=`, which take an argument; `-S` is not split), and `NAME=value` assignments whose
+// value is any mix of '...', "...", backslash escapes and bare non-blank text. That covers shellQuote's
+// `'a'\''b'`, so the prefix the `env` parameter builds is one of these runs. A blacklist is also
+// tested with the run stripped, so `FOO=1 rm x`, `time rm x`, `exec rm x`, `env rm x` and an
+// `env`-prefixed `rm x` meet a `^rm ` anchor. `command -v rm` is left alone (it prints, it does
+// not run rm). Deny-only and shell-blind like LEADING_BLANKS: a misparse adds a candidate, it
+// never removes one. Quoted, brace and glob spellings (`'exec' rm`, `{exec,} rm`) are not
+// stripped, like `\rm` itself. Linear:
+// every word must end in a blank, the alternatives are told apart by their first characters, and
+// a value holds no unquoted blank.
+const LEADING_COMMAND_PREFIX =
+  /^(?:(?:!|time(?:\s+-p)?(?:\s+--)?|coproc|eval(?:\s+--)?|exec(?:\s+-(?:[cl]*a\s*\S+|[cl]+))*(?:\s+--)?|command(?:\s+-p)?(?:\s+--)?|builtin(?:\s+--)?|env(?:\s+(?:-[iv]*[uC]\s*\S+|--(?:unset|chdir)=\S+|-[iv]+|-(?=\s)))*(?:\s+--)?|[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\[\s\S]|[^\s'"\\])*)\s+)+/;
 
 // A counted quantifier: `{n}`, `{n,}` or `{n,m}`. Consumed whole, so a comma in it stays part of
 // the pattern and its `}` is never read as closing an escaped `\{`. `{,n}` is not one in JS (it
@@ -156,6 +287,17 @@ const LEADING_BLANKS = /^\s+/;
 // Line terminators a blacklist splits the command on: CR, LF, and the NEL / U+2028 / U+2029 that
 // PowerShell also treats as newlines. Deny-only, like LEADING_BLANKS.
 const LINE_BREAK = /[\r\n\u0085\u2028\u2029]/;
+
+// FIVE SCANNERS, ONE SET OF RULES. hasLooseQuantifier, alternationBeforeBraceClose,
+// backreferenceCrossesSplit, hasUnnestedAlternation and splitPatternList each walk a pattern with
+// their own copy of the same lexical rules: a backslash consumes the character after it, a class
+// runs from `[` to the first unescaped `]` and hides everything inside it, a counted quantifier
+// (COUNTED_QUANTIFIER) is consumed whole, and a class that is only a brace (CLASS_OPEN_BRACE /
+// CLASS_CLOSE_BRACE) is that brace. They agree today. A change to any of those rules must be made
+// in every scanner that has it, or the whitelist refusal and the blacklist split will disagree
+// about where a span ends. (One shared tokenizer, or a list delimiter that cannot appear in a
+// regex, would remove the duplication; that rewrite needs its own pass, since every heuristic
+// here is pinned by the policy tests.)
 
 /** Why a pattern that `new RegExp` accepted was still refused. */
 const LOOSE_QUANTIFIER_NOTE =
@@ -667,6 +809,25 @@ function splitPatternList(raw: string): {
   return { entries, ambiguousClasses, ambiguousBraces, unclosedBraces, alternationBraces, backreferenceBraces };
 }
 
+// A raw line terminator (CR, LF, VT, FF, NEL, U+2028, U+2029) in a pattern entry. See parsePatterns.
+const RAW_LINE_BREAK = /[\r\n\v\f\u0085\u2028\u2029]/;
+
+/**
+ * Drop the first line break of the entry's trailing whitespace run, and everything after it:
+ * what `/[break]\s*$/` removes, in linear time. That regex is retried from every break in the
+ * entry, so an entry holding 100k breaks cost ~16 s on every enforcePolicy call. NEL is a break
+ * but not `\s`, so it can only be the first character of the removed run.
+ */
+function stripTrailingLineBreak(entry: string): string {
+  let start = entry.length;
+  while (start > 0 && /\s/.test(entry[start - 1])) start--;
+  if (start > 0 && entry[start - 1] === "\u0085") return entry.slice(0, start - 1);
+  for (let i = start; i < entry.length; i++) {
+    if (RAW_LINE_BREAK.test(entry[i])) return entry.slice(0, i);
+  }
+  return entry;
+}
+
 /** "escaped" when a top-level `\{` / `\}` is one end of the span, else "literal" (`[{]`, `[}]`, `}`). */
 function braceKind(span: BraceSpan): string {
   return span.literal ? "literal" : "escaped";
@@ -699,8 +860,24 @@ function parsePatterns(raw: string | undefined, envVarName: string): RegExp[] {
     // Trim LEADING whitespace only -- handles the "^ls, ^df" comma-then-space style
     // without silently stripping a significant trailing space. Patterns like "^rm "
     // (blocks `rm foo` but not `rmdir`) rely on the trailing space being preserved.
-    const cleaned = p.replace(/^\s+/, "");
+    //
+    // A line break at the END of an entry is stripped, with any blanks after it: a CRLF .env file
+    // or a YAML block scalar (`value: |`) leaves one there, and kept it is a literal the pattern
+    // then requires, so the entry silently stops matching -- a blacklist deny that turns itself
+    // off. Blanks BEFORE the break stay, so `^rm \r\n` is still `^rm `. Dropping a trailing
+    // literal can only widen what the pattern matches.
+    const cleaned = stripTrailingLineBreak(p.replace(/^\s+/, ""));
     if (!cleaned) continue;
+    // A raw line break left INSIDE an entry means a newline-separated list (`^rm \n^reboot`), which
+    // compiles as one pattern needing a literal newline and denies nothing. Refused: the separator
+    // is a comma. An escaped `\n` (backslash, n) is regex syntax and is not affected.
+    if (RAW_LINE_BREAK.test(cleaned)) {
+      malformed.push(
+        `${JSON.stringify(cleaned)} (contains a line break: entries are separated by commas, not newlines,` +
+          " so this would be one pattern that only matches a command containing that line break)",
+      );
+      continue;
+    }
     try {
       const re = new RegExp(cleaned);
       if (hasLooseQuantifier(re.source)) malformed.push(`"${cleaned}" (${LOOSE_QUANTIFIER_NOTE})`);
@@ -810,7 +987,7 @@ function checkWhitelistedShape(command: string, context: PolicyContext): void {
     `If this deployment really needs it, an administrator can set ${ALLOW_SHELL_SYNTAX_VAR}=1, which` +
     " returns to pattern-only matching and makes each pattern responsible for the entire command string.";
 
-  if (LEADING_ASSIGNMENT.test(command)) {
+  if (startsWithAssignment(command)) {
     const fix = context.envPrefixApplied
       ? "Remove the `env` parameter from this call."
       : "Remove the assignment and run the command on its own.";
@@ -913,14 +1090,29 @@ export function enforcePolicy(command: string, context: PolicyContext = {}): voi
   // Only a blacklist: a whitelist must match the command as given, and its shell-syntax check
   // already refuses any line break. Testing extra strings can only deny more. An empty trimmed
   // copy is skipped, as an empty line is: an all-blank command is tested only as given.
-  const candidates = new Set([command]);
+  //
+  // Each of those is then also tested with a leading run of assignments and reserved words
+  // stripped (LEADING_COMMAND_PREFIX), because the shell still runs the word after them: the `env`
+  // parameter's `A='1' ` prefix, or the caller's own `FOO=1 rm x` / `time rm x`, would otherwise
+  // move the verb off a `^rm ` anchor. And every candidate is tested once more with each tab read
+  // as a space, since sh splits words on both: `rm<TAB>-rf /` meets `^rm `.
+  const base = new Set([command]);
   const leftTrimmed = command.replace(LEADING_BLANKS, "");
-  if (leftTrimmed) candidates.add(leftTrimmed);
+  if (leftTrimmed) base.add(leftTrimmed);
   if (LINE_BREAK.test(command)) {
     for (const line of command.split(LINE_BREAK)) {
       const trimmed = line.replace(LEADING_BLANKS, "");
-      if (trimmed) candidates.add(trimmed);
+      if (trimmed) base.add(trimmed);
     }
+  }
+  const candidates = new Set<string>();
+  for (const candidate of base) {
+    candidates.add(candidate);
+    const unprefixed = candidate.replace(LEADING_BLANKS, "").replace(LEADING_COMMAND_PREFIX, "");
+    if (unprefixed) candidates.add(unprefixed);
+  }
+  for (const candidate of [...candidates]) {
+    if (candidate.includes("\t")) candidates.add(candidate.replace(/\t/g, " "));
   }
   for (const pattern of blacklist) {
     if ([...candidates].some((candidate) => pattern.test(candidate))) {

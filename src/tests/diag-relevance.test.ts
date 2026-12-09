@@ -71,7 +71,24 @@ vi.mock("ssh2", async () => {
           return void this.emit("error", new Error("Host denied (verification failed)"));
         }
         const error = edges.dial.errorByHost.get(cfg.host) ?? edges.dial.error;
-        if (error) return void this.emit("error", error);
+        if (error) {
+          this.emit("error", error);
+          // Real ssh2 (1.17 lib/client.js) RECOVERS from an agent-level error: it moves on
+          // to the next method and, with none left, emits its own terminal "All configured
+          // authentication methods failed" and ends the connection. settleConnection waits
+          // for that terminal error, so a fake that stopped after the agent error would
+          // leave the dial pending forever.
+          if ((error as { level?: unknown }).level === "agent") {
+            this.emit(
+              "error",
+              Object.assign(new Error("All configured authentication methods failed"), {
+                level: "client-authentication",
+              }),
+            );
+          }
+          // Every failed ssh2 dial ends with `close`.
+          return void this.emit("close");
+        }
         this.emit("ready");
       });
       return this;

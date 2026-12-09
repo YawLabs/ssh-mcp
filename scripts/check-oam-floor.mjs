@@ -52,16 +52,63 @@ const REPO_ROOT =
 const OAM_RELEASES_API = "https://api.github.com/repos/YawLabs/oam/releases/latest";
 const FETCH_TIMEOUT_MS = 10_000;
 
-/** Files that quote the floor, with the line-level rules applied below. */
-const SCANNED = ["bin/ssh-mcp.mjs", "README.md", "src/tests/launcher.test.ts"];
+/**
+ * Files that quote the floor, with the sentence-level rules applied below.
+ * CLAUDE.md states the floor too ("OAM_MIN (the latest oam release, X.Y.Z)") and
+ * was once left a release behind while every gate passed. CHANGELOG.md is read
+ * only in its [Unreleased] section: every released entry describes the floor of
+ * ITS release, which is the point of a changelog.
+ */
+const SCANNED = ["bin/ssh-mcp.mjs", "README.md", "src/tests/launcher.test.ts", "CLAUDE.md", "CHANGELOG.md"];
+
+/** The part of a file that is scanned: all of it, except CHANGELOG's released entries. */
+function scannedLines(rel, text) {
+  const lines = text.split("\n");
+  if (rel !== "CHANGELOG.md") return lines.map((raw, i) => ({ raw, no: i + 1 }));
+  const start = lines.findIndex((l) => /^## \[Unreleased\]/i.test(l));
+  if (start === -1) return [];
+  const out = [];
+  for (let i = start + 1; i < lines.length && !/^## \[/.test(lines[i]); i++) out.push({ raw: lines[i], no: i + 1 });
+  return out;
+}
 
 /**
- * A line is making a claim ABOUT the floor when it carries one of these. Chosen
+ * A line split into sentences, the unit FLOOR_CLAIM and ABOUT_OAM are decided
+ * over. README and CLAUDE.md paragraphs are ONE physical line each, so a
+ * line-level HISTORICAL exemption skipped a whole paragraph -- the current floor
+ * claim along with the history clause beside it ("serves only on oam X or newer
+ * ... used to be broken on oam 0.20.2"), and a stale floor there passed. A split
+ * needs whitespace after the punctuation, so the dots inside a version or a file
+ * name never split.
+ */
+function sentences(line) {
+  return line.split(/(?<=[.!?])\s+/);
+}
+
+/**
+ * A sentence split further into clauses, at `;` and at a dash set off by spaces
+ * (` -- `, or an em-dash): the unit HISTORICAL is applied to, so it exempts a
+ * history clause ("-- the gap that used to earn one is closed") and not the claim
+ * beside it. Only HISTORICAL: whether the sentence is a floor claim about oam at
+ * all is decided over the whole sentence, because real claims put the floor word,
+ * "oam" and the version in different clauses -- "The latest oam release, X.Y.Z --
+ * bump OAM_MIN ...", "...; and uses the newest one at X.Y.Z or newer", "older
+ * than X.Y.Z, not runnable, or a shim" between em-dashes. Deciding that per clause
+ * left all three unchecked.
+ */
+function clauses(sentence) {
+  return sentence.split(/(?<=;)\s+|\s+(?:--|\u2014)\s+/);
+}
+
+/**
+ * A sentence is making a claim ABOUT the floor when it carries one of these. Chosen
  * from how the floor is actually phrased in this repo rather than invented
  * (X.Y.Z standing for the floor): "X.Y.Z or newer", "older than X.Y.Z",
- * "oam X.Y.Z is the minimum", "the current X.Y.Z floor", and the constant itself.
+ * "oam X.Y.Z is the minimum", "The minimum is the latest oam release, currently
+ * X.Y.Z", "the current X.Y.Z floor", README's Requirements bullet "oam X.Y.Z+",
+ * and the constant itself.
  */
-const FLOOR_CLAIM = /or newer|older than|is the minimum|floor|OAM_MIN/i;
+const FLOOR_CLAIM = /or newer|older than|\bminimum\b|floor|OAM_MIN|\d\+(?![\d.])/i;
 
 /**
  * ...and it has to be about OAM. In aws-mcp, where this was written, the scan
@@ -76,9 +123,18 @@ const ABOUT_OAM = /\boam\b|OAM_MIN|OAM_BIN/i;
  * it is the point. Every one of these is a real sentence in the repo: the startup
  * numbers "taken with oam 0.8.2, long before the current floor", the sandbox note
  * "re-measured against oam X.Y.Z", and the launcher comment about a bug where it
- * "bound to 0.9.0" despite a newer oam being on PATH.
+ * "bound to 0.9.0" despite a newer oam being on PATH; and the README's "while
+ * oam 0.20.2 was the floor". Applied to one clause at a time (see `clauses`),
+ * so it exempts the history clause and not the sentence around it.
  */
-const HISTORICAL = /taken with|re-measured|long before|used to|bound to|before 0\.9\.0/i;
+const HISTORICAL = /taken with|re-measured|long before|used to|bound to|before 0\.9\.0|was the floor/i;
+
+/**
+ * A previous floor quoted beside the new one, the changelog's "is now X.Y.Z (was
+ * W.V.U)". Only that one token is set aside, like HOST_VERSION below; the rest of
+ * the sentence is still checked.
+ */
+const PREVIOUS_VERSION = /\bwas (?:oam )?\d+\.\d+\.\d+/gi;
 
 const VERSION_RE = /(\d+)\.(\d+)\.(\d+)/g;
 
@@ -118,6 +174,8 @@ export function readFloor(root) {
 
 /**
  * Every floor claim in the repo that names a version other than the floor.
+ * FLOOR_CLAIM and ABOUT_OAM are decided per sentence and HISTORICAL per clause,
+ * never per line; see `sentences` and `clauses`.
  *
  * Backslashes are stripped before matching because launcher.test.ts states the
  * floor inside a regex literal (`older than X\.Y\.Z`), and that is a floor claim
@@ -133,28 +191,34 @@ export function findDrift(root, floor) {
     } catch {
       continue; // a tree without this file is not this check's business
     }
-    const lines = text.split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      const raw = lines[i];
-      if (!FLOOR_CLAIM.test(raw) || !ABOUT_OAM.test(raw) || HISTORICAL.test(raw)) continue;
-      const line = raw.replaceAll("\\", "");
-      // A HOST version beside the floor is not a floor claim: "this process is oam
-      // 0.9.0, older than X.Y.Z" names the oam that was found AND the floor, and
-      // both belong there. Only that one token is set aside. This used to skip any
-      // line that named the floor, which passed a table row holding "X.Y.Z or
-      // newer" beside a stale "older than <old floor>" -- the README's env-var
-      // rows, after the 0.17.0 bump.
-      const claims = line
-        .replace(HOST_VERSION, "is oam <host>, older than")
-        .replace(SYNTHETIC_FLOOR, "<synthetic floor>");
-      for (const m of claims.matchAll(VERSION_RE)) {
-        if (m[0] !== want) {
-          problems.push({ file: rel, line: i + 1, found: m[0], text: raw.trim().slice(0, 110) });
+    for (const { raw, no } of scannedLines(rel, text)) {
+      for (const sentence of sentences(raw)) {
+        if (!FLOOR_CLAIM.test(sentence) || !ABOUT_OAM.test(sentence)) continue;
+        for (const clause of clauses(sentence)) {
+          if (!HISTORICAL.test(clause)) checkClaim(clause, raw, no, rel, want, problems);
         }
       }
     }
   }
   return problems;
+}
+
+/** Record every version in one clause of a floor-claim sentence that is not the floor. */
+function checkClaim(clause, raw, no, rel, want, problems) {
+  // A HOST version beside the floor is not a floor claim: "this process is oam
+  // 0.9.0, older than X.Y.Z" names the oam that was found AND the floor, and
+  // both belong there. Only that one token is set aside. This used to skip any
+  // line that named the floor, which passed a table row holding "X.Y.Z or
+  // newer" beside a stale "older than <old floor>" -- the README's env-var
+  // rows, after the 0.17.0 bump.
+  const claims = clause
+    .replaceAll("\\", "")
+    .replace(HOST_VERSION, "is oam <host>, older than")
+    .replace(SYNTHETIC_FLOOR, "<synthetic floor>")
+    .replace(PREVIOUS_VERSION, "was <previous floor>");
+  for (const m of claims.matchAll(VERSION_RE)) {
+    if (m[0] !== want) problems.push({ file: rel, line: no, found: m[0], text: raw.trim().slice(0, 110) });
+  }
 }
 
 /**

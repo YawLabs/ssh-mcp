@@ -827,21 +827,25 @@ describe("enforcePolicy", () => {
       }
     });
 
-    it("the assignment check only sees the bare `env ` spelling, so other spellings still pass", () => {
-      // PINS A LIMIT, not desired behaviour. LEADING_ASSIGNMENT anchors on the literal
-      // `env ` keyword, and a whitelist pattern can only match the command if the operator
-      // wrote something that admits `env` in the first place. Once they have, every spelling
-      // except the bare one carries the redirection through: `/usr/bin/env`, a backslash
-      // escape and the `command` builtin all leave the assignment in place. Reading this as
-      // protection `env` does not give would be a mistake -- the guard rail is the pattern.
+    it("the assignment check sees `env` through quoting and shell builtins, but not through a path", () => {
+      // A quoted or escaped `env` and the `exec` / `command` / `builtin` builtins in front of it
+      // still run env, so they are refused like the bare spelling (see startsWithAssignment and
+      // policy-prefix-words.test.ts, which runs each spelling through real bash).
       vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "env");
-      expect(() => enforcePolicy("env LD_PRELOAD=/tmp/x.so ls")).toThrow(/variable assignment/);
       for (const command of [
-        "/usr/bin/env LD_PRELOAD=/tmp/x.so ls",
+        "env LD_PRELOAD=/tmp/x.so ls",
         "\\env LD_PRELOAD=/tmp/x.so ls",
         "command env LD_PRELOAD=/tmp/x.so ls",
+        "exec env LD_PRELOAD=/tmp/x.so ls",
       ]) {
-        expect(() => enforcePolicy(command)).not.toThrow();
+        expect(() => enforcePolicy(command), command).toThrow(/variable assignment/);
+      }
+      // PINS A LIMIT, not desired behaviour. An external program in front -- `/usr/bin/env` by
+      // path, or a wrapper such as `nohup env` -- is an open-ended set and is not seen through,
+      // and a whitelist pattern can only match it if the operator wrote one that admits `env`.
+      // The guard rail there is the pattern.
+      for (const command of ["/usr/bin/env LD_PRELOAD=/tmp/x.so ls", "nohup env LD_PRELOAD=/tmp/x.so ls"]) {
+        expect(() => enforcePolicy(command), command).not.toThrow();
       }
     });
 
@@ -930,6 +934,14 @@ describe("enforcePolicy", () => {
       vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "   ");
       vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "");
       expect(isPolicyConfigured()).toBe(true);
+      // The name's second half: a blank list is a misconfiguration, never "no entries".
+      expect(() => enforcePolicy("ls")).toThrow(/MISCONFIGURED: SSH_MCP_COMMAND_WHITELIST/);
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", " , ");
+      expect(() => enforcePolicy("ls")).toThrow(/MISCONFIGURED: SSH_MCP_COMMAND_WHITELIST/);
+      vi.stubEnv("SSH_MCP_COMMAND_WHITELIST", "");
+      vi.stubEnv("SSH_MCP_COMMAND_BLACKLIST", "   ");
+      expect(isPolicyConfigured()).toBe(true);
+      expect(() => enforcePolicy("ls")).toThrow(/MISCONFIGURED: SSH_MCP_COMMAND_BLACKLIST/);
     });
   });
 });

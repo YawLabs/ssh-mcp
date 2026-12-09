@@ -305,13 +305,50 @@ export function killLiveProxyTreesSync(): void {
     }
     return;
   }
+  // POSIX: SIGTERM every group, then SIGKILL whatever is still there. killProxyTree's own
+  // escalation is an unref'd timer SIGKILL_AFTER_MS out, and the process is exiting now, so it
+  // never fires here: a relay that ignores SIGTERM (SIG_IGN inherited across exec, a wrapper
+  // that traps TERM) outlived us in its own process group. This hook is the last moment there
+  // is, so the escalation happens in it, after a short synchronous grace for relays that do
+  // exit on TERM. The probe cannot tell a reaped-later zombie from a live member (Node reaps
+  // on the event loop, which no longer turns), so a group that is really done may still get
+  // the SIGKILL -- harmless to a zombie, and the group ID cannot be reused while it exists.
+  const signaled: number[] = [];
   for (const c of live) {
     try {
-      if (c.pid !== undefined) process.kill(-c.pid, "SIGTERM");
-      else c.kill();
+      if (c.pid !== undefined) {
+        process.kill(-c.pid, "SIGTERM");
+        signaled.push(c.pid);
+      } else c.kill();
     } catch {
       // already gone
     }
+  }
+  if (signaled.length === 0) return;
+  sleepSync(EXIT_SIGKILL_GRACE_MS);
+  for (const pid of signaled) {
+    try {
+      process.kill(-pid, 0); // throws ESRCH once the whole group is gone
+    } catch {
+      continue;
+    }
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // gone in between
+    }
+  }
+}
+
+// How long the POSIX exit backstop lets a SIGTERM'd ProxyCommand group exit on its own
+// before it sends SIGKILL. Synchronous (the process is exiting), so kept short.
+const EXIT_SIGKILL_GRACE_MS = 100;
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    // Atomics.wait unavailable on this thread: escalate without the grace.
   }
 }
 
@@ -415,12 +452,34 @@ function isServerAnswer(err: unknown): boolean {
 }
 
 /**
+ * True for an error ssh2 emits and then RECOVERS from by trying the next key or method:
+ * an agent that failed to connect or sign (`level: "agent"`, followed by tryNextAuth /
+ * tryNextAgentKey in ssh2 1.17 lib/client.js), or a local key that failed to sign
+ * (`level: "client-authentication"`, "Error signing data with key" / "Error while signing
+ * with key", followed by tryNextAuth). ssh2's own terminal auth error, "All configured
+ * authentication methods failed", carries the same level and is NOT recoverable: ssh2
+ * ends the connection right after it. Same rule as settleConnection's in ssh.ts, which
+ * cannot be imported here (ssh.ts imports this module).
+ */
+export function isRecoverableAuthError(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const { level, message } = err as { level?: unknown; message?: unknown };
+  if (level === "agent") return true;
+  return (
+    level === "client-authentication" &&
+    typeof message === "string" &&
+    !message.startsWith("All configured authentication methods failed")
+  );
+}
+
+/**
  * Connect ssh2 over a ProxyCommand child. Resolves with the ready Client; the child is
  * killed when that client closes. Before `ready`, every failure path kills the child:
  * a synchronous throw from `connect()` (ssh2 validates the config there), an ssh2
  * error (handshake, host key, auth -- reported as ssh2's own error, so it is classified
  * as before), the child exiting (a ProxyCommandError quoting the head of its stderr),
- * or the child failing to start at all.
+ * or the child failing to start at all. A RECOVERABLE ssh2 error (isRecoverableAuthError)
+ * settles nothing: ssh2 goes on to the next key and may still reach `ready`.
  */
 export function connectViaProxyCommand(connectConfig: ConnectConfig, command: string): Promise<Client> {
   return new Promise((resolve, reject) => {
@@ -529,9 +588,34 @@ export function connectViaProxyCommand(connectConfig: ConnectConfig, command: st
     // Waiting would swap ssh2's error for a ProxyCommandError, classify it `network`
     // and skip the auth diagnostics. Only an exit observed BEFORE such an error
     // outranks it.
+    //
+    // An exit seen here is never our own kill: kill() runs only from fail(), which settles
+    // first, and after `ready`, which settles too -- so it cannot have run while this is
+    // unsettled, and once settled every fail() below is a no-op.
+    //
+    // A recoverable auth error (an agent key that failed to sign, a cancelled pinentry)
+    // is not a failure at all: ssh2 goes on to the next agent key or method and can
+    // still reach `ready`, as OpenSSH does. Settling on it reported an auth failure for a
+    // connection ssh2 then completed, and killed the relay under it. It is remembered so
+    // that, if ssh2's own terminal auth failure follows, the rejection names the specific
+    // cause -- the same rule as settleConnection in ssh.ts. A bare close or a non-auth
+    // error after it settles as itself: that is the transport, not the agent.
+    let recovered: unknown;
     const preReadyFailure = (err: unknown) => {
       if (settled) return;
-      if (exit && !killed) {
+      if (isRecoverableAuthError(err)) {
+        recovered ??= err;
+        return;
+      }
+      if (
+        recovered !== undefined &&
+        typeof err === "object" &&
+        err !== null &&
+        (err as { level?: unknown }).level === "client-authentication"
+      ) {
+        err = recovered;
+      }
+      if (exit) {
         fail(exitError(err));
         return;
       }
@@ -540,7 +624,7 @@ export function connectViaProxyCommand(connectConfig: ConnectConfig, command: st
         return;
       }
       void Promise.race([childGone, new Promise((r) => setTimeout(r, CHILD_EXIT_GRACE_MS))]).then(() => {
-        fail(exit && !killed ? exitError(err) : err);
+        fail(exit ? exitError(err) : err);
       });
     };
     let ready = false;

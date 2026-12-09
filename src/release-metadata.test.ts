@@ -112,20 +112,41 @@ describe("release.sh MCP Registry calls", () => {
   });
 });
 
+// The script with every function body cut out: what runs at the top level, in
+// order. Function definitions all sit above step 1 whatever order they are
+// CALLED in, so an ordering check against the whole text passes vacuously for
+// anything defined in a function.
+function topLevel(script: string): string {
+  return script
+    .replace(/^[A-Za-z_][A-Za-z0-9_]*\(\) \{\n[\s\S]*?^\}$/gm, "")
+    .replace(/^[A-Za-z_][A-Za-z0-9_]*\(\) \{.*\}$/gm, "");
+}
+
 describe("release.sh pre-flight", () => {
   const releaseSh = readFileSync(resolve(repoRoot, "release.sh"), "utf-8");
-  const preflightEnd = releaseSh.indexOf('step 1 "');
+  const top = topLevel(releaseSh);
+  const step1 = top.indexOf('step 1 "');
+
+  it("cuts function bodies out of the top level", () => {
+    expect(step1).toBeGreaterThan(-1);
+    expect(top).not.toContain("DIRTY_TREE=$(git status --porcelain)");
+    expect(top).toMatch(/^preflight_repo$/m);
+  });
 
   // The header promised a clean tree up to date with origin/main, and nothing
   // checked it: step 3 stages only the bump files, so uncommitted source was
-  // built and published while the tag pointed at a commit without it.
-  it("refuses a dirty tree (a resume may leave only the bump files dirty) and a main behind origin, before step 1", () => {
-    const dirty = releaseSh.indexOf("DIRTY_TREE=$(git status --porcelain)");
-    expect(dirty, "no whole-tree git status check").toBeGreaterThan(-1);
-    expect(dirty).toBeLessThan(preflightEnd);
-    expect(releaseSh.indexOf('if [ -n "$DIRTY_TREE" ]; then')).toBeLessThan(preflightEnd);
-    // The resume branch excludes exactly step 3's BUMP_FILES -- nothing else, so
-    // a resume cannot publish uncommitted source either.
+  // built and published while the tag pointed at a commit without it. What
+  // preflight_repo refuses is executed in src/tests/f5-release-guards.test.ts;
+  // pinned here is that it is CALLED before step 1.
+  it("calls preflight_repo before step 1", () => {
+    const call = top.search(/^preflight_repo$/m);
+    expect(call, "preflight_repo is never called").toBeGreaterThan(-1);
+    expect(call).toBeLessThan(step1);
+  });
+
+  // The resume branch excludes exactly step 3's BUMP_FILES -- nothing else, so
+  // a resume cannot publish uncommitted source either.
+  it("lets a resume leave exactly the step-3 bump files dirty", () => {
     const resume = /DIRTY_TREE=\$\(git status --porcelain -- \. (.*)\)$/m.exec(releaseSh);
     expect(resume, "no resume-mode status check").not.toBeNull();
     const excluded = [...(resume?.[1] ?? "").matchAll(/':\(exclude\)([^']+)'/g)].map((m) => m[1]).sort();
@@ -134,20 +155,27 @@ describe("release.sh pre-flight", () => {
       .flatMap((m) => m[1].split(" "))
       .sort();
     expect(excluded).toEqual(bumpFiles);
-    const behind = releaseSh.indexOf("git merge-base --is-ancestor origin/main HEAD");
-    expect(behind, "no origin/main comparison").toBeGreaterThan(-1);
-    expect(behind).toBeLessThan(preflightEnd);
-    expect(releaseSh.indexOf("git fetch --quiet origin main")).toBeLessThan(behind);
   });
 
   // jq is first used to sync server.json AFTER package.json is bumped, so a
-  // missing jq has to be caught before anything is touched.
-  it("checks for jq before step 1 and before its first use", () => {
-    const check = releaseSh.indexOf("command -v jq");
-    expect(check, "no jq pre-flight").toBeGreaterThan(-1);
-    expect(check).toBeLessThan(preflightEnd);
-    const firstUse = releaseSh.search(/^\s*[^#\n]*\$\(jq |^\s*jq /m);
-    expect(firstUse).toBeGreaterThan(check);
+  // missing jq has to be caught before anything is touched: the check runs at
+  // the top level before step 1, and before any call of a function that runs jq.
+  it("checks for jq before step 1 and before anything that runs it", () => {
+    const check = top.indexOf("command -v jq");
+    expect(check, "no top-level jq pre-flight").toBeGreaterThan(-1);
+    expect(check).toBeLessThan(step1);
+    const runsJq = /(^|[\s(|])jq\s/m;
+    const direct = top.split("\n").findIndex((l) => !/^\s*#/.test(l) && runsJq.test(l) && !l.includes("command -v jq"));
+    expect(direct, "a top-level jq call outside the pre-flight").toBe(-1);
+    const users = [...releaseSh.matchAll(/^([A-Za-z_][A-Za-z0-9_]*)\(\) \{\n([\s\S]*?)^\}$/gm)]
+      .filter((m) => m[2].split("\n").some((l) => !/^\s*#/.test(l) && runsJq.test(l)))
+      .map((m) => m[1]);
+    expect(users).toContain("sync_server_json");
+    for (const name of users) {
+      const call = top.search(new RegExp(`^\\s*${name}\\b`, "m"));
+      expect(call, `${name} is never called`).toBeGreaterThan(-1);
+      expect(call, `${name} runs jq before the jq check`).toBeGreaterThan(check);
+    }
   });
 
   // The workstation is the only publisher. The fleet copy's CI mode (CI=true,
@@ -161,7 +189,7 @@ describe("release.sh pre-flight", () => {
       .join("\n");
     expect(code).not.toMatch(/IS_CI|GITHUB_REF_NAME|--provenance|release\.yml|gh run (watch|list)/);
     expect(code).toMatch(/^command -v gh >\/dev\/null \|\| fail/m);
-    expect(code).toContain("npm publish --access public 2>&1");
+    expect(code).toContain("npm publish --access public --ignore-scripts 2>&1");
   });
 });
 
