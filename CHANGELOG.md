@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] — 2026-12-09
+
 ### Security
 - **known_hosts is read from every file ssh_config names.** Host-key verification and the known_hosts checks read only `~/.ssh/known_hosts`, so a host pinned in another `UserKnownHostsFile`, in `known_hosts2` or in the global `/etc/ssh/ssh_known_hosts` (`%PROGRAMDATA%\ssh\ssh_known_hosts` on Windows) was treated as unknown: accepted with any key, or refused under `SSH_MCP_STRICT_HOSTKEYS`. Every `UserKnownHostsFile` and `GlobalKnownHostsFile` that `ssh -G` reports is now consulted, user files first, as OpenSSH does; without a usable `ssh -G`, OpenSSH's four default files. A file that cannot be read is reported and pins nothing.
 - **`HostKeyAlias` is honoured.** OpenSSH looks a host with `HostKeyAlias` up under the alias alone; ssh-mcp ignored the directive, so a tunnelled host pinned under its alias (`HostKeyAlias [ex.com]:2222`, or a bare `::1`) was an unknown host and accepted any key. The alias is now the one lookup name, bare whatever the port, for the connection verifier, `ssh_diagnose` and `ssh_known_hosts_fix`. An alias that cannot be a known_hosts name (more than one word, non-printable or non-ASCII, a leading `-` `#` `@` `|` or `!`, or a comma) fails closed: the connection is refused with reason `host-key-alias-unusable` instead of being treated as unknown.
