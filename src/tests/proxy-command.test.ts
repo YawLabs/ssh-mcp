@@ -1,4 +1,5 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: the ${VAR} strings here are literal ssh_config text under test, not templates.
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -6,7 +7,12 @@ import { join } from "node:path";
 import { Server, utils } from "ssh2";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConnectionPool } from "../pool.js";
-import { connectViaProxyCommand, killLiveProxyTreesSync } from "../proxy-command.js";
+import {
+  connectViaProxyCommand,
+  killLiveProxyTreesSync,
+  spawnProxyCommand,
+  windowsDirectSpawn,
+} from "../proxy-command.js";
 import {
   classifySshFailure,
   clearSshConfigCache,
@@ -457,6 +463,157 @@ describe("ProxyCommand child events (fake child)", () => {
   });
 });
 
+describe("Windows: which ProxyCommands run without cmd.exe (windowsDirectSpawn)", () => {
+  // Pure: a fake filesystem, PATH and cwd, so these rows run on every platform.
+  const files = new Set(
+    [
+      "C:\\work\\local.exe",
+      "C:\\tools\\relay.exe",
+      "C:\\tools\\both.cmd",
+      "C:\\bin\\both.exe",
+      "C:\\tools\\wrap.cmd",
+      "C:\\tools\\script.js",
+      "C:\\tools\\old.com",
+      "C:\\Program Files\\nodejs\\node.exe",
+      "C:\\tools\\echo.exe",
+    ].map((f) => f.toLowerCase()),
+  );
+  const opts = {
+    cwd: "C:\\work",
+    env: { PATH: 'C:\\tools;"C:\\bin";C:\\Program Files\\nodejs', PATHEXT: ".com;.exe;.bat;.cmd;.js" },
+    fileExists: (p: string) => files.has(p.toLowerCase()),
+  };
+  const d = (cmd: string) => windowsDirectSpawn(cmd, opts);
+
+  it("spawns a .exe / .com found by cmd.exe's search directly, the rest of the line verbatim", () => {
+    expect(d('relay -W host:22  "a b" c\\d')).toEqual({
+      file: "C:\\tools\\relay.exe",
+      argv0: "relay",
+      args: [' -W host:22  "a b" c\\d'],
+    });
+    expect(d("   relay")).toEqual({ file: "C:\\tools\\relay.exe", argv0: "relay", args: [] });
+    // cmd.exe hands the program `<token> <rest of the line>`: one added space, then the
+    // rest with its own leading whitespace (measured: `rawcl a b` arrives as
+    // `rawcl  a b`). Node builds argv0 + " " + args[0], so the rest goes over untrimmed.
+    expect(d("relay   a  b ")?.args).toEqual(["   a  b "]);
+    expect(d("relay ")?.args).toEqual([" "]);
+    expect(d("relay\ta")?.args).toEqual(["\ta"]);
+    expect(d("old x")?.file).toBe("C:\\tools\\old.com");
+    expect(d("relay.exe x")?.file).toBe("C:\\tools\\relay.exe");
+    // Quoted, with spaces and forward slashes; argv0 keeps the quotes as written.
+    expect(d('"C:/Program Files/nodejs/node.exe" bridge.js')).toEqual({
+      file: "C:\\Program Files\\nodejs\\node.exe",
+      argv0: '"C:/Program Files/nodejs/node.exe"',
+      args: [" bridge.js"],
+    });
+    // The current directory is searched before PATH, as cmd.exe searches it...
+    expect(d("local")?.file).toBe("C:\\work\\local.exe");
+    // ...unless NoDefaultCurrentDirectoryInExePath is set.
+    expect(
+      windowsDirectSpawn("local", { ...opts, env: { ...opts.env, NoDefaultCurrentDirectoryInExePath: "1" } }),
+    ).toBe(null);
+  });
+
+  it("falls back to cmd.exe for cmd syntax: operators, escapes and blocks outside quotes, % and ! anywhere", () => {
+    for (const cmd of [
+      "relay a & calc",
+      "relay a | more",
+      "relay < in",
+      "relay > out",
+      "relay a^&b",
+      "relay (x)",
+      'relay "%USERPROFILE%"',
+      "relay %h",
+      'relay "a!b"',
+      "relay a\nb",
+      "@relay x",
+      'relay "unbalanced',
+      // U+FEFF is JS whitespace but not a cmd separator (measured: cmd runs "relay<FEFF>x").
+      `relay${String.fromCharCode(0xfeff)}x`,
+    ]) {
+      expect(d(cmd), cmd).toBeNull();
+    }
+    // Inside double quotes the operators are literal text to cmd, so no cmd is needed.
+    expect(d('relay "a & b" "c|d" "(e)" "f^g"')?.file).toBe("C:\\tools\\relay.exe");
+  });
+
+  it("falls back to cmd.exe for a .bat/.cmd, a builtin, another extension, or no match", () => {
+    expect(d("wrap x")).toBeNull(); // .cmd: Node will not spawn one without a shell
+    expect(d("wrap.cmd x")).toBeNull();
+    // PATH order is directory-major: cmd.exe finds C:\tools\both.cmd before C:\bin\both.exe.
+    expect(d("both x")).toBeNull();
+    expect(d("script x")).toBeNull(); // .js: cmd ShellExecutes it
+    expect(d("echo hi")).toBeNull(); // a builtin wins over C:\tools\echo.exe
+    expect(d("echo.exe hi")).toBeNull(); // cmd reads `echo.` as the builtin
+    expect(d("missing x")).toBeNull();
+    // Program tokens whose cmd.exe parsing is not pinned: a bare `/`, cmd's extra
+    // delimiters, a quote mid-word, a quoted token run into the next word.
+    for (const cmd of ["C:/tools/relay.exe x", "relay,x", "relay;x", "relay=x", 're"lay" x', '"relay"x']) {
+      expect(d(cmd), cmd).toBeNull();
+    }
+  });
+});
+
+// Real processes, real cmd.exe: what the relay receives must not depend on which path
+// started it.
+describe.runIf(process.platform === "win32")("Windows ProxyCommand spawn shapes (real processes)", () => {
+  let echoScript = "";
+  let wrapperCmd = "";
+  beforeAll(() => {
+    echoScript = join(workDir, "echo argv.js");
+    writeFileSync(echoScript, "process.stdout.write(JSON.stringify(process.argv.slice(2)));");
+    wrapperCmd = join(workDir, "wrap.cmd");
+    writeFileSync(wrapperCmd, `@${q(process.execPath)} ${q(echoScript)} %*\r\n`);
+  });
+
+  function output(child: import("node:child_process").ChildProcess): Promise<string> {
+    return new Promise((resolve, reject) => {
+      let out = "";
+      child.stdout?.on("data", (c: Buffer) => {
+        out += c.toString();
+      });
+      child.on("error", reject);
+      child.on("close", () => resolve(out));
+      child.stdin?.end();
+    });
+  }
+
+  it("a direct spawn hands the program exactly the argv cmd.exe would: spaces, quotes, backslashes", async () => {
+    const node = q(process.execPath);
+    const rows = [
+      `${node} ${q(echoScript)} a b`,
+      `${node} ${q(echoScript)} "a b" c`,
+      `${node} ${q(echoScript)} "a \\"q\\" b" c`,
+      `${node} ${q(echoScript)} a\\\\b "c\\\\" d`,
+      `${node} ${q(echoScript)} "" "" e`,
+      `${node} ${q(echoScript)} a"b c"d`,
+      `${node} ${q(echoScript)}    spaced   out   `,
+      `${node} ${q(echoScript)} "a & b" "c|d" "(e)" "f^g"`,
+      `${node} ${q(echoScript)} 'single quoted' a=b c,d e;f`,
+      `${q(process.execPath.replace(/\\/g, "/"))} ${q(echoScript)} "trailing\\\\"`,
+    ];
+    for (const cmd of rows) {
+      expect(windowsDirectSpawn(cmd), cmd).not.toBeNull();
+      const viaCmd = await output(spawn(cmd, { shell: true, windowsHide: true, stdio: "pipe" }));
+      const viaProxy = await output(spawnProxyCommand(cmd));
+      expect(viaProxy, cmd).toBe(viaCmd);
+      expect(JSON.parse(viaProxy).length, cmd).toBeGreaterThan(0);
+    }
+    // Spot-check one row against the MSVC rules themselves, not just against cmd.exe.
+    expect(JSON.parse(await output(spawnProxyCommand(rows[2])))).toEqual(['a "q" b', "c"]);
+    expect(JSON.parse(await output(spawnProxyCommand(rows[3])))).toEqual(["a\\\\b", "c\\", "d"]);
+  });
+
+  it("a command with cmd syntax and a .cmd still go through cmd.exe and still work", async () => {
+    const piped = `${q(process.execPath)} ${q(echoScript)} piped | more`;
+    expect(windowsDirectSpawn(piped)).toBeNull();
+    expect((await output(spawnProxyCommand(piped))).trim()).toBe('["piped"]');
+    const viaCmdFile = `${q(wrapperCmd)} "x y" z`;
+    expect(windowsDirectSpawn(viaCmdFile)).toBeNull();
+    expect(JSON.parse(await output(spawnProxyCommand(viaCmdFile)))).toEqual(["x y", "z"]);
+  });
+});
+
 describe("ProxyCommand over a real ssh2 server", () => {
   it("runs a command through the ProxyCommand child, never dialing the server directly", async () => {
     const server = await startServer("via-proxycommand");
@@ -525,6 +682,63 @@ describe("ProxyCommand over a real ssh2 server", () => {
       await server.close();
     }
   });
+
+  // The leak this pins: an MCP client ends ssh-mcp with SIGTERM/SIGKILL, which on Windows
+  // is TerminateProcess -- no exit hook, no taskkill backstop. Only libuv's kill-on-close
+  // job is left, and it holds the relay only when the relay is a DIRECT child. Under
+  // cmd.exe the relay broke away from the job and outlived the host (measured: this test
+  // fails with the cmd.exe spawn). The host is a separate node process running this
+  // source (type stripping), connected through a relay that ignores stdin EOF. This pins
+  // the relay process only: a NATIVE relay's own children are outside the job and can
+  // still survive (a node relay's die, as node jobs its children), which no fix here closes.
+  it.runIf(process.platform === "win32" && Boolean((process.features as { typescript?: unknown }).typescript))(
+    "a direct-spawned relay dies when its host process is force-killed (TerminateProcess)",
+    async () => {
+      const server = await startServer("x");
+      const pidFile = join(workDir, "pid-forcekill");
+      const hostScript = join(workDir, "host.mjs");
+      writeFileSync(
+        hostScript,
+        `import { pathToFileURL } from "node:url";
+const [modPath, port, command] = process.argv.slice(2);
+const { connectViaProxyCommand } = await import(pathToFileURL(modPath).href);
+await connectViaProxyCommand({ host: "127.0.0.1", port: Number(port), username: "u", password: "x" }, command);
+process.stdout.write("ready\\n");
+setInterval(() => {}, 1e6);
+`,
+      );
+      const command = `${q(process.execPath)} ${q(bridgeScript)} 127.0.0.1 ${server.port} ${q(pidFile)}`;
+      expect(windowsDirectSpawn(command)).not.toBeNull();
+      const host = spawn(
+        process.execPath,
+        [hostScript, join(import.meta.dirname, "..", "proxy-command.ts"), String(server.port), command],
+        { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+      );
+      let hostErr = "";
+      host.stderr?.on("data", (c: Buffer) => {
+        hostErr += c.toString();
+      });
+      try {
+        const ready = await new Promise<boolean>((resolve) => {
+          host.stdout?.on("data", (c: Buffer) => {
+            if (c.toString().includes("ready")) resolve(true);
+          });
+          host.once("exit", () => resolve(false));
+        });
+        expect(ready, hostErr).toBe(true);
+        expect(await waitFor(() => existsSync(pidFile))).toBe(true);
+        const relay = readPid(pidFile);
+        expect(isAlive(relay)).toBe(true);
+        const hostExited = new Promise((r) => host.once("exit", r));
+        host.kill(); // TerminateProcess on Windows
+        await hostExited;
+        expect(await waitFor(() => !isAlive(relay), 5000)).toBe(true);
+      } finally {
+        host.kill();
+        await server.close();
+      }
+    },
+  );
 
   it("kills the child on a handshake/auth failure and keeps ssh2's auth error", async () => {
     const server = await startServer("x", { rejectAuth: true });

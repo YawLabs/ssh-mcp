@@ -1,4 +1,6 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { lstatSync } from "node:fs";
+import { win32 as win32Path } from "node:path";
 import { Duplex } from "node:stream";
 import { Client, type ConnectConfig } from "ssh2";
 
@@ -94,15 +96,166 @@ export function proxyTokenValueIsSafe(
  * whole tree can be signalled at once (killProxyTree), which a command that forks
  * (an SSM plugin, a wrapper script) needs.
  *
- * Windows: `cmd.exe /d /s /c "<command>"` (Node's `shell: true`). Win32-OpenSSH runs
- * ProxyCommand without a POSIX shell, so `exec` is not prepended, and a command
- * written for it already avoids sh syntax. The process tree is killed with taskkill.
+ * Windows: the program DIRECTLY when cmd.exe would add nothing (windowsDirectSpawn),
+ * else `cmd.exe /d /s /c "<command>"` (Node's `shell: true`). Win32-OpenSSH runs
+ * ProxyCommand without a POSIX shell, so `exec` is not prepended, and a command written
+ * for it already avoids sh syntax. The process tree is killed with taskkill.
+ *
+ * Why direct matters: libuv puts every child it spawns in a job object with
+ * KILL_ON_JOB_CLOSE | SILENT_BREAKAWAY_OK. A direct child dies with ssh-mcp however
+ * ssh-mcp dies -- including TerminateProcess, which is what an MCP client's
+ * SIGTERM/SIGKILL escalation is on Windows and which runs no exit hook. Under cmd.exe
+ * the relay is cmd's child, silently breaks away from the job, and outlived such a
+ * force-kill (measured). The guarantee covers the started program ONLY: because of
+ * SILENT_BREAKAWAY_OK, a process IT starts with a plain CreateProcess is outside the job
+ * too and can outlive a force-kill (measured with a native relay that starts a child;
+ * `aws ssm start-session` starting session-manager-plugin.exe is that shape). A node
+ * relay's children happen to die, because node puts them in its own job. The cmd.exe
+ * path remains for every command that needs cmd (metacharacters, `%VAR%`, a .bat/.cmd,
+ * a builtin) or that we cannot classify.
  */
 export function spawnProxyCommand(command: string): ChildProcess {
   if (process.platform === "win32") {
+    const direct = windowsDirectSpawn(command);
+    if (direct) {
+      // windowsVerbatimArguments + argv0: the program receives exactly the command line
+      // cmd.exe would have handed it (the program token as written, then the rest of the
+      // line), so its own argv parser splits it as it always did -- no re-quoting by Node.
+      return spawn(direct.file, direct.args, {
+        argv0: direct.argv0,
+        windowsVerbatimArguments: true,
+        windowsHide: true,
+        stdio: "pipe",
+      });
+    }
     return spawn(command, { shell: true, windowsHide: true, stdio: "pipe" });
   }
   return spawn(process.env.SHELL || "/bin/sh", ["-c", `exec ${command}`], { stdio: "pipe", detached: true });
+}
+
+/** How spawnProxyCommand starts a ProxyCommand on Windows without cmd.exe. */
+export interface WindowsDirectSpawn {
+  /** Absolute path of the .exe / .com cmd.exe would have run. */
+  file: string;
+  /** The program token exactly as written (quotes included): the child's argv[0] text. */
+  argv0: string;
+  /** The rest of the line after the token, untrimmed, as one element (empty: nothing follows). */
+  args: string[];
+}
+
+// cmd.exe builtins: a bare first word naming one runs the builtin, never a program of
+// that name on PATH. Matched as a prefix followed by a non-name character too, because
+// cmd parses `echo.`, `cd..` and `echo:x` as the builtin (any non-alphanumeric counts,
+// conservatively).
+const CMD_BUILTINS =
+  /^(?:assoc|break|call|cd|chdir|cls|color|copy|date|del|dir|dpath|echo|endlocal|erase|exit|for|ftype|goto|if|keys|md|mkdir|mklink|move|path|pause|popd|prompt|pushd|rd|rem|ren|rename|rmdir|set|setlocal|shift|start|time|title|type|ver|verify|vol)(?![A-Za-z0-9])/i;
+
+// Outside double quotes cmd.exe treats these as syntax: & | < > (operators), ^ (escape),
+// ( ) (blocks). Anywhere, quoted or not: % (variable expansion runs before quote
+// parsing), ! (delayed expansion, on if the registry enables it -- /d skips only
+// AutoRun), CR/LF (line structure), NUL, and U+FEFF (JS `\s` counts it as whitespace,
+// cmd does not split on it, so the program token would be read differently).
+const CMD_SYNTAX_UNQUOTED = /[&|<>^()]/;
+const CMD_SYNTAX_ANYWHERE = /[%!\r\n\0\uFEFF]/;
+// The program token as cmd.exe reads it: one bare word, or one double-quoted word
+// directly followed by whitespace or the end. Bare: no `/` (cmd reads it as a switch),
+// no `, ; =` (cmd's extra token delimiters), no `"` mid-word. Quoted: `/` is fine
+// (measured: cmd runs "C:/Program Files/nodejs/node.exe"), the delimiters are refused
+// as a precaution (cmd's handling of them inside quotes is not pinned).
+const PROGRAM_TOKEN = /^(?:"([^",;=]+)"|([^\s"/,;=]+))(?=\s|$)/;
+
+/**
+ * Decide whether a Windows ProxyCommand can run without cmd.exe, and how. Returns null
+ * -- use cmd.exe -- unless every check is certain:
+ * - no cmd syntax (CMD_SYNTAX_*), balanced quotes, no leading `@`;
+ * - the program token parses as cmd.exe parses it (PROGRAM_TOKEN) and is not a builtin;
+ * - it resolves, by cmd.exe's own search (the current directory unless
+ *   NoDefaultCurrentDirectoryInExePath is set, then PATH; within each directory the name
+ *   itself when it has an extension, then each PATHEXT extension in order; a name with
+ *   a directory part is looked up only there), to a .exe or .com. A .bat / .cmd needs
+ *   cmd (and Node refuses to spawn one without a shell, CVE-2024-27980); any other
+ *   extension is ShellExecute'd by cmd; no match is cmd's own "not recognized" error.
+ *
+ * `fileExists` / `env` / `cwd` are injectable for tests.
+ */
+export function windowsDirectSpawn(
+  command: string,
+  options: {
+    env?: NodeJS.ProcessEnv;
+    cwd?: string;
+    fileExists?: (path: string) => boolean;
+  } = {},
+): WindowsDirectSpawn | null {
+  const env = options.env ?? process.env;
+  const fileExists = options.fileExists ?? isRegularFileOrLink;
+  const line = command.replace(/^[ \t]+/, "");
+  if (line === "" || line.startsWith("@")) return null;
+  if (CMD_SYNTAX_ANYWHERE.test(line)) return null;
+  const segments = line.split('"');
+  if (segments.length % 2 === 0) return null; // an unbalanced quote
+  // Even-indexed segments are outside quotes.
+  if (segments.some((s, i) => i % 2 === 0 && CMD_SYNTAX_UNQUOTED.test(s))) return null;
+  const m = PROGRAM_TOKEN.exec(line);
+  if (!m) return null;
+  const argv0 = m[0];
+  const name = m[1] ?? m[2];
+  if (name.trim() !== name || name === "") return null;
+  const hasDir = /[\\/:]/.test(name);
+  if (!hasDir && CMD_BUILTINS.test(name)) return null;
+  const file = resolveLikeCmd(name, hasDir, env, options.cwd ?? process.cwd(), fileExists);
+  if (!file || !/\.(?:exe|com)$/i.test(file)) return null;
+  // cmd.exe hands the program `<token> <rest>`: the token, one added space, then the rest
+  // of the line with its own leading whitespace (measured with a program printing
+  // GetCommandLineW: `prog a b` arrives as `prog  a b`; a bare `prog` as `prog`). Node
+  // builds argv0 + " " + args[0], so passing the rest untrimmed reproduces it byte for byte.
+  const after = line.slice(argv0.length);
+  return { file, argv0, args: after === "" ? [] : [after] };
+}
+
+function isRegularFileOrLink(path: string): boolean {
+  try {
+    // lstat, not stat: an App Execution Alias (a zero-byte reparse point such as
+    // WindowsApps\winget.exe) cannot be opened by stat, but cmd.exe still finds it.
+    return !lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function resolveLikeCmd(
+  name: string,
+  hasDir: boolean,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+  fileExists: (path: string) => boolean,
+): string | null {
+  const pathext = (env.PATHEXT || ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC")
+    .split(";")
+    .map((e) => e.trim())
+    .filter((e) => e.startsWith("."));
+  const base = win32Path.basename(name);
+  const candidates = [...(base.includes(".") ? [name] : []), ...pathext.map((e) => name + e)];
+  let dirs: string[];
+  if (hasDir) {
+    // A relative name with a directory part (`tools\relay`) is found in the current
+    // directory, which cmd.exe searches first; without that directory in the search
+    // cmd's PATH handling of such a name is not pinned here, so use cmd.
+    if (!win32Path.isAbsolute(name) && env.NoDefaultCurrentDirectoryInExePath !== undefined) return null;
+    dirs = [""];
+  } else {
+    dirs = (env.PATH ?? "")
+      .split(";")
+      .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+      .filter((d) => d !== "");
+    if (env.NoDefaultCurrentDirectoryInExePath === undefined) dirs.unshift(cwd);
+  }
+  for (const dir of dirs) {
+    for (const c of candidates) {
+      const full = win32Path.resolve(cwd, dir, c);
+      if (fileExists(full)) return full;
+    }
+  }
+  return null;
 }
 
 const live = new Set<ChildProcess>();
@@ -113,11 +266,16 @@ let exitHookInstalled = false;
 //
 // The exit hook is synchronous by necessity, and it is what still runs when the process
 // exits before an asynchronous kill (pool drain -> client.end() -> sock 'finish' ->
-// killProxyTree) has landed. On Windows the child is cmd.exe and the real command its
+// killProxyTree) has landed. On Windows, when the command went through cmd.exe (the
+// fallback in spawnProxyCommand), the child is cmd.exe and the real command its
 // grandchild: child.kill() ends cmd.exe alone and orphans the relay, which then lives on
 // unless it happens to exit on stdin EOF (measured: two relays leaked per test run). So
-// Windows gets ONE synchronous `taskkill /T /F` naming every child still running. A child
+// Windows gets ONE synchronous `taskkill /T /F` naming every child still running -- a
+// directly spawned relay included, which /T also rids of any children it started. A child
 // Node has already seen exit is skipped: its PID may have been reused (see `kill` below).
+// A force-kill of this process (TerminateProcess) runs no hook at all; only a direct
+// child, inside libuv's kill-on-close job, is safe from that -- and only the child
+// itself, not processes it starts (the job allows silent breakaway).
 const EXIT_TASKKILL_TIMEOUT_MS = 5000;
 
 /** Kill every live ProxyCommand tree before returning. The process-exit backstop. */
@@ -176,7 +334,8 @@ export function killProxyTree(child: ChildProcess): void {
   const pid = child.pid;
   if (pid === undefined) return; // never started
   if (process.platform === "win32") {
-    // child.kill() would end cmd.exe and leave the actual command (its child) running.
+    // child.kill() would end a cmd.exe child and leave the actual command (its child)
+    // running; a direct child's own children likewise. /T takes the whole tree either way.
     const taskkill = taskkillPath();
     try {
       spawn(taskkill, ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => {
