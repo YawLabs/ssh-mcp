@@ -45,7 +45,7 @@ describe("the Yaw MCP floor is consistent across this repo", () => {
 
 describe("check-yaw-mcp-floor catches drift", () => {
   it("passes a tree with the pinned range and a current claim", () => {
-    const root = fixture({ compliance: "0.21.5", readme: "Tested with Yaw MCP 1.2.10 or newer.\n" });
+    const root = fixture({ compliance: "0.21.5", readme: "Tested with Yaw MCP 1.2.11 or newer.\n" });
     const r = runChecker(root);
     expect(r.code, r.out).toBe(0);
   });
@@ -66,7 +66,7 @@ describe("check-yaw-mcp-floor catches drift", () => {
   });
 
   it("does not require the devDependency at all", () => {
-    const r = runChecker(fixture({ readme: "Tested with Yaw MCP 1.2.10 or newer.\n" }));
+    const r = runChecker(fixture({ readme: "Tested with Yaw MCP 1.2.11 or newer.\n" }));
     expect(r.code, r.out).toBe(0);
   });
 
@@ -97,7 +97,7 @@ describe("check-yaw-mcp-floor catches drift", () => {
   });
 
   it("flags a package.json that is not valid JSON", () => {
-    const root = fixture({ readme: "Tested with Yaw MCP 1.2.10 or newer.\n" });
+    const root = fixture({ readme: "Tested with Yaw MCP 1.2.11 or newer.\n" });
     writeFileSync(join(root, "package.json"), "{not json");
     const r = runChecker(root);
     expect(r.code, r.out).toBe(1);
@@ -105,7 +105,7 @@ describe("check-yaw-mcp-floor catches drift", () => {
   });
 
   it("flags a missing package.json instead of silently passing", () => {
-    const root = fixture({ readme: "Tested with Yaw MCP 1.2.10 or newer.\n" });
+    const root = fixture({ readme: "Tested with Yaw MCP 1.2.11 or newer.\n" });
     rmSync(join(root, "package.json"));
     const r = runChecker(root);
     expect(r.code, r.out).toBe(1);
@@ -122,7 +122,7 @@ describe("check-yaw-mcp-floor catches drift", () => {
   });
 
   it("passes the current floor written with a 'v' prefix and 'or newer'", () => {
-    const root = fixture({ compliance: "0.21.5", readme: "Tested with Yaw MCP v1.2.10 or newer.\n" });
+    const root = fixture({ compliance: "0.21.5", readme: "Tested with Yaw MCP v1.2.11 or newer.\n" });
     const r = runChecker(root);
     expect(r.code, r.out).toBe(0);
   });
@@ -154,7 +154,7 @@ const latestJson = (version: string, compliance: string): string =>
   `(${JSON.stringify({ version, dependencies: { "@yawlabs/mcp-compliance": compliance } })})`;
 
 describe("check-yaw-mcp-floor staleness check (online, stubbed fetch)", () => {
-  const cleanFixture = () => fixture({ compliance: "0.21.5", readme: "Tested with Yaw MCP 1.2.10 or newer.\n" });
+  const cleanFixture = () => fixture({ compliance: "0.21.5", readme: "Tested with Yaw MCP 1.2.11 or newer.\n" });
 
   it("warns, without failing, when a newer @yawlabs/mcp has shipped", () => {
     const r = runOnlineChecker(
@@ -168,16 +168,16 @@ describe("check-yaw-mcp-floor staleness check (online, stubbed fetch)", () => {
   it("warns when the latest release moved the mcp-compliance range on the same version", () => {
     const r = runOnlineChecker(
       cleanFixture(),
-      `globalThis.fetch = async () => ({ ok: true, json: async () => ${latestJson("1.2.10", "9.9.9")} });`,
+      `globalThis.fetch = async () => ({ ok: true, json: async () => ${latestJson("1.2.11", "9.9.9")} });`,
     );
     expect(r.code, r.out).toBe(0);
-    expect(r.out).toMatch(/WARNING: @yawlabs\/mcp 1\.2\.10 is the latest \(mcp-compliance 9\.9\.9\)/);
+    expect(r.out).toMatch(/WARNING: @yawlabs\/mcp 1\.2\.11 is the latest \(mcp-compliance 9\.9\.9\)/);
   });
 
   it("reports the floor is current when the latest release matches it", () => {
     const r = runOnlineChecker(
       cleanFixture(),
-      `globalThis.fetch = async () => ({ ok: true, json: async () => ${latestJson("1.2.10", "0.21.5")} });`,
+      `globalThis.fetch = async () => ({ ok: true, json: async () => ${latestJson("1.2.11", "0.21.5")} });`,
     );
     expect(r.code, r.out).toBe(0);
     expect(r.out).toMatch(/current: matches the latest @yawlabs\/mcp release/);
