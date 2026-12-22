@@ -151,7 +151,7 @@ function poseNodeAsOam(text: string): string {
 }
 
 /** What oam itself prints for `--version`, at the floor. */
-const OAM_AT_FLOOR = "oam 0.27.0\n";
+const OAM_AT_FLOOR = "oam 0.28.0\n";
 
 /**
  * Preload: the launcher's FIRST spawn() targets a path that does not exist, so a
@@ -268,7 +268,7 @@ describe("launcher: in-process fallback", () => {
     // fallback nor Node, and the diagnostic used to say "fallback to Node failed".
     const layout = makeLayout();
     rmSync(join(layout, "dist", "index.js"));
-    const r = run(layout, { mode: "auto", hostOam: "0.27.0" });
+    const r = run(layout, { mode: "auto", hostOam: "0.28.0" });
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/^ssh-mcp: could not load the server \(.*\)$/m);
     expect(r.stderr).not.toMatch(/fallback|Node/);
@@ -295,7 +295,7 @@ describe("launcher: oam mode is a hard requirement", () => {
     const r = run(makeLayout(), { mode: "oam" });
     expect(r.status).toBe(1);
     expect(r.stdout).not.toContain(MARKER);
-    expect(r.stderr).toMatch(/no usable oam \(0\.27\.0 or newer\) was found/);
+    expect(r.stderr).toMatch(/no usable oam \(0\.28\.0 or newer\) was found/);
     expect(r.stderr).toMatch(/Install oam from https:\/\/oamjs\.org/);
   });
 
@@ -494,6 +494,9 @@ function loadPickNewest(): { pickNewest: PickNewest; floor: number[] } {
 describe("launcher: runtimePlan() as shipped -- auto prefers oam", () => {
   const runtimePlan = loadRuntimePlan();
   const BELOW = [
+    "0.27.1",
+    "0.27.0",
+    "0.27.0-dev",
     "0.26.0",
     "0.25.0",
     "0.24.0",
@@ -507,7 +510,7 @@ describe("launcher: runtimePlan() as shipped -- auto prefers oam", () => {
     "0.19.5",
     "0.9.0",
   ];
-  const AT_OR_ABOVE = ["0.27.0", "0.27.1", "1.0.0"];
+  const AT_OR_ABOVE = ["0.28.0", "0.28.1", "1.0.0"];
 
   it("ships with AUTO_PREFERS_OAM = true", () => {
     // oam 0.21.1 closed the node:crypto gaps that made this false (YawLabs/oam#489),
@@ -561,7 +564,7 @@ describe("launcher: runtimePlan() with AUTO_PREFERS_OAM = false", () => {
 
   it("moves every mode except `oam` to Node on an oam host, whatever its version", () => {
     for (const mode of ["auto", "bogus"]) {
-      for (const hostOam of ["0.27.0", "0.26.0", "0.25.0", "0.23.1", "0.20.2", "0.9.0", "dev", ""]) {
+      for (const hostOam of ["0.28.0", "0.27.0", "0.26.0", "0.25.0", "0.23.1", "0.20.2", "0.9.0", "dev", ""]) {
         expect(runtimePlan({ mode, hostOam }), `mode=${mode} hostOam=${hostOam}`).toBe("handoff-node");
       }
     }
@@ -573,11 +576,14 @@ describe("launcher: runtimePlan() with AUTO_PREFERS_OAM = false", () => {
   it("leaves SSH_MCP_RUNTIME=oam exactly as it was", () => {
     // The switch governs `auto` only: an explicit `oam` still serves on an oam at
     // or above the floor and discovers one otherwise.
-    for (const hostOam of ["0.27.0", "0.27.1", "0.100.0", "1.0.0", "0.28.0-dev"]) {
+    for (const hostOam of ["0.28.0", "0.28.1", "0.100.0", "1.0.0", "0.29.0-dev"]) {
       expect(runtimePlan({ mode: "oam", hostOam }), `hostOam=${hostOam}`).toBe("in-process");
     }
     for (const hostOam of [
       // A pre-release of the floor release precedes it (semver), so it is below.
+      "0.28.0-dev",
+      "0.27.1",
+      "0.27.0",
       "0.27.0-dev",
       "0.26.1",
       "0.26.0",
@@ -606,8 +612,11 @@ describe("launcher: runtimePlan() with AUTO_PREFERS_OAM = false", () => {
     // 0.9.0 runs this server's CLI arguments through a shell, and anything older
     // than the latest release is not what the server is verified on.
     for (const mode of ["auto", "oam"]) {
-      // Everything before 0.27.0 sat at or above earlier floors; it is below this one.
+      // Everything before 0.28.0 sat at or above earlier floors; it is below this one.
       for (const hostOam of [
+        "0.27.1",
+        "0.27.0",
+        "0.27.0-dev",
         "0.26.1",
         "0.26.0",
         "0.26.0-dev",
@@ -663,7 +672,7 @@ describe("launcher: runtimePlan() with AUTO_PREFERS_OAM = false", () => {
 
   it("runs SSH_MCP_RUNTIME=node on Node: in-process on a Node host, handed off from any oam host", () => {
     expect(runtimePlan({ mode: "node", hostOam: undefined })).toBe("in-process");
-    for (const hostOam of ["0.8.2", "0.20.2", "0.27.0", "1.0.0", "dev"]) {
+    for (const hostOam of ["0.8.2", "0.20.2", "0.28.0", "1.0.0", "dev"]) {
       expect(runtimePlan({ mode: "node", hostOam }), `hostOam=${hostOam}`).toBe("handoff-node");
     }
   });
@@ -678,11 +687,12 @@ describe("launcher: runtimePlan() with AUTO_PREFERS_OAM = true (the shipped defa
     // asking what it was already running on. `auto` and `oam` both have to take
     // the shortcut -- `oam` demands oam, and the host already is one.
     //
-    // 0.27.0 pins the floor as inclusive (it IS the supported release), and
-    // 0.100.0 pins a numeric compare: it sorts BEFORE 0.27.0 as a string, so a
-    // compare over the raw text would treat a newer oam as too old.
+    // 0.28.0 pins the floor as inclusive (it IS the supported release), and
+    // 0.100.0 pins a numeric compare: it sorts BEFORE 0.28.0 as a string, so a
+    // compare over the raw text would treat a newer oam as too old. A 0.28.0
+    // pre-release ranks below the floor here (atLeast), so 0.29.0-dev serves.
     for (const mode of ["auto", "oam"]) {
-      for (const hostOam of ["0.27.0", "0.27.1", "0.28.0", "0.100.0", "1.0.0", "0.28.0-dev"]) {
+      for (const hostOam of ["0.28.0", "0.28.1", "0.29.0", "0.100.0", "1.0.0", "0.29.0-dev"]) {
         expect(runtimePlan({ mode, hostOam }), `mode=${mode} hostOam=${hostOam}`).toBe("in-process");
       }
     }
@@ -691,6 +701,10 @@ describe("launcher: runtimePlan() with AUTO_PREFERS_OAM = true (the shipped defa
   it("never serves in-process on a host oam below the floor", () => {
     for (const mode of ["auto", "oam"]) {
       for (const hostOam of [
+        "0.27.1",
+        "0.27.0",
+        "0.27.0-dev",
+        "0.28.0-dev",
         "0.26.1",
         "0.26.0",
         "0.26.0-dev",
@@ -719,25 +733,25 @@ describe("launcher: pickNewest()", () => {
   const at = (path: string, version: number[] | null): Candidate => ({ path, version });
 
   it("pins the floor to the latest oam release", () => {
-    expect(floor).toEqual([0, 27, 0]);
+    expect(floor).toEqual([0, 28, 0]);
   });
 
   it("takes the newest usable oam, not the first one found", () => {
     // The bug: discovery stopped at the first binary that existed, so an older
     // copy in an earlier location (the installed dir is searched before PATH)
     // hid a newer one later.
-    const chosen = pickNewest([at("installed", [0, 27, 0]), at("path-a", [0, 27, 1]), at("path-b", [0, 26, 1])]);
+    const chosen = pickNewest([at("installed", [0, 28, 0]), at("path-a", [0, 28, 1]), at("path-b", [0, 27, 1])]);
     expect(chosen?.path).toBe("path-a");
   });
 
   it("compares numerically and keeps search order on a tie", () => {
-    expect(pickNewest([at("a", [0, 27, 0]), at("b", [0, 100, 0])])?.path).toBe("b");
-    expect(pickNewest([at("first", [0, 27, 0]), at("second", [0, 27, 0])])?.path).toBe("first");
+    expect(pickNewest([at("a", [0, 28, 0]), at("b", [0, 100, 0])])?.path).toBe("b");
+    expect(pickNewest([at("first", [0, 28, 0]), at("second", [0, 28, 0])])?.path).toBe("first");
   });
 
   it("skips binaries below the floor or with no readable version", () => {
-    expect(pickNewest([at("old", [0, 9, 0]), at("broken", null), at("good", [0, 27, 0])])?.path).toBe("good");
-    expect(pickNewest([at("old", [0, 19, 0]), at("broken", null)])).toBeNull();
+    expect(pickNewest([at("old", [0, 9, 0]), at("broken", null), at("good", [0, 28, 0])])?.path).toBe("good");
+    expect(pickNewest([at("old", [0, 27, 1]), at("broken", null)])).toBeNull();
     expect(pickNewest([])).toBeNull();
   });
 });
@@ -751,7 +765,7 @@ describe("launcher: oamBanner()", () => {
     )()(text);
 
   it("reads oam's own banner, including a pre-release and a later line", () => {
-    expect(oamBanner("oam 0.27.0\n")).toEqual([0, 27, 0]);
+    expect(oamBanner("oam 0.28.0\n")).toEqual([0, 28, 0]);
     expect(oamBanner("oam 0.20.0-rc.1\r\n")).toEqual([0, 20, 0]);
     expect(oamBanner("warning: something\noam 1.2.3\n")).toEqual([1, 2, 3]);
   });
@@ -759,7 +773,7 @@ describe("launcher: oamBanner()", () => {
   it("rejects a version that is not oam's banner", () => {
     expect(oamBanner("v22.22.2\n")).toBeNull(); // node
     expect(oamBanner("Terraform v1.9.0\n")).toBeNull();
-    expect(oamBanner("not oam 0.27.0\n")).toBeNull();
+    expect(oamBanner("not oam 0.28.0\n")).toBeNull();
     expect(oamBanner("")).toBeNull();
   });
 });
@@ -787,7 +801,7 @@ describe("launcher: already hosted on oam", () => {
         const layout = makeLayout();
         const r = run(layout, {
           mode,
-          hostOam: "0.27.0",
+          hostOam: "0.28.0",
           oamBin: process.execPath,
           oamBinAnswers: OAM_AT_FLOOR,
           args: ["--version", "extra"],
@@ -799,7 +813,7 @@ describe("launcher: already hosted on oam", () => {
         expect(payload.argv1).toBe(join(layout, "dist", "index.js"));
         expect(payload.args).toEqual(["--version", "extra"]);
         expect(payload.pid).toBe(r.pid);
-        expect(payload.oam).toBe("0.27.0");
+        expect(payload.oam).toBe("0.28.0");
         // No discovery ran, so there is no discovery diagnostic.
         expect(r.stderr).toBe("");
       },
@@ -813,7 +827,7 @@ describe("launcher: already hosted on oam", () => {
       // PATH, OAM_BIN and every installed location are empty, which on Node is
       // the "no usable oam" hard failure. On an oam host at the floor that
       // requirement is already met.
-      const r = run(makeLayout(), { mode: "oam", hostOam: "0.27.0" });
+      const r = run(makeLayout(), { mode: "oam", hostOam: "0.28.0" });
       expect(r.status, JSON.stringify(r)).toBe(0);
       expect(r.stdout).toContain(MARKER);
       expect(r.stderr).not.toMatch(/no usable oam/);
@@ -856,45 +870,46 @@ describe("launcher: an oam host below the floor never serves", () => {
       expect(payload.pid, "served by a child, not on the old host").not.toBe(r.pid);
       expect(payload.oam).toBeNull();
       expect(r.stderr).toMatch(
-        /this process is oam 0\.9\.0, older than 0\.27\.0, and no newer oam was found; running on .*node(\.exe)? instead/,
+        /this process is oam 0\.9\.0, older than 0\.28\.0, and no newer oam was found; running on .*node(\.exe)? instead/,
       );
     },
     TIMEOUT_MS,
   );
 
   it(
-    "passes over an oam 0.26.0 host and an oam 0.26.0 OAM_BIN alike: one minor short is too old",
+    "passes over an oam 0.27.1 host and an oam 0.27.1 OAM_BIN alike: one minor short is too old",
     () => {
-      // 0.26.0 cleared the previous floor (0.25.0). With the floor at 0.27.0 an
-      // oam 0.26.0 host must not serve in-process, and an OAM_BIN answering
-      // `oam 0.26.0` must be passed over rather than spawned.
+      // 0.27.1 cleared the previous floor (0.27.0). With the floor at 0.28.0 an
+      // oam 0.27.1 host must not serve in-process, and an OAM_BIN answering
+      // `oam 0.27.1` must be passed over rather than spawned. (A patch above
+      // the previous floor also pins the patch-position compare.)
       const layout = makeLayout();
       const r = run(layout, {
         mode: "auto",
-        hostOam: "0.26.0",
+        hostOam: "0.27.1",
         oamBin: process.execPath,
-        oamBinAnswers: "oam 0.26.0\n",
+        oamBinAnswers: "oam 0.27.1\n",
         pathDirs: [nodeDir(layout)],
       });
       expect(r.status, JSON.stringify(r)).toBe(0);
       const payload = stubPayload(r.stdout);
-      expect(payload.pid, "served by a child, not on the 0.26.0 host").not.toBe(r.pid);
+      expect(payload.pid, "served by a child, not on the 0.27.1 host").not.toBe(r.pid);
       expect(payload.oam).toBeNull();
-      expect(r.stderr).toMatch(/OAM_BIN=.* is oam 0\.26\.0, older than 0\.27\.0/);
-      expect(r.stderr).toMatch(/this process is oam 0\.26\.0, older than 0\.27\.0, and no newer oam was found/);
+      expect(r.stderr).toMatch(/OAM_BIN=.* is oam 0\.27\.1, older than 0\.28\.0/);
+      expect(r.stderr).toMatch(/this process is oam 0\.27\.1, older than 0\.28\.0, and no newer oam was found/);
     },
     TIMEOUT_MS,
   );
 
   it(
-    "serves in-process on an oam 0.27.0 host, the floor itself",
+    "serves in-process on an oam 0.28.0 host, the floor itself",
     () => {
       const layout = makeLayout();
-      const r = run(layout, { mode: "auto", hostOam: "0.27.0", oamBin: missing(layout), pathDirs: [nodeDir(layout)] });
+      const r = run(layout, { mode: "auto", hostOam: "0.28.0", oamBin: missing(layout), pathDirs: [nodeDir(layout)] });
       expect(r.status, JSON.stringify(r)).toBe(0);
       const payload = stubPayload(r.stdout);
       expect(payload.pid, "served in-process on the host").toBe(r.pid);
-      expect(payload.oam).toBe("0.27.0");
+      expect(payload.oam).toBe("0.28.0");
       expect(r.stderr).toBe("");
     },
     TIMEOUT_MS,
@@ -971,7 +986,7 @@ describe("launcher: an oam host below the floor never serves", () => {
       // A newer oam WAS found; it just would not start. The handoff note must
       // not then claim that nothing was found.
       expect(r.stderr).toMatch(
-        /older than 0\.27\.0, and the newer oam would not start; running on .*node(\.exe)? instead/,
+        /older than 0\.28\.0, and the newer oam would not start; running on .*node(\.exe)? instead/,
       );
       expect(r.stderr).not.toMatch(/no newer oam was found/);
       const payload = stubPayload(r.stdout);
@@ -1048,7 +1063,7 @@ describe("launcher: a chosen runtime that fails to spawn", () => {
       const layout = makeLayout();
       const bogus = mkdtempSync(join(layout, "bogusnode-"));
       mkdirSync(join(bogus, isWin ? "node.exe" : "node"));
-      const r = run(layout, { mode: "node", hostOam: "0.27.0", pathDirs: [bogus] });
+      const r = run(layout, { mode: "node", hostOam: "0.28.0", pathDirs: [bogus] });
       expect(r.status, JSON.stringify(r)).toBe(1);
       expect(r.stderr).toMatch(/^ssh-mcp: failed to launch Node at .*bogusnode-[^\\/]*[\\/]node(\.exe)? \(.*\)$/m);
       expect(r.stdout).not.toContain(MARKER);
@@ -1102,7 +1117,7 @@ describe("launcher: SSH_MCP_RUNTIME=node always means Node", () => {
     "hands off to Node even on a supported oam host",
     () => {
       const layout = makeLayout();
-      const r = run(layout, { mode: "node", hostOam: "0.27.0", pathDirs: [nodeDir(layout)], args: ["extra"] });
+      const r = run(layout, { mode: "node", hostOam: "0.28.0", pathDirs: [nodeDir(layout)], args: ["extra"] });
       expect(r.status, JSON.stringify(r)).toBe(0);
       const payload = stubPayload(r.stdout);
       expect(payload.pid).not.toBe(r.pid);
@@ -1117,10 +1132,10 @@ describe("launcher: SSH_MCP_RUNTIME=node always means Node", () => {
   it(
     "exits 1 with a Node remedy when there is no Node on PATH",
     () => {
-      const r = run(makeLayout(), { mode: "node", hostOam: "0.27.0" });
+      const r = run(makeLayout(), { mode: "node", hostOam: "0.28.0" });
       expect(r.status, JSON.stringify(r)).toBe(1);
       expect(r.stdout).not.toContain(MARKER);
-      expect(r.stderr).toMatch(/SSH_MCP_RUNTIME=node on oam 0\.27\.0, and no Node was found on PATH/);
+      expect(r.stderr).toMatch(/SSH_MCP_RUNTIME=node on oam 0\.28\.0, and no Node was found on PATH/);
       expect(r.stderr).toMatch(/Put Node on PATH/);
       expect(r.stderr).not.toMatch(/self-update/);
     },
@@ -1776,10 +1791,10 @@ describe("launcher: source hygiene", () => {
 });
 
 describe("launcher: a pre-release of the floor is below the floor", () => {
-  // parseVersion truncated "0.27.0-rc.1" to its base, so a release candidate of
+  // parseVersion truncated "0.28.0-rc.1" to its base, so a release candidate of
   // the floor release cleared OAM_MIN -- though in semver it is OLDER than the
   // release that was verified. It is now below the floor; a pre-release of a
-  // LATER release (0.26.0-dev) still clears it, its base being newer.
+  // LATER release (0.29.0-rc.1) still clears it, its base being newer.
   const load = () =>
     new Function(
       `${extract([
@@ -1798,9 +1813,9 @@ describe("launcher: a pre-release of the floor is below the floor", () => {
   it("plans discovery, not an in-process serve, on an oam host at the floor's release candidate", () => {
     const runtimePlan = loadRuntimePlan();
     for (const mode of ["auto", "oam"]) {
-      expect(runtimePlan({ mode, hostOam: "0.27.0-rc.1" }), mode).toBe("discover");
-      expect(runtimePlan({ mode, hostOam: "0.27.1-rc.1" }), mode).toBe("in-process");
-      expect(runtimePlan({ mode, hostOam: "0.27.0+build.5" }), `${mode}: build metadata is not a pre-release`).toBe(
+      expect(runtimePlan({ mode, hostOam: "0.28.0-rc.1" }), mode).toBe("discover");
+      expect(runtimePlan({ mode, hostOam: "0.28.1-rc.1" }), mode).toBe("in-process");
+      expect(runtimePlan({ mode, hostOam: "0.28.0+build.5" }), `${mode}: build metadata is not a pre-release`).toBe(
         "in-process",
       );
     }
@@ -1808,10 +1823,10 @@ describe("launcher: a pre-release of the floor is below the floor", () => {
 
   it("passes over a discovered oam reporting the floor's release candidate", () => {
     const { oamBanner, pickNewest } = load();
-    const rc = oamBanner("oam 0.27.0-rc.1\n");
-    expect(rc, "still read as a version").toEqual([0, 27, 0]);
+    const rc = oamBanner("oam 0.28.0-rc.1\n");
+    expect(rc, "still read as a version").toEqual([0, 28, 0]);
     expect(pickNewest([{ path: "rc", version: rc }])).toBeNull();
-    const release = oamBanner("oam 0.27.0\n");
+    const release = oamBanner("oam 0.28.0\n");
     expect(
       pickNewest([
         { path: "rc", version: rc },
@@ -1819,7 +1834,7 @@ describe("launcher: a pre-release of the floor is below the floor", () => {
       ])?.path,
     ).toBe("release");
     // A later release's pre-release is newer than the floor, and loses only to its own release.
-    const next = oamBanner("oam 0.28.0-rc.1\n");
+    const next = oamBanner("oam 0.29.0-rc.1\n");
     expect(
       pickNewest([
         { path: "floor", version: release },
@@ -1829,16 +1844,16 @@ describe("launcher: a pre-release of the floor is below the floor", () => {
     expect(
       pickNewest([
         { path: "next-rc", version: next },
-        { path: "next", version: oamBanner("oam 0.28.0\n") },
+        { path: "next", version: oamBanner("oam 0.29.0\n") },
       ])?.path,
     ).toBe("next");
   });
 
   it("names the pre-release in the stderr note", () => {
     const layout = makeLayout();
-    const r = run(layout, { mode: "oam", oamBin: process.execPath, oamBinAnswers: "oam 0.27.0-rc.1\n" });
+    const r = run(layout, { mode: "oam", oamBin: process.execPath, oamBinAnswers: "oam 0.28.0-rc.1\n" });
     expect(r.status, JSON.stringify(r)).toBe(1);
-    expect(r.stderr).toMatch(/OAM_BIN=.* is oam 0\.27\.0-rc\.1, older than 0\.27\.0/);
+    expect(r.stderr).toMatch(/OAM_BIN=.* is oam 0\.28\.0-rc\.1, older than 0\.28\.0/);
   });
 });
 
@@ -1905,7 +1920,7 @@ describe("launcher: piped mode drains stdout before exiting", () => {
 
   it("delivers the child's last stdout bytes after the child has exited", () => {
     const layout = makeLayout();
-    const r = run(layout, { mode: "node", hostOam: "0.27.0", pathDirs: [nodeDir(layout)], preload: SLOW_STDOUT });
+    const r = run(layout, { mode: "node", hostOam: "0.28.0", pathDirs: [nodeDir(layout)], preload: SLOW_STDOUT });
     expect(r.status, JSON.stringify(r)).toBe(0);
     const payload = stubPayload(r.stdout);
     expect(payload.pid, "served by a Node child").not.toBe(r.pid);
@@ -1923,7 +1938,7 @@ describe("launcher: piped mode drains stdout before exiting", () => {
 
   it("exits with the child's status when the host has closed stdout (EPIPE)", () => {
     const layout = makeLayout();
-    const r = run(layout, { mode: "node", hostOam: "0.27.0", pathDirs: [nodeDir(layout)], preload: BROKEN_STDOUT });
+    const r = run(layout, { mode: "node", hostOam: "0.28.0", pathDirs: [nodeDir(layout)], preload: BROKEN_STDOUT });
     expect(r.stderr, "no uncaught EPIPE").not.toMatch(/EPIPE/);
     expect(r.status, JSON.stringify(r)).toBe(0);
   }, 45_000);
