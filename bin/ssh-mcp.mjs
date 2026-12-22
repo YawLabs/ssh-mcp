@@ -83,16 +83,16 @@
  * wired up here.
  *
  * MINIMUM OAM VERSION
- * The latest oam release, 0.27.0 -- bump OAM_MIN when oam ships a newer one.
+ * The latest oam release, 0.28.0 -- bump OAM_MIN when oam ships a newer one.
  * Only the current oam is used and verified; an older one is passed over.
- * Verified on 0.27.0 through this launcher, from a Node host (`node
+ * Verified on 0.28.0 through this launcher, from a Node host (`node
  * bin/ssh-mcp.mjs`, which spawns the discovered oam) and from an oam host (`oam
  * run bin/ssh-mcp.mjs`, served in-process), each under SSH_MCP_RUNTIME=oam and
  * auto: MCP initialize, tools/list (the same 21 tools as on Node) and tools/call
  * on ssh_key_list, ssh_config_lookup and ssh_agent_ensure (which returned the
  * same result as on Node). Also measured on
- * 0.27.0 with ssh2 1.17.0 against local ssh2 servers (run on Node and on oam),
- * identical to Node 26.15.0: an ed25519 key file, an ECDSA key file, an RSA key
+ * 0.28.0 with ssh2 1.17.0 against local ssh2 servers (run on Node and on oam),
+ * identical to Node 26.15.1: an ed25519 key file, an ECDSA key file, an RSA key
  * file, a server whose only host key is ed25519, ecdsa-sha2-nistp256 and
  * rsa-sha2-512 host keys, and curve25519-sha256, ecdh-sha2-nistp256 and
  * diffie-hellman-group14-sha256 key exchange all complete an exec; ssh2's probes
@@ -154,7 +154,7 @@ import { fileURLToPath } from "node:url";
  * sockets (needed by ssh2's agent client, src/ssh.ts). See MINIMUM OAM VERSION
  * above.
  */
-const OAM_MIN = [0, 27, 0];
+const OAM_MIN = [0, 28, 0];
 
 /**
  * Whether `auto` (the default mode) prefers a usable oam over Node.
