@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.6] — 2026-12-23
+
 ### Changed
 - **The oam floor is now 0.29.0** (the latest oam release, was 0.28.0). `OAM_MIN` in `bin/ssh-mcp.mjs` is `[0, 29, 0]`, so the launcher no longer serves on oam 0.28.x: `auto` passes it over for a newer oam or Node, and `SSH_MCP_RUNTIME=oam` exits 1 naming the floor. 0.29.0 changes no runtime behavior: the v0.28.0..v0.29.0 diff is conformance-harness only (`xtask/` -- the #546 watchdog-probe distinction and two HTTP/2 GOAWAY cases), with every `crates/` runtime file byte-identical between the tags (measured on the local oam checkout: `git diff v0.28.0 v0.29.0 -- crates/` is empty), so nothing in the launcher calls anything new and no code change was needed. Verified on the installed oam 0.29.0 (`oam --version` -> "oam 0.29.0"): `oam run dist/index.js` completes a full MCP handshake listing all 21 tools; `tsc --noEmit` clean, `npm run lint:fix` applies nothing, and the full vitest suite passes. README, CLAUDE.md, the launcher tests and the other suites' fixtures follow the new floor.
 - **The Yaw MCP floor is now 1.2.13** (`YAW_MCP_MIN` in `scripts/check-yaw-mcp-floor.mjs`), and `README.md` reads "Tested with Yaw MCP 1.2.13 or newer". 1.2.13 still pins `@yawlabs/mcp-compliance` 0.21.5 exactly, so `YAW_MCP_COMPLIANCE_RANGE` and the `package.json` devDependency stay at `0.21.5`. 1.2.13's changes are the gateway's own oam floor moving to 0.29.0 plus re-measured 0.29.0 notes: nothing server-side changes.
